@@ -9,7 +9,7 @@ documentation.workspace = true
 readme = "../../README.md"
 publish = true
 description = "CatBoost model inference in pure Rust: .cbm or JSON in, f64 out, no C++, no FFI, zero dependencies"
-keywords = ["catboost", "machine-learning", "inference", "gradient-boosting"]
+keywords = ["catboost", "machine-learning", "inference", "gradient-boosting", "gbdt"]
 categories = ["science", "algorithms"]
 
 [lints]
