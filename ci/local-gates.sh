@@ -35,6 +35,9 @@ echo "== golden corpus is present"
 test -d corpus/v1
 test "$(find corpus/v1 -name manifest.toml | wc -l)" -gt 0
 
+echo "== corpus hashes"
+bash ci/check-corpus.sh
+
 echo "== zero dependencies"
 bash ci/check-zero-deps.sh
 
