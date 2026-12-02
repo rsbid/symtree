@@ -20,8 +20,8 @@ Features are passed in the model's flat feature order, not the training frame's 
 
 ## Status
 
-This is the M2 milestone: the canonical `.cbm` container and the JSON export, float features and
-scalar losses. Both reader paths produce the same predictions on the golden corpus.
+It reads the canonical `.cbm` container and the JSON export, float features and scalar losses. Both
+reader paths produce the same predictions on the golden corpus.
 
 | Item | Status |
 |---|---|
@@ -31,8 +31,8 @@ scalar losses. Both reader paths produce the same predictions on the golden corp
 | `Logloss`, `CrossEntropy` | yes |
 | `RMSE`, `MAE`, `Quantile`, `MAPE` | yes |
 | `MultiClass`, `MultiClassOneVsAll` | not yet (the scalar API cannot expose the vector) |
-| Categorical features, one-hot | M3 |
-| CTR features and combinations | M3 |
+| Categorical features, one-hot | not yet |
+| CTR features and combinations | not yet |
 | Text and embedding features | rejected with a typed error |
 | Training, conversion, serving | out of scope |
 

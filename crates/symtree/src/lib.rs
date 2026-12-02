@@ -6,8 +6,8 @@
 //! assembled from the split decisions in model order.
 //!
 //! Both the canonical `.cbm` container and the JSON export are read into the
-//! same model. Categorical, one-hot, CTR, text and embedding features are the
-//! next milestones; a model that is not supported is rejected at load with a
+//! same model. Categorical, one-hot, CTR, text and embedding features are not
+//! supported yet; a model that is not supported is rejected at load with a
 //! typed error rather than scored approximately.
 //!
 //! # Example

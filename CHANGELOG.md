@@ -11,9 +11,9 @@ existing model is a minor release before 1.0, with a `BREAKING CHANGE:` note.
 
 ### Added
 
-- M1: the CatBoost JSON export reader for float features, `nan_mode`, scalar losses
+- the CatBoost JSON export reader for float features, `nan_mode`, scalar losses
   (`Logloss`, `CrossEntropy`, `RMSE`, `MAE`, `Quantile`, `MAPE`) and `scale`/`bias`;
-- M2: the canonical `.cbm` container reader (`CBM1`, a hand-written bounds-checked FlatBuffers
+- the canonical `.cbm` container reader (`CBM1`, a hand-written bounds-checked FlatBuffers
   core) producing the same model as the JSON path, with typed errors for truncated input, trailing
   bytes, unsupported feature/CTR/tree types and unknown core versions;
 - a cross-format test that requires `.cbm` and JSON to select the same leaf in every tree and to

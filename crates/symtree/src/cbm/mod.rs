@@ -4,7 +4,7 @@
 //! `FlatBuffers` `TModelCore`. The reader is hand-written: the schema is not
 //! generated and the build stays dependency-free. Every offset is bounds
 //! checked, every count is validated before its `Vec` is sized, and a model
-//! outside this milestone is a typed error rather than a silent skip.
+//! this reader does not support is a typed error rather than a silent skip.
 //!
 //! The binary core holds the trees and the feature/border table; the JSON
 //! metadata string in `InfoMap` supplies the loss name. That split is why the
@@ -20,7 +20,7 @@ use crate::loss::Loss;
 use crate::model::{FeatureMap, Model, ObliviousTree, ScaleAndBias, Split};
 use crate::types::{Border, FeatureIndex, NanMode};
 
-/// The only core layout this milestone reads.
+/// The only core layout this reader supports.
 const FORMAT_VERSION: &str = "FlabuffersModel_v1";
 
 /// The CatBoost container magic.

@@ -3,8 +3,8 @@
 > CatBoost model inference in pure Rust: `.cbm` or JSON in, `f64` out, no C++, no FFI, no unsafe,
 > zero dependencies.
 
-M2 reads both the canonical `.cbm` container and the JSON export for float features and scalar
-losses. The two paths agree on the golden corpus. An unsupported model is never scored
+The crate reads both the canonical `.cbm` container and the JSON export for float features and
+scalar losses. The two paths agree on the golden corpus. An unsupported model is never scored
 approximately.
 
 ## Install

@@ -27,7 +27,7 @@ fn main() -> Result<(), symtree::Error> {
   with `model.features().len()`.
 - Both the canonical `.cbm` container and the JSON export (`catboost export-model --format json`)
   are read into the same model. Categorical, one-hot, CTR, text and embedding features are rejected
-  with a typed error until the next milestones.
+  with a typed error until they are implemented.
 - A model that cannot be scored correctly is rejected at load with a typed error. Do not catch it
   and fall back to another runtime: a wrong number is worse than a clear failure.
 - Do not `unwrap()` the loader in a service; propagate `symtree::Error` and log the variant.
@@ -42,6 +42,6 @@ fn main() -> Result<(), symtree::Error> {
 
 - Training a model → CatBoost itself.
 - A generic multi-framework runtime → `tract` / `ort`.
-- A model with categorical or CTR features → `symtree` rejects it until those milestones land.
+- A model with categorical or CTR features → `symtree` rejects it; they are not implemented yet.
 - Text or embedding features in the model → `symtree` rejects it; there is no silent fallback.
 - A model server → this is a library.

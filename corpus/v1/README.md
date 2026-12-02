@@ -4,8 +4,8 @@ This directory is the prediction contract. Each case contains:
 
 | File | Meaning |
 |---|---|
-| `model.json` | CatBoost JSON export used by the M1 reader |
-| `model.cbm` | the same model in the canonical container, for the M2 reader |
+| `model.json` | CatBoost JSON export used by the JSON reader |
+| `model.cbm` | the same model in the canonical container, for the `.cbm` reader |
 | `rows.tsv` | feature rows in the model's flat feature order; `nan` marks a missing value |
 | `expected.tsv` | reference raw value and probability (`-` when the loss has no probability) |
 | `leaves.tsv` | the exact leaf index selected by every tree, one row per feature row |

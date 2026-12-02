@@ -2,8 +2,8 @@
 //!
 //! The reader is a hostile-input surface. Every required key is checked, every
 //! count is validated before its `Vec` is sized, duplicate flat feature
-//! indices are rejected, and a split type or loss outside this milestone is a
-//! typed error rather than a silent skip.
+//! indices are rejected, and a split type or loss this reader does not support
+//! is a typed error rather than a silent skip.
 
 use crate::error::{Error, FormatError, UnsupportedError};
 use crate::json::value::{Value, optional_field, parse, required_field};

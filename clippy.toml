@@ -24,9 +24,6 @@ doc-valid-idents = [
   "FFI",
   "API",
   "CTR",
-  "M1",
-  "M2",
-  "M3",
 ]
 
 # Prediction and loading must not depend on a per-process iteration seed.

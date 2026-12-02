@@ -2,7 +2,7 @@
 //!
 //! There is one variant per caller action. A malformed model is a load error;
 //! a malformed row is a shape error; a model that is well formed but outside
-//! this milestone is an unsupported error. No variant carries a free-form
+//! the supported surface is an unsupported error. No variant carries a free-form
 //! `String`: the message is assembled from the variant.
 
 use std::fmt;
@@ -51,13 +51,13 @@ pub enum ShapeError {
 pub enum UnsupportedError {
     /// A feature or split type other than a float feature.
     FeatureType,
-    /// A loss whose output shape this milestone does not expose.
+    /// A loss whose output shape this API does not expose.
     Loss,
     /// A CTR feature or table.
     CtrType,
     /// A tree structure other than an oblivious tree.
     TreeType,
-    /// A container or core format version this milestone does not read.
+    /// A container or core format version this reader does not support.
     ContainerVersion,
 }
 
@@ -70,7 +70,7 @@ pub enum Error {
     Format(FormatError),
     /// The feature vector does not fit the model.
     Shape(ShapeError),
-    /// The model is valid but not supported by this milestone.
+    /// The model is valid but not supported.
     Unsupported(UnsupportedError),
 }
 

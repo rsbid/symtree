@@ -46,7 +46,7 @@ impl Model {
     /// Returns [`Error::Format`] for an unknown signature, invalid UTF-8, a
     /// truncated or trailing input or a malformed model, and
     /// [`Error::Unsupported`] when the model is well formed but uses a feature
-    /// type, tree structure, container version or loss outside this milestone.
+    /// type, tree structure, container version or loss this API does not support.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
         if bytes.starts_with(b"CBM1") {
             return cbm::read(bytes);
