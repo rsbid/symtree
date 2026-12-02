@@ -267,9 +267,11 @@ mod tests {
         reason = "test literals are inferred from the API and a panic is a failed test"
     )]
 
-    use super::{FeatureMap, ObliviousTree, ScaleAndBias};
-    use crate::error::FormatError;
+    use super::{FeatureMap, Model, ObliviousTree, ScaleAndBias};
+    use crate::error::{Error, FormatError};
     use crate::types::{Border, FeatureIndex, NanMode};
+
+    const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../corpus/v1/float-shallow");
 
     fn split() -> super::Split {
         let feature = FeatureIndex::new(0).expect("feature zero is valid");
@@ -308,5 +310,70 @@ mod tests {
         assert_eq!(map.len(), 2);
         assert!(!map.is_empty());
         assert_eq!(map.nan_modes(), &[NanMode::Min, NanMode::Max][..]);
+    }
+
+    fn fixture(name: &str) -> Vec<u8> {
+        std::fs::read(format!("{FIXTURE_DIR}/{name}")).expect("fixture is readable")
+    }
+
+    #[test]
+    fn from_bytes_detects_the_container_and_the_json_export() {
+        let from_cbm = Model::from_bytes(&fixture("model.cbm")).expect("container is valid");
+        let from_json_bytes = Model::from_bytes(&fixture("model.json")).expect("json is valid");
+        assert_eq!(from_cbm.trees(), 20);
+        assert_eq!(from_cbm.trees(), from_json_bytes.trees());
+        assert_eq!(from_cbm.features(), from_json_bytes.features());
+        let row = [0.25_f64; 5];
+        assert_eq!(
+            from_cbm.predict(&row).expect("row is valid").to_bits(),
+            from_json_bytes.predict(&row).expect("row is valid").to_bits()
+        );
+    }
+
+    #[test]
+    fn from_json_reads_the_export_directly() {
+        let text = std::fs::read_to_string(format!("{FIXTURE_DIR}/model.json"))
+            .expect("fixture is readable");
+        let model = Model::from_json(&text).expect("json is valid");
+        assert_eq!(model.trees(), 20);
+    }
+
+    #[test]
+    fn from_bytes_rejects_input_that_is_neither_format() {
+        assert!(matches!(
+            Model::from_bytes(b"not a model"),
+            Err(Error::Format(FormatError::UnknownSignature))
+        ));
+        assert!(matches!(Model::from_bytes(b"{}"), Err(Error::Format(FormatError::MissingField))));
+    }
+
+    #[test]
+    fn from_bytes_rejects_a_truncated_container() {
+        assert!(matches!(Model::from_bytes(b"CBM1"), Err(Error::Format(FormatError::Truncated))));
+        let mut bytes = fixture("model.cbm");
+        bytes.truncate(bytes.len() - 1_usize);
+        assert!(matches!(Model::from_bytes(&bytes), Err(Error::Format(FormatError::Truncated))));
+    }
+
+    #[test]
+    fn from_bytes_rejects_trailing_bytes_after_the_container() {
+        let mut bytes = fixture("model.cbm");
+        bytes.push(0_u8);
+        assert!(matches!(
+            Model::from_bytes(&bytes),
+            Err(Error::Format(FormatError::TrailingBytes))
+        ));
+    }
+
+    #[test]
+    fn from_path_reports_a_missing_file() {
+        let path = format!("{FIXTURE_DIR}/does-not-exist.cbm");
+        assert!(matches!(Model::from_path(path), Err(Error::Io(_))));
+    }
+
+    #[test]
+    fn a_model_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Model>();
     }
 }
