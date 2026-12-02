@@ -14,6 +14,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use symtree::{FeatureKind, Features};
+
 /// The golden corpus pinned by the prediction contract.
 pub(crate) const CORPUS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../corpus/v1");
 
@@ -92,12 +94,52 @@ pub(crate) fn read_manifest(case: &Path) -> Manifest {
     }
 }
 
-/// Read `rows.tsv` into feature vectors.
-pub(crate) fn read_rows(path: &Path) -> Vec<Vec<f64>> {
+/// One value from `rows.tsv`, typed by the model's feature map.
+#[derive(Debug, Clone)]
+pub(crate) enum RowValue {
+    Float(f64),
+    Category(String),
+}
+
+/// Read `rows.tsv` against the model's flat feature kinds.
+pub(crate) fn read_rows(path: &Path, kinds: &[FeatureKind]) -> Vec<Vec<RowValue>> {
     read_text(path)
         .lines()
         .filter(|line| !line.is_empty())
-        .map(|line| line.split('\t').map(parse_float).collect())
+        .map(|line| {
+            let values: Vec<&str> = line.split('\t').collect();
+            assert_eq!(values.len(), kinds.len(), "row width differs from the model");
+            values
+                .iter()
+                .zip(kinds)
+                .map(|(value, kind)| match kind {
+                    FeatureKind::Float(_) => RowValue::Float(parse_float(value)),
+                    FeatureKind::Category => RowValue::Category((*value).to_owned()),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Build a public row from the parsed values.
+pub(crate) fn features(row: &[RowValue]) -> Features {
+    let mut features = Features::new();
+    for value in row {
+        features = match value {
+            RowValue::Float(value) => features.float(*value),
+            RowValue::Category(value) => features.cat(value),
+        };
+    }
+    features
+}
+
+/// Flatten a float-only row for the `&[f64]` API.
+pub(crate) fn floats(row: &[RowValue]) -> Vec<f64> {
+    row.iter()
+        .map(|value| match value {
+            RowValue::Float(value) => *value,
+            RowValue::Category(_) => panic!("a categorical value cannot be a float row"),
+        })
         .collect()
 }
 

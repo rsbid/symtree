@@ -20,21 +20,26 @@ Features are passed in the model's flat feature order, not the training frame's 
 
 ## Status
 
-It reads the canonical `.cbm` container and the JSON export, float features and scalar losses. Both
-reader paths produce the same predictions on the golden corpus.
+It reads the canonical `.cbm` container and the JSON export, float and categorical features
+(one-hot and CTR) and scalar losses. Both reader paths produce the same predictions on the golden
+corpus.
 
 | Item | Status |
 |---|---|
 | CatBoost `.cbm` container (`CBM1`) | yes |
 | CatBoost JSON export (`export-model --format json`) | yes |
 | Float features, `NaN` via `nan_mode` | yes |
+| Categorical features (one-hot) | yes |
+| CTR features, including combinations and float splits | yes |
 | `Logloss`, `CrossEntropy` | yes |
 | `RMSE`, `MAE`, `Quantile`, `MAPE` | yes |
 | `MultiClass`, `MultiClassOneVsAll` | not yet (the scalar API cannot expose the vector) |
-| Categorical features, one-hot | not yet |
-| CTR features and combinations | not yet |
 | Text and embedding features | rejected with a typed error |
 | Training, conversion, serving | out of scope |
+
+CTR tables are the six layouts CatBoost writes: `Borders`, `Buckets`, `BinarizedTargetMeanValue`,
+`FloatTargetMeanValue`, `Counter` and `FeatureFreq`. A category is hashed with the same `CityHash`
+version 1 the reference uses, so a projection lookup lands on the same bucket.
 
 An unsupported model is rejected at load with a typed error. It is never scored "as well as
 possible": a wrong number is worse than a clear refusal.
@@ -49,9 +54,23 @@ possible": a wrong number is worse than a clear refusal.
 | Load from memory | `Model::from_bytes(&bytes)?` |
 | Load JSON text you already hold | `Model::from_json(&text)?` |
 | Check the expected feature count | `model.features().len()` |
+| Score a model with categorical features | `model.predict_features(&row)?` |
+| Score many mixed rows | `model.predict_many_features(&rows)?` |
 
 `probability()` is `Some` only for classification losses; it is `None` for regression and unknown
 losses by design.
+
+A model with categorical features takes a `Features` row, built in the model's flat feature order:
+
+```rust
+use symtree::{Features, Model};
+
+let model = Model::from_path("model.cbm")?;
+let row = Features::new().float(0.5).cat("Moscow");
+let score: f64 = model.predict_features(&row)?;
+```
+
+The category string is hashed once when the value is pushed; prediction reuses the hash.
 
 ## Pure Rust, on purpose
 
@@ -75,9 +94,15 @@ manifest. Regenerate only with Python; never hand-edit `expected.tsv`.
 A diff in `corpus/v1/` means predictions moved. That is a version decision recorded in the
 changelog, never a test fix: the number a call returns for an existing model is part of the API.
 
-The corpus currently exercises `Logloss` and `RMSE`. `CrossEntropy` shares the sigmoid path and the
-other regression losses share the identity path; each link is covered by a unit test, and a new
-loss ships with a corpus case when the corpus is regenerated.
+The corpus exercises `Logloss` and `RMSE`, float-only models, one-hot models, CTR models
+(`Borders`, `Counter`, `Buckets`, `BinarizedTargetMeanValue`), a model with no float features, a
+model that mixes one-hot and CTR, CTR combinations over two categories and over a category and a
+float split, and `scale`/`bias`. `CrossEntropy` shares the sigmoid path and the other regression
+losses share the identity path; each link is covered by a unit test, and a new loss ships with a
+corpus case when the corpus is regenerated.
+
+When adding a case, run the generator with `--case NAME` so the existing model files, which embed a
+training timestamp, are not rewritten.
 
 ## Build
 

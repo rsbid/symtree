@@ -3,7 +3,8 @@
 //! Leaf indices must match exactly, and raw/probability values must match within the tolerance
 //! recorded in `manifest.toml`; the numbers come from Python, never from this crate. Both the
 //! canonical `.cbm` container and the JSON export are scored, so neither reader can drift while
-//! the other stays correct.
+//! the other stays correct. Rows are typed by the model's feature map, so categorical values stay
+//! strings rather than being coerced to a float.
 
 #![expect(clippy::expect_used, clippy::panic, reason = "in tests a panic is a failed test")]
 
@@ -12,14 +13,14 @@ mod support;
 use std::fs;
 use std::path::Path;
 
-use support::{Manifest, close, read_rows};
-use symtree::Model;
+use support::{Manifest, RowValue, close, features, floats, read_rows};
+use symtree::{Features, Model};
 
 /// One case directory with everything the gate compares against.
 struct Case {
     name: String,
     manifest: Manifest,
-    rows: Vec<Vec<f64>>,
+    rows: Vec<Vec<RowValue>>,
     expected: Vec<Expected>,
     leaves: Vec<Vec<usize>>,
 }
@@ -44,7 +45,10 @@ fn check_case(directory: &Path) {
         .expect("case directory has a UTF-8 name")
         .to_owned();
     let manifest = support::read_manifest(directory);
-    let rows = read_rows(&directory.join("rows.tsv"));
+    let cbm = Model::from_path(directory.join("model.cbm")).expect("cbm loads");
+    let json = Model::from_path(directory.join("model.json")).expect("json loads");
+    assert_eq!(cbm.features(), json.features(), "{name}: the two formats disagree on the features");
+    let rows = read_rows(&directory.join("rows.tsv"), cbm.features().kinds());
     let expected = read_expected(&directory.join("expected.tsv"));
     let leaves = read_leaves(&directory.join("leaves.tsv"));
     assert_eq!(manifest.name, name, "{name}: manifest name differs");
@@ -53,9 +57,8 @@ fn check_case(directory: &Path) {
     assert_eq!(rows.len(), leaves.len(), "{name}: rows and leaves differ");
     assert!(!rows.is_empty(), "{name}: a case must contain at least one row");
     let case = Case { name, manifest, rows, expected, leaves };
-    for (label, file) in [("json", "model.json"), ("cbm", "model.cbm")] {
-        let model = Model::from_path(directory.join(file)).expect("model loads");
-        check_model(&case, label, &model);
+    for (label, model) in [("json", &json), ("cbm", &cbm)] {
+        check_model(&case, label, model);
     }
 }
 
@@ -72,12 +75,9 @@ fn check_model(case: &Case, label: &str, model: &Model) {
         "{name}/{label}: row width differs from the model"
     );
     let tolerances = &case.manifest.tolerances;
-    let mut batch_rows: Vec<&[f64]> = Vec::with_capacity(case.rows.len());
     let mut batch_scores: Vec<f64> = Vec::with_capacity(case.rows.len());
     for (row_index, row) in case.rows.iter().enumerate() {
-        let verdict = model
-            .verdict(row)
-            .unwrap_or_else(|error| panic!("{name}/{label} row {row_index}: {error}"));
+        let (verdict, predicted, predicted_leaves) = predict(model, row, row_index, name, label);
         let expected = case.expected.get(row_index).expect("row index is in range");
         assert!(
             close(verdict.raw(), expected.raw, tolerances.raw_abs, tolerances.raw_rel),
@@ -97,25 +97,19 @@ fn check_model(case: &Case, label: &str, model: &Model) {
                 )
             }
         }
-        let predicted = model
-            .predict(row)
-            .unwrap_or_else(|error| panic!("{name}/{label} row {row_index}: {error}"));
         assert_eq!(
             predicted.to_bits(),
             verdict.raw().to_bits(),
             "{name}/{label} row {row_index}: predict and verdict disagree"
         );
         assert_eq!(
-            model
-                .leaf_indexes(row)
-                .unwrap_or_else(|error| panic!("{name}/{label} row {row_index}: {error}")),
+            predicted_leaves,
             *case.leaves.get(row_index).expect("row index is in range"),
             "{name}/{label} row {row_index}: leaf indices differ"
         );
-        batch_rows.push(row);
         batch_scores.push(verdict.raw());
     }
-    let batch = model.predict_many(&batch_rows).expect("batch rows are valid");
+    let batch = predict_batch(model, &case.rows);
     assert_eq!(batch.len(), batch_scores.len(), "{name}/{label}: batch length");
     for (row_index, (single, batched)) in batch_scores.iter().zip(batch.iter()).enumerate() {
         assert_eq!(
@@ -123,6 +117,55 @@ fn check_model(case: &Case, label: &str, model: &Model) {
             batched.to_bits(),
             "{name}/{label} row {row_index}: predict_many differs from predict"
         );
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the helper carries the case context used in every panic message"
+)]
+fn predict(
+    model: &Model,
+    row: &[RowValue],
+    row_index: usize,
+    name: &str,
+    label: &str,
+) -> (symtree::Verdict, f64, Vec<usize>) {
+    if model.features().has_categories() {
+        let row = features(row);
+        let verdict = model
+            .verdict_features(&row)
+            .unwrap_or_else(|error| panic!("{name}/{label} row {row_index}: {error}"));
+        let predicted = model
+            .predict_features(&row)
+            .unwrap_or_else(|error| panic!("{name}/{label} row {row_index}: {error}"));
+        let leaves = model
+            .leaf_indexes_features(&row)
+            .unwrap_or_else(|error| panic!("{name}/{label} row {row_index}: {error}"));
+        (verdict, predicted, leaves)
+    } else {
+        let row = floats(row);
+        let verdict = model
+            .verdict(&row)
+            .unwrap_or_else(|error| panic!("{name}/{label} row {row_index}: {error}"));
+        let predicted = model
+            .predict(&row)
+            .unwrap_or_else(|error| panic!("{name}/{label} row {row_index}: {error}"));
+        let leaves = model
+            .leaf_indexes(&row)
+            .unwrap_or_else(|error| panic!("{name}/{label} row {row_index}: {error}"));
+        (verdict, predicted, leaves)
+    }
+}
+
+fn predict_batch(model: &Model, rows: &[Vec<RowValue>]) -> Vec<f64> {
+    if model.features().has_categories() {
+        let batch: Vec<Features> = rows.iter().map(|row| features(row)).collect();
+        model.predict_many_features(&batch).expect("batch rows are valid")
+    } else {
+        let batch: Vec<Vec<f64>> = rows.iter().map(|row| floats(row)).collect();
+        let refs: Vec<&[f64]> = batch.iter().map(Vec::as_slice).collect();
+        model.predict_many(&refs).expect("batch rows are valid")
     }
 }
 

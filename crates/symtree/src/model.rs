@@ -6,11 +6,12 @@
 use std::path::Path;
 
 use crate::cbm;
+use crate::ctr::{CtrFeature, CtrTable};
 use crate::error::{Error, FormatError};
 use crate::json;
 use crate::limits::{MAX_DEPTH, MAX_FILE_BYTES};
 use crate::loss::Loss;
-use crate::types::{Border, FeatureIndex, NanMode};
+use crate::types::{Border, FeatureIndex, FeatureKind, NanMode};
 
 /// A CatBoost model ready to score feature vectors.
 #[derive(Debug, Clone)]
@@ -19,6 +20,8 @@ pub struct Model {
     features: FeatureMap,
     scale_and_bias: ScaleAndBias,
     loss: Loss,
+    ctr_features: Vec<CtrFeature>,
+    ctr_tables: Vec<CtrTable>,
 }
 
 impl Model {
@@ -72,7 +75,7 @@ impl Model {
     ///
     /// Returns [`Error::Format`] when the JSON is malformed, a required key is
     /// absent, a tree is inconsistent or a model value is non-finite, and
-    /// [`Error::Unsupported`] for an unsupported feature type or loss.
+    /// [`Error::Unsupported`] for an unsupported feature type, CTR type or loss.
     pub fn from_json(text: &str) -> Result<Self, Error> {
         json::read(text)
     }
@@ -83,7 +86,7 @@ impl Model {
         self.loss
     }
 
-    /// The feature map: expected length and per-feature `NaN` behaviour.
+    /// The feature map: expected length and the kind of every feature.
     #[must_use]
     pub const fn features(&self) -> &FeatureMap {
         &self.features
@@ -95,13 +98,15 @@ impl Model {
         self.trees.len()
     }
 
-    pub(crate) const fn new(
-        trees: Vec<ObliviousTree>,
-        features: FeatureMap,
-        scale_and_bias: ScaleAndBias,
-        loss: Loss,
-    ) -> Self {
-        Self { trees, features, scale_and_bias, loss }
+    pub(crate) fn new(parts: ModelParts) -> Self {
+        Self {
+            trees: parts.trees,
+            features: parts.features,
+            scale_and_bias: parts.scale_and_bias,
+            loss: parts.loss,
+            ctr_features: parts.ctr_features,
+            ctr_tables: parts.ctr_tables,
+        }
     }
 
     #[must_use]
@@ -113,6 +118,25 @@ impl Model {
     pub(crate) const fn scale_and_bias(&self) -> ScaleAndBias {
         self.scale_and_bias
     }
+
+    pub(crate) fn ctr_feature(&self, index: usize) -> Result<&CtrFeature, FormatError> {
+        self.ctr_features.get(index).ok_or(FormatError::TreeShape)
+    }
+
+    pub(crate) fn ctr_table(&self, index: usize) -> Result<&CtrTable, FormatError> {
+        self.ctr_tables.get(index).ok_or(FormatError::TreeShape)
+    }
+}
+
+/// The validated pieces a reader assembles into a [`Model`].
+#[derive(Debug, Clone)]
+pub(crate) struct ModelParts {
+    pub(crate) trees: Vec<ObliviousTree>,
+    pub(crate) features: FeatureMap,
+    pub(crate) scale_and_bias: ScaleAndBias,
+    pub(crate) loss: Loss,
+    pub(crate) ctr_features: Vec<CtrFeature>,
+    pub(crate) ctr_tables: Vec<CtrTable>,
 }
 
 /// One prediction: the post-processed raw value and an optional probability.
@@ -141,33 +165,45 @@ impl Verdict {
     }
 }
 
-/// The flat feature order and the `NaN` mode of every feature.
+/// The flat feature order and the kind of every feature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeatureMap {
-    nan_modes: Vec<NanMode>,
+    kinds: Vec<FeatureKind>,
 }
 
 impl FeatureMap {
-    pub(crate) const fn new(nan_modes: Vec<NanMode>) -> Self {
-        Self { nan_modes }
+    pub(crate) const fn new(kinds: Vec<FeatureKind>) -> Self {
+        Self { kinds }
     }
 
     /// Number of features the model expects in a row.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.nan_modes.len()
+        self.kinds.len()
     }
 
     /// Whether the model expects an empty feature vector.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.nan_modes.is_empty()
+        self.kinds.is_empty()
     }
 
-    /// Per-feature `NaN` behaviour in flat feature order.
+    /// Per-feature kind in flat feature order.
     #[must_use]
-    pub fn nan_modes(&self) -> &[NanMode] {
-        &self.nan_modes
+    pub fn kinds(&self) -> &[FeatureKind] {
+        &self.kinds
+    }
+
+    /// Whether the model has at least one categorical feature.
+    #[must_use]
+    pub fn has_categories(&self) -> bool {
+        self.kinds.iter().any(|kind| matches!(kind, FeatureKind::Category))
+    }
+
+    /// The first categorical feature, used to reject a float-only row.
+    #[must_use]
+    pub(crate) fn first_category(&self) -> Option<usize> {
+        self.kinds.iter().position(|kind| matches!(kind, FeatureKind::Category))
     }
 }
 
@@ -205,32 +241,31 @@ impl ObliviousTree {
     }
 }
 
-/// One float-feature split of an oblivious tree.
+/// One condition of an oblivious tree.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct Split {
-    feature: FeatureIndex,
-    border: Border,
-    nan_mode: NanMode,
+pub(crate) enum Split {
+    /// A float feature compared against a border.
+    Float { feature: FeatureIndex, border: Border, nan_mode: NanMode },
+    /// A categorical feature equal to one stored hash.
+    OneHot { feature: FeatureIndex, value: u32 },
+    /// A CTR feature compared against a border.
+    Ctr { feature: u32, border: Border },
 }
 
 impl Split {
-    pub(crate) const fn new(feature: FeatureIndex, border: Border, nan_mode: NanMode) -> Self {
-        Self { feature, border, nan_mode }
+    /// A float split; the kernel compares in `f32` and strictly above.
+    pub(crate) const fn float(feature: FeatureIndex, border: Border, nan_mode: NanMode) -> Self {
+        Self::Float { feature, border, nan_mode }
     }
 
-    #[must_use]
-    pub(crate) const fn feature(self) -> FeatureIndex {
-        self.feature
+    /// A one-hot split: the category hash equals `value`.
+    pub(crate) const fn one_hot(feature: FeatureIndex, value: u32) -> Self {
+        Self::OneHot { feature, value }
     }
 
-    #[must_use]
-    pub(crate) const fn border(self) -> Border {
-        self.border
-    }
-
-    #[must_use]
-    pub(crate) const fn nan_mode(self) -> NanMode {
-        self.nan_mode
+    /// A CTR split: the computed value is strictly above `border`.
+    pub(crate) const fn ctr(feature: u32, border: Border) -> Self {
+        Self::Ctr { feature, border }
     }
 }
 
@@ -267,16 +302,17 @@ mod tests {
         reason = "test literals are inferred from the API and a panic is a failed test"
     )]
 
-    use super::{FeatureMap, Model, ObliviousTree, ScaleAndBias};
+    use super::{FeatureMap, Model, ModelParts, ObliviousTree, ScaleAndBias, Split};
     use crate::error::{Error, FormatError};
-    use crate::types::{Border, FeatureIndex, NanMode};
+    use crate::loss::Loss;
+    use crate::types::{Border, FeatureIndex, FeatureKind, NanMode};
 
     const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../corpus/v1/float-shallow");
 
-    fn split() -> super::Split {
+    fn split() -> Split {
         let feature = FeatureIndex::new(0).expect("feature zero is valid");
         let border = Border::new(0.5).expect("border is finite");
-        super::Split::new(feature, border, NanMode::Min)
+        Split::float(feature, border, NanMode::Min)
     }
 
     #[test]
@@ -305,11 +341,13 @@ mod tests {
     }
 
     #[test]
-    fn feature_map_reports_its_modes() {
-        let map = FeatureMap::new(vec![NanMode::Min, NanMode::Max]);
+    fn feature_map_reports_its_kinds() {
+        let map = FeatureMap::new(vec![FeatureKind::Float(NanMode::Min), FeatureKind::Category]);
         assert_eq!(map.len(), 2);
         assert!(!map.is_empty());
-        assert_eq!(map.nan_modes(), &[NanMode::Min, NanMode::Max][..]);
+        assert!(map.has_categories());
+        assert_eq!(map.first_category(), Some(1));
+        assert_eq!(map.kinds().len(), 2);
     }
 
     fn fixture(name: &str) -> Vec<u8> {
@@ -375,5 +413,22 @@ mod tests {
     fn a_model_is_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<Model>();
+    }
+
+    #[test]
+    fn model_parts_are_assembled_without_a_ctr_table() {
+        let tree = ObliviousTree::new(vec![split()], vec![1.0, 2.0]).expect("tree is valid");
+        let parts = ModelParts {
+            trees: vec![tree],
+            features: FeatureMap::new(vec![FeatureKind::Float(NanMode::Min)]),
+            scale_and_bias: ScaleAndBias::new(1.0, 0.0).expect("scale is finite"),
+            loss: Loss::Logloss,
+            ctr_features: Vec::new(),
+            ctr_tables: Vec::new(),
+        };
+        let model = Model::new(parts);
+        assert_eq!(model.trees(), 1);
+        assert_eq!(model.ctr_feature(0).expect_err("no such CTR feature"), FormatError::TreeShape);
+        assert_eq!(model.ctr_table(0).expect_err("no such table"), FormatError::TreeShape);
     }
 }

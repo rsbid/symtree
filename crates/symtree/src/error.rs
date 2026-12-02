@@ -44,6 +44,12 @@ pub enum ShapeError {
     },
     /// A `NaN` reached a feature whose `nan_mode` is `Forbidden`.
     NanForbidden,
+    /// A feature value has the wrong kind: a float where the model expects a
+    /// category, or the reverse.
+    FeatureType {
+        /// Flat position of the feature.
+        index: usize,
+    },
 }
 
 /// Why a well-formed model is outside the supported surface.
@@ -98,6 +104,9 @@ impl fmt::Display for ShapeError {
                 write!(formatter, "expected {expected} features, got {actual}")
             }
             Self::NanForbidden => formatter.write_str("NaN is forbidden for this feature"),
+            Self::FeatureType { index } => {
+                write!(formatter, "feature {index} has the wrong kind of value")
+            }
         }
     }
 }

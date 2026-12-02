@@ -12,10 +12,16 @@ This directory is the prediction contract. Each case contains:
 | `manifest.toml` | CatBoost/Python versions, training parameters, tolerances |
 
 `expected.tsv` is produced by Python-CatBoost, never by this crate. Do not hand-edit any file here:
-regenerate the whole directory with
+regenerate with
 
 ```bash
 python3 scripts/gen_corpus.py
 ```
+
+A model file embeds a training timestamp, so regenerating every case rewrites every model even when
+predictions are unchanged. Add a case with `--case NAME` (repeatable) to write only that directory.
+
+Rows are typed by the model's feature map: a float column is a decimal number or `nan`, a
+categorical column is the category string verbatim.
 
 A diff in this directory means predictions moved. That is a release decision, not a test fix.

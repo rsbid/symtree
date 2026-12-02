@@ -155,6 +155,11 @@ impl<'bytes> Buffer<'bytes> {
         self.field(table, index)?.map_or(Ok(None), |position| self.read_u8(position).map(Some))
     }
 
+    /// Read an `f32` field.
+    pub(crate) fn f32_field(self, table: Table, index: usize) -> Result<Option<f32>, FormatError> {
+        self.field(table, index)?.map_or(Ok(None), |position| self.read_f32(position).map(Some))
+    }
+
     /// Read an `f64` field.
     pub(crate) fn f64_field(self, table: Table, index: usize) -> Result<Option<f64>, FormatError> {
         self.field(table, index)?.map_or(Ok(None), |position| self.read_f64(position).map(Some))
@@ -183,6 +188,54 @@ impl<'bytes> Buffer<'bytes> {
         let position = vector.element(index)?;
         let target = self.target(position)?;
         self.table(target)
+    }
+
+    /// Read the string at a vector element.
+    pub(crate) fn string_element(
+        self,
+        vector: Vector,
+        index: usize,
+    ) -> Result<&'bytes str, FormatError> {
+        let position = vector.element(index)?;
+        let target = self.target(position)?;
+        let length =
+            usize::try_from(self.read_u32(target)?).map_err(|_error| FormatError::Truncated)?;
+        let start = target.checked_add(4).ok_or(FormatError::Truncated)?;
+        let data = self.range(start, length)?;
+        let terminator = start.checked_add(length).ok_or(FormatError::Truncated)?;
+        if self.read_u8(terminator)? != 0 {
+            return Err(FormatError::Truncated);
+        }
+        std::str::from_utf8(data).map_err(|_utf8_error| FormatError::UnexpectedType)
+    }
+
+    /// Read a field of a struct vector element.
+    pub(crate) fn struct_i32(
+        self,
+        vector: Vector,
+        index: usize,
+        offset: usize,
+    ) -> Result<i32, FormatError> {
+        let position = vector.element(index)?.checked_add(offset).ok_or(FormatError::Truncated)?;
+        self.read_i32(position)
+    }
+
+    /// Read an `f32` field of a struct vector element.
+    pub(crate) fn struct_f32(
+        self,
+        vector: Vector,
+        index: usize,
+        offset: usize,
+    ) -> Result<f32, FormatError> {
+        let position = vector.element(index)?.checked_add(offset).ok_or(FormatError::Truncated)?;
+        self.read_f32(position)
+    }
+
+    /// The raw bytes behind a vector of scalars.
+    pub(crate) fn raw_bytes(self, vector: Vector) -> Result<&'bytes [u8], FormatError> {
+        let length =
+            vector.len().checked_mul(vector.element_size).ok_or(FormatError::LimitExceeded)?;
+        self.range(vector.start, length)
     }
 
     fn check_range(self, position: usize, length: usize) -> Result<(), FormatError> {

@@ -22,9 +22,38 @@ pub enum NanMode {
     Forbidden,
 }
 
+/// The kind of value a flat feature expects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FeatureKind {
+    /// A float feature with its `NaN` treatment.
+    Float(NanMode),
+    /// A categorical feature; the value is a string hashed at the boundary.
+    Category,
+}
+
 /// Position of a feature in the model's flat input vector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct FeatureIndex(usize);
+
+/// Decide whether a float value takes the right branch of a split.
+///
+/// `NaN` is resolved by [`NanMode`] before the comparison, and a finite value
+/// is narrowed to the `f32` CatBoost compares in.
+pub(crate) fn float_goes_right(
+    value: f64,
+    nan_mode: NanMode,
+    border: Border,
+) -> Result<bool, crate::error::ShapeError> {
+    if value.is_nan() {
+        match nan_mode {
+            NanMode::Min => Ok(false),
+            NanMode::Max => Ok(true),
+            NanMode::Forbidden => Err(crate::error::ShapeError::NanForbidden),
+        }
+    } else {
+        Ok(narrow_to_f32(value) > border.get())
+    }
+}
 
 impl FeatureIndex {
     pub(crate) const fn new(value: usize) -> Result<Self, FormatError> {

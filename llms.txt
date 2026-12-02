@@ -3,9 +3,9 @@
 > CatBoost model inference in pure Rust: `.cbm` or JSON in, `f64` out, no C++, no FFI, no unsafe,
 > zero dependencies.
 
-The crate reads both the canonical `.cbm` container and the JSON export for float features and
-scalar losses. The two paths agree on the golden corpus. An unsupported model is never scored
-approximately.
+The crate reads both the canonical `.cbm` container and the JSON export for float and categorical
+features (one-hot and CTR) and scalar losses. The two paths agree on the golden corpus. An
+unsupported model is never scored approximately.
 
 ## Install
 
@@ -30,16 +30,30 @@ fn main() -> Result<(), symtree::Error> {
 Features are in the model's flat feature order. `model.features().len()` is the expected row
 length. `model.verdict(&features)?.probability()` is `Some` only for classification losses.
 
+For a model with categorical features, build a `Features` row instead; the category is hashed once
+when it is pushed:
+
+```rust
+use symtree::{Features, Model};
+
+let model = Model::from_path("model.cbm")?;
+let row = Features::new().float(0.5).cat("Moscow");
+let score: f64 = model.predict_features(&row)?;
+```
+
 ## Supported now
 
 - CatBoost `.cbm` (`CBM1`);
 - CatBoost JSON export;
 - float features and `nan_mode` (`AsFalse`/`AsIs` as `Min`, `AsTrue` as `Max`);
+- categorical features: one-hot and CTR (`Borders`, `Buckets`, `BinarizedTargetMeanValue`,
+  `FloatTargetMeanValue`, `Counter`, `FeatureFreq`), including combinations and float splits in a
+  projection;
 - `Logloss`, `CrossEntropy`, `RMSE`, `MAE`, `Quantile`, `MAPE`;
 - `scale`/`bias` post-processing.
 
-Not yet: `MultiClass`, categorical features, one-hot, CTR, text and embeddings. These are rejected
-with a typed error at load, not silently ignored.
+Not yet: `MultiClass`, text and embedding features. These are rejected with a typed error at load,
+not silently ignored.
 
 ## Docs
 

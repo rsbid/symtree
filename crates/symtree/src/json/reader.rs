@@ -2,15 +2,22 @@
 //!
 //! The reader is a hostile-input surface. Every required key is checked, every
 //! count is validated before its `Vec` is sized, duplicate flat feature
-//! indices are rejected, and a split type or loss this reader does not support
+//! indices are rejected, and a split, CTR or loss this reader does not support
 //! is a typed error rather than a silent skip.
 
+use crate::assemble::{
+    self, CatSpec, CtrSpec, FeatureSpec, FloatSpec, OneHotSpec, RawProjection, RawTree,
+};
+use crate::ctr::{CtrBaseKey, CtrTable, CtrType, CtrValues};
 use crate::error::{Error, FormatError, UnsupportedError};
 use crate::json::value::{Value, optional_field, parse, required_field};
-use crate::limits::{MAX_DEPTH, MAX_FEATURES, MAX_TREES};
+use crate::limits::{
+    MAX_BORDERS, MAX_CATEGORICAL_VALUES, MAX_CTR_BUCKETS, MAX_CTR_TABLES, MAX_DEPTH, MAX_FEATURES,
+    MAX_TREES,
+};
 use crate::loss::Loss;
-use crate::model::{FeatureMap, Model, ObliviousTree, ScaleAndBias, Split};
-use crate::types::{Border, FeatureIndex, NanMode};
+use crate::model::{Model, ModelParts, ScaleAndBias, Split};
+use crate::types::{Border, narrow_to_f32};
 
 /// Read a CatBoost JSON export.
 pub(crate) fn read(text: &str) -> Result<Model, Error> {
@@ -18,78 +25,199 @@ pub(crate) fn read(text: &str) -> Result<Model, Error> {
     let root = document.as_object()?;
     let features_info = required_field(root, "features_info")?.as_object()?;
     reject_unsupported_features(features_info)?;
-    let float_features = parse_float_features(features_info)?;
+    let features = parse_features(features_info)?;
     let loss = parse_loss(root)?;
     let scale_and_bias = parse_scale_and_bias(root)?;
-    let trees = parse_trees(root, &float_features)?;
-    let features = FeatureMap::new(float_features.iter().map(|feature| feature.mode).collect());
-    Ok(Model::new(trees, features, scale_and_bias, loss))
+    let tables = parse_ctr_data(root)?;
+    let layout = assemble::layout(&features, tables)?;
+    let raw = parse_trees(root, &layout)?;
+    let trees = assemble::build_trees(&raw, &layout.bins)?;
+    Ok(Model::new(ModelParts {
+        trees,
+        features: layout.features,
+        scale_and_bias,
+        loss,
+        ctr_features: layout.ctr_features,
+        ctr_tables: layout.ctr_tables,
+    }))
 }
 
-/// A float feature's flat position and `NaN` behaviour.
-#[derive(Debug, Clone, Copy)]
-struct FloatFeatureMeta {
-    flat: usize,
-    mode: NanMode,
-}
-
+/// Reject the feature kinds this crate deliberately does not read.
 fn reject_unsupported_features(features_info: &[(String, Value)]) -> Result<(), Error> {
-    for key in ["categorical_features", "text_features", "embedding_features"] {
+    for key in ["text_features", "embedding_features"] {
         if let Some(value) = optional_field(features_info, key) {
             if !value.as_array()?.is_empty() {
                 return Err(UnsupportedError::FeatureType.into());
             }
         }
     }
-    if optional_field(features_info, "ctr_data").is_some() {
-        return Err(UnsupportedError::CtrType.into());
-    }
     Ok(())
 }
 
-fn parse_float_features(features_info: &[(String, Value)]) -> Result<Vec<FloatFeatureMeta>, Error> {
-    let entries = required_field(features_info, "float_features")?.as_array()?;
+fn parse_features(features_info: &[(String, Value)]) -> Result<FeatureSpec, Error> {
+    let mut spec = FeatureSpec::default();
+    if let Some(value) = optional_field(features_info, "float_features") {
+        spec.floats = parse_float_features(value.as_array()?)?;
+    }
+    if let Some(value) = optional_field(features_info, "categorical_features") {
+        let (cats, one_hots) = parse_cat_features(value.as_array()?)?;
+        spec.cats = cats;
+        spec.one_hots = one_hots;
+    }
+    if let Some(value) = optional_field(features_info, "ctrs") {
+        spec.ctrs = parse_ctrs(value.as_array()?)?;
+    }
+    Ok(spec)
+}
+
+fn parse_float_features(entries: &[Value]) -> Result<Vec<FloatSpec>, Error> {
     if entries.len() > MAX_FEATURES {
         return Err(FormatError::LimitExceeded.into());
     }
     let mut features = Vec::with_capacity(entries.len());
+    let mut total_borders = 0_usize;
     for entry in entries {
         let object = entry.as_object()?;
+        let index = required_field(object, "feature_index")?.as_usize()?;
         let flat = required_field(object, "flat_feature_index")?.as_usize()?;
-        if flat >= MAX_FEATURES {
+        if index >= MAX_FEATURES || flat >= MAX_FEATURES {
             return Err(FormatError::LimitExceeded.into());
         }
         let treatment = required_field(object, "nan_value_treatment")?.as_str()?;
         let mode = parse_nan_mode(treatment)?;
-        features.push(FloatFeatureMeta { flat, mode });
+        let borders = required_field(object, "borders")?.as_array()?;
+        total_borders =
+            total_borders.checked_add(borders.len()).ok_or(FormatError::LimitExceeded)?;
+        if total_borders > MAX_BORDERS {
+            return Err(FormatError::LimitExceeded.into());
+        }
+        let mut parsed = Vec::with_capacity(borders.len());
+        for border in borders {
+            parsed.push(Border::new(border.as_f64()?)?);
+        }
+        features.push(FloatSpec { index, flat, nan_mode: mode, borders: parsed });
     }
-    features.sort_unstable_by_key(|feature| feature.flat);
-    reject_duplicate_or_gap(&features)?;
     Ok(features)
 }
 
-fn reject_duplicate_or_gap(features: &[FloatFeatureMeta]) -> Result<(), FormatError> {
-    let mut previous: Option<usize> = None;
-    for feature in features {
-        if Some(feature.flat) == previous {
-            return Err(FormatError::DuplicateKey);
-        }
-        previous = Some(feature.flat);
+fn parse_cat_features(entries: &[Value]) -> Result<(Vec<CatSpec>, Vec<OneHotSpec>), Error> {
+    if entries.len() > MAX_FEATURES {
+        return Err(FormatError::LimitExceeded.into());
     }
-    for (expected, feature) in features.iter().enumerate() {
-        if expected != feature.flat {
-            return Err(FormatError::MissingField);
+    let mut cats = Vec::with_capacity(entries.len());
+    let mut one_hots = Vec::new();
+    let mut total_values = 0_usize;
+    for entry in entries {
+        let object = entry.as_object()?;
+        let index = required_field(object, "feature_index")?.as_usize()?;
+        let flat = required_field(object, "flat_feature_index")?.as_usize()?;
+        if index >= MAX_FEATURES || flat >= MAX_FEATURES {
+            return Err(FormatError::LimitExceeded.into());
+        }
+        cats.push(CatSpec { index, flat });
+        if let Some(values) = optional_field(object, "values") {
+            let values = values.as_array()?;
+            total_values =
+                total_values.checked_add(values.len()).ok_or(FormatError::LimitExceeded)?;
+            if total_values > MAX_CATEGORICAL_VALUES {
+                return Err(FormatError::LimitExceeded.into());
+            }
+            let mut hashes = Vec::with_capacity(values.len());
+            for value in values {
+                hashes.push(u32_bits(value.as_i32()?));
+            }
+            one_hots.push(OneHotSpec { cat_index: index, values: hashes });
         }
     }
-    Ok(())
+    Ok((cats, one_hots))
+}
+
+/// Reinterpret the signed JSON value CatBoost writes as category hash bits.
+const fn u32_bits(value: i32) -> u32 {
+    u32::from_le_bytes(value.to_le_bytes())
+}
+
+fn parse_ctrs(entries: &[Value]) -> Result<Vec<CtrSpec>, Error> {
+    if entries.len() > MAX_CTR_TABLES {
+        return Err(FormatError::LimitExceeded.into());
+    }
+    let mut ctrs = Vec::with_capacity(entries.len());
+    let mut total_borders = 0_usize;
+    for entry in entries {
+        let object = entry.as_object()?;
+        let projection = parse_projection(
+            required_field(object, "elements")?.as_array()?,
+            "combination_element",
+        )?;
+        let ctr_type = CtrType::from_name(required_field(object, "ctr_type")?.as_str()?)?;
+        let target_border = required_field(object, "target_border_idx")?.as_usize()?;
+        let prior_num = narrow_f32(required_field(object, "prior_numerator")?.as_f64()?)?;
+        let prior_denom = narrow_f32(required_field(object, "prior_denomerator")?.as_f64()?)?;
+        let shift = narrow_f32(required_field(object, "shift")?.as_f64()?)?;
+        let scale = narrow_f32(required_field(object, "scale")?.as_f64()?)?;
+        let borders = required_field(object, "borders")?.as_array()?;
+        total_borders =
+            total_borders.checked_add(borders.len()).ok_or(FormatError::LimitExceeded)?;
+        if total_borders > MAX_BORDERS {
+            return Err(FormatError::LimitExceeded.into());
+        }
+        let mut parsed = Vec::with_capacity(borders.len());
+        for border in borders {
+            parsed.push(Border::new(border.as_f64()?)?);
+        }
+        ctrs.push(CtrSpec {
+            projection,
+            ctr_type,
+            target_classifier: 0,
+            target_border,
+            prior_num,
+            prior_denom,
+            shift,
+            scale,
+            borders: parsed,
+        });
+    }
+    Ok(ctrs)
+}
+
+const fn narrow_f32(value: f64) -> Result<f32, FormatError> {
+    let narrowed = narrow_to_f32(value);
+    if narrowed.is_finite() { Ok(narrowed) } else { Err(FormatError::NonFiniteValue) }
+}
+
+/// Parse a projection element list. The identifier string in `ctr_data` uses
+/// the same shape, so one parser serves both.
+fn parse_projection(entries: &[Value], element_key: &str) -> Result<RawProjection, Error> {
+    let mut projection =
+        RawProjection { cats: Vec::new(), floats: Vec::new(), one_hots: Vec::new() };
+    for entry in entries {
+        let object = entry.as_object()?;
+        match required_field(object, element_key)?.as_str()? {
+            "cat_feature_value" => {
+                projection.cats.push(required_field(object, "cat_feature_index")?.as_usize()?);
+            }
+            "float_feature" => {
+                let index = required_field(object, "float_feature_index")?.as_usize()?;
+                let border = Border::new(required_field(object, "border")?.as_f64()?)?;
+                projection.floats.push((index, border));
+            }
+            "cat_feature_exact_value" => {
+                let index = required_field(object, "cat_feature_index")?.as_usize()?;
+                let value = u32_bits(required_field(object, "value")?.as_i32()?);
+                projection.one_hots.push((index, value));
+            }
+            _ => return Err(FormatError::UnexpectedType.into()),
+        }
+    }
+    Ok(projection)
 }
 
 /// CatBoost records exactly three treatments (`AsIs`, `AsFalse`, `AsTrue`); `Forbidden` is a
 /// training option and never reaches the model. An unknown name is unsupported, not guessed.
-fn parse_nan_mode(treatment: &str) -> Result<NanMode, UnsupportedError> {
+fn parse_nan_mode(treatment: &str) -> Result<crate::NanMode, UnsupportedError> {
     match treatment {
-        "AsIs" | "AsFalse" => Ok(NanMode::Min),
-        "AsTrue" => Ok(NanMode::Max),
+        "AsIs" | "AsFalse" => Ok(crate::NanMode::Min),
+        "AsTrue" => Ok(crate::NanMode::Max),
         _ => Err(UnsupportedError::FeatureType),
     }
 }
@@ -143,22 +271,163 @@ fn parse_scale_and_bias(root: &[(String, Value)]) -> Result<ScaleAndBias, Error>
     Ok(ScaleAndBias::new(scale, bias)?)
 }
 
-fn parse_trees(
-    root: &[(String, Value)],
-    float_features: &[FloatFeatureMeta],
-) -> Result<Vec<ObliviousTree>, Error> {
+/// Parse `ctr_data`: a map from a CTR identifier to its hash table.
+fn parse_ctr_data(root: &[(String, Value)]) -> Result<Vec<(CtrBaseKey, CtrTable)>, Error> {
+    let Some(value) = optional_field(root, "ctr_data") else {
+        return Ok(Vec::new());
+    };
+    let entries = value.as_object()?;
+    if entries.len() > MAX_CTR_TABLES {
+        return Err(FormatError::LimitExceeded.into());
+    }
+    let mut tables = Vec::with_capacity(entries.len());
+    for (identifier, table) in entries {
+        let key = parse_table_key(identifier)?;
+        if tables.iter().any(|(stored, _table): &(CtrBaseKey, CtrTable)| *stored == key) {
+            return Err(FormatError::DuplicateKey.into());
+        }
+        let parsed = parse_table(table, key.ctr_type)?;
+        tables.push((key, parsed));
+    }
+    Ok(tables)
+}
+
+/// A `ctr_data` key is the model's text form of a CTR base: a projection and a
+/// type. The JSON export omits the target classifier, so it is `0`.
+fn parse_table_key(identifier: &str) -> Result<CtrBaseKey, Error> {
+    let key = parse(identifier)?;
+    let object = key.as_object()?;
+    let projection =
+        parse_projection(required_field(object, "identifier")?.as_array()?, "combination_element")?;
+    let ctr_type = CtrType::from_name(required_field(object, "type")?.as_str()?)?;
+    Ok(CtrBaseKey {
+        cats: projection.cats,
+        floats: projection
+            .floats
+            .iter()
+            .map(|(index, border)| (*index, border.get().to_bits()))
+            .collect(),
+        one_hots: projection.one_hots,
+        ctr_type,
+        target_classifier: 0,
+    })
+}
+
+fn parse_table(value: &Value, ctr_type: CtrType) -> Result<CtrTable, Error> {
+    let object = value.as_object()?;
+    let stride = required_field(object, "hash_stride")?.as_usize()?;
+    if stride < 2_usize {
+        return Err(FormatError::UnexpectedType.into());
+    }
+    let hashes = required_field(object, "hash_map")?.as_array()?;
+    if hashes.len() % stride != 0 {
+        return Err(FormatError::UnexpectedType.into());
+    }
+    let buckets = hashes.len() / stride;
+    if buckets > MAX_CTR_BUCKETS {
+        return Err(FormatError::LimitExceeded.into());
+    }
+    let counter_denominator = if ctr_type.is_counter() {
+        required_field(object, "counter_denominator")?.as_i32()?
+    } else {
+        optional_field(object, "counter_denominator")
+            .map(Value::as_i32)
+            .transpose()?
+            .unwrap_or(0_i32)
+    };
+    let values = parse_blob(hashes, stride, ctr_type)?;
+    let mut entries = Vec::with_capacity(buckets);
+    for bucket in 0_usize..buckets {
+        let position = bucket.checked_mul(stride).ok_or(FormatError::LimitExceeded)?;
+        let Some(hash) = hashes.get(position) else {
+            return Err(FormatError::Truncated.into());
+        };
+        let hash = parse_hash(hash.as_str()?)?;
+        // `ConvertCtrsToJson` writes one `u64::MAX` sentinel entry per table; it
+        // can never be a real lookup key because the reference uses it as the
+        // empty-bucket marker.
+        if hash == u64::MAX {
+            continue;
+        }
+        let index = u32::try_from(bucket).map_err(|_error| FormatError::LimitExceeded)?;
+        entries.push((hash, index));
+    }
+    CtrTable::new(entries, values, counter_denominator).map_err(Error::from)
+}
+
+/// Decode the value columns of a `ctr_data` table.
+fn parse_blob(hashes: &[Value], stride: usize, ctr_type: CtrType) -> Result<CtrValues, Error> {
+    if ctr_type.is_mean() {
+        if stride != 3_usize {
+            return Err(FormatError::UnexpectedType.into());
+        }
+        let mut values = Vec::new();
+        let mut position = 1_usize;
+        while position < hashes.len() {
+            let Some(sum) = hashes.get(position) else {
+                return Err(FormatError::Truncated.into());
+            };
+            let Some(count) = hashes.get(position + 1) else {
+                return Err(FormatError::Truncated.into());
+            };
+            values.push(crate::ctr::CtrMean {
+                sum: narrow_f32(sum.as_f64()?)?,
+                count: count.as_i32()?,
+            });
+            position = position.checked_add(3).ok_or(FormatError::LimitExceeded)?;
+        }
+        return Ok(CtrValues::Mean(values));
+    }
+    if ctr_type.is_counter() {
+        if stride != 2_usize {
+            return Err(FormatError::UnexpectedType.into());
+        }
+        let mut values = Vec::new();
+        let mut position = 1_usize;
+        while position < hashes.len() {
+            let Some(count) = hashes.get(position) else {
+                return Err(FormatError::Truncated.into());
+            };
+            values.push(count.as_i32()?);
+            position = position.checked_add(2).ok_or(FormatError::LimitExceeded)?;
+        }
+        return Ok(CtrValues::Count(values));
+    }
+    let classes = stride.saturating_sub(1);
+    if classes < 2_usize {
+        return Err(FormatError::UnexpectedType.into());
+    }
+    let mut values = Vec::new();
+    let mut position = 1_usize;
+    while position < hashes.len() {
+        for column in 0_usize..classes {
+            let Some(count) = hashes.get(position + column) else {
+                return Err(FormatError::Truncated.into());
+            };
+            values.push(count.as_i32()?);
+        }
+        position = position.checked_add(stride).ok_or(FormatError::LimitExceeded)?;
+    }
+    Ok(CtrValues::History { counts: values, classes })
+}
+
+fn parse_hash(text: &str) -> Result<u64, FormatError> {
+    text.parse::<u64>().map_err(|_invalid_hash| FormatError::UnexpectedType)
+}
+
+fn parse_trees(root: &[(String, Value)], layout: &assemble::Layout) -> Result<Vec<RawTree>, Error> {
     let entries = required_field(root, "oblivious_trees")?.as_array()?;
     if entries.len() > MAX_TREES {
         return Err(FormatError::LimitExceeded.into());
     }
     let mut trees = Vec::with_capacity(entries.len());
     for entry in entries {
-        trees.push(parse_tree(entry, float_features)?);
+        trees.push(parse_tree(entry, layout)?);
     }
     Ok(trees)
 }
 
-fn parse_tree(value: &Value, float_features: &[FloatFeatureMeta]) -> Result<ObliviousTree, Error> {
+fn parse_tree(value: &Value, layout: &assemble::Layout) -> Result<RawTree, Error> {
     let object = value.as_object()?;
     let split_entries = required_field(object, "splits")?.as_array()?;
     let depth = split_entries.len();
@@ -170,27 +439,60 @@ fn parse_tree(value: &Value, float_features: &[FloatFeatureMeta]) -> Result<Obli
     if leaf_values.len() != expected {
         return Err(FormatError::TreeShape.into());
     }
-    let splits = parse_splits(split_entries, float_features)?;
+    let splits = parse_splits(split_entries, layout)?;
     let leaves = parse_leaves(leaf_values)?;
-    Ok(ObliviousTree::new(splits, leaves)?)
+    Ok(RawTree { splits, leaves })
 }
 
-fn parse_splits(
-    entries: &[Value],
-    float_features: &[FloatFeatureMeta],
-) -> Result<Vec<Split>, Error> {
+fn parse_splits(entries: &[Value], layout: &assemble::Layout) -> Result<Vec<usize>, Error> {
     let mut splits = Vec::with_capacity(entries.len());
     for entry in entries {
         let object = entry.as_object()?;
+        let index = required_field(object, "split_index")?.as_usize()?;
+        let split = layout.bins.get(index).ok_or(FormatError::TreeShape)?;
         let split_type = required_field(object, "split_type")?.as_str()?;
-        if split_type != "FloatFeature" {
-            return Err(UnsupportedError::FeatureType.into());
+        match split {
+            Split::Float { feature, border, .. } => {
+                if split_type != "FloatFeature" {
+                    return Err(UnsupportedError::FeatureType.into());
+                }
+                let float_index = required_field(object, "float_feature_index")?.as_usize()?;
+                let flat = layout.float_flats.get(float_index).ok_or(FormatError::TreeShape)?;
+                let declared = Border::new(required_field(object, "border")?.as_f64()?)?;
+                if feature.get() != *flat || border.get().to_bits() != declared.get().to_bits() {
+                    return Err(FormatError::TreeShape.into());
+                }
+            }
+            Split::OneHot { feature, value } => {
+                if split_type != "OneHotFeature" {
+                    return Err(UnsupportedError::FeatureType.into());
+                }
+                let cat_index = required_field(object, "cat_feature_index")?.as_usize()?;
+                let flat = layout.cat_flats.get(cat_index).ok_or(FormatError::TreeShape)?;
+                let declared = u32_bits(required_field(object, "value")?.as_i32()?);
+                if feature.get() != *flat || *value != declared {
+                    return Err(FormatError::TreeShape.into());
+                }
+            }
+            Split::Ctr { feature, border } => {
+                if split_type != "OnlineCtr" {
+                    return Err(UnsupportedError::FeatureType.into());
+                }
+                let ctr = layout
+                    .ctr_features
+                    .get(usize::try_from(*feature).map_err(|_error| FormatError::TreeShape)?)
+                    .ok_or(FormatError::TreeShape)?;
+                let declared_border = Border::new(required_field(object, "border")?.as_f64()?)?;
+                let declared_target =
+                    required_field(object, "ctr_target_border_idx")?.as_usize()?;
+                if border.get().to_bits() != declared_border.get().to_bits()
+                    || ctr.target_border != declared_target
+                {
+                    return Err(FormatError::TreeShape.into());
+                }
+            }
         }
-        let float_index = required_field(object, "float_feature_index")?.as_usize()?;
-        let meta = float_features.get(float_index).copied().ok_or(FormatError::TreeShape)?;
-        let border = Border::new(required_field(object, "border")?.as_f64()?)?;
-        let feature = FeatureIndex::new(meta.flat)?;
-        splits.push(Split::new(feature, border, meta.mode));
+        splits.push(index);
     }
     Ok(splits)
 }
@@ -218,19 +520,37 @@ mod tests {
     use super::read;
     use crate::error::{Error, FormatError, UnsupportedError};
     use crate::loss::Loss;
-    use crate::types::NanMode;
+    use crate::types::FeatureKind;
 
     const MINIMAL: &str = r#"{
         "features_info": {
             "float_features": [
-                {"flat_feature_index": 0, "nan_value_treatment": "AsIs"}
+                {"feature_index": 0, "flat_feature_index": 0, "nan_value_treatment": "AsIs", "borders": [0.5]}
             ]
         },
         "model_info": {"params": {"loss_function": {"type": "Logloss"}}},
         "oblivious_trees": [
             {
                 "splits": [
-                    {"split_type": "FloatFeature", "float_feature_index": 0, "border": 0.5}
+                    {"split_type": "FloatFeature", "float_feature_index": 0, "border": 0.5, "split_index": 0}
+                ],
+                "leaf_values": [-1.0, 1.0]
+            }
+        ],
+        "scale_and_bias": [1, [0]]
+    }"#;
+
+    const CAT: &str = r#"{
+        "features_info": {
+            "categorical_features": [
+                {"feature_index": 0, "flat_feature_index": 0, "values": [605890862]}
+            ]
+        },
+        "model_info": {"params": {"loss_function": {"type": "Logloss"}}},
+        "oblivious_trees": [
+            {
+                "splits": [
+                    {"split_type": "OneHotFeature", "cat_feature_index": 0, "value": 605890862, "split_index": 0}
                 ],
                 "leaf_values": [-1.0, 1.0]
             }
@@ -247,11 +567,20 @@ mod tests {
         let model = model(MINIMAL);
         assert_eq!(model.trees(), 1);
         assert_eq!(model.features().len(), 1);
-        assert_eq!(model.features().nan_modes(), &[NanMode::Min]);
+        assert!(matches!(model.features().kinds().first(), Some(FeatureKind::Float(_))));
         assert_eq!(model.loss(), Loss::Logloss);
         assert_eq!(model.predict(&[0.0]).expect("row is valid"), -1.0);
         assert_eq!(model.predict(&[1.0]).expect("row is valid"), 1.0);
         assert!(model.verdict(&[1.0]).expect("row is valid").probability().is_some());
+    }
+
+    #[test]
+    fn reads_a_one_hot_model() {
+        let model = model(CAT);
+        let hit = crate::Features::new().cat("Moscow");
+        let miss = crate::Features::new().cat("other");
+        assert_eq!(model.predict_features(&hit).expect("row is valid"), 1.0);
+        assert_eq!(model.predict_features(&miss).expect("row is valid"), -1.0);
     }
 
     #[test]
@@ -264,17 +593,17 @@ mod tests {
 
     #[test]
     fn a_duplicate_flat_feature_index_is_rejected() {
-        let text = MINIMAL.replace(
-            r#"{"flat_feature_index": 0, "nan_value_treatment": "AsIs"}"#,
-            r#"{"flat_feature_index": 0, "nan_value_treatment": "AsIs"},
-               {"flat_feature_index": 0, "nan_value_treatment": "AsIs"}"#,
+        let text = CAT.replace(
+            r#"{"feature_index": 0, "flat_feature_index": 0, "values": [605890862]}"#,
+            r#"{"feature_index": 0, "flat_feature_index": 0, "values": [605890862]},
+               {"feature_index": 1, "flat_feature_index": 0, "values": [605890862]}"#,
         );
         assert!(matches!(read(&text), Err(Error::Format(FormatError::DuplicateKey))));
     }
 
     #[test]
-    fn a_non_float_split_is_unsupported() {
-        let text = MINIMAL.replace("\"FloatFeature\"", "\"OneHotFeature\"");
+    fn an_unknown_split_type_is_unsupported() {
+        let text = MINIMAL.replace("\"FloatFeature\"", "\"Something\"");
         assert!(matches!(read(&text), Err(Error::Unsupported(UnsupportedError::FeatureType))));
     }
 
@@ -284,16 +613,80 @@ mod tests {
         assert!(matches!(read(&text), Err(Error::Unsupported(UnsupportedError::Loss))));
     }
 
+    const CTR: &str = r#"{
+        "features_info": {
+            "categorical_features": [
+                {"feature_index": 0, "flat_feature_index": 0}
+            ],
+            "ctrs": [
+                {
+                    "identifier": "{\"identifier\":[{\"cat_feature_index\":0,\"combination_element\":\"cat_feature_value\"}],\"type\":\"Counter\"}",
+                    "elements": [{"cat_feature_index": 0, "combination_element": "cat_feature_value"}],
+                    "ctr_type": "Counter",
+                    "prior_numerator": 0,
+                    "prior_denomerator": 1,
+                    "shift": 0,
+                    "scale": 1,
+                    "target_border_idx": 0,
+                    "borders": [0.5]
+                }
+            ]
+        },
+        "ctr_data": {
+            "{\"identifier\":[{\"cat_feature_index\":0,\"combination_element\":\"cat_feature_value\"}],\"type\":\"Counter\"}": {
+                "hash_stride": 2,
+                "counter_denominator": 2,
+                "hash_map": ["16670418538649264618", 2]
+            }
+        },
+        "model_info": {"params": {"loss_function": {"type": "Logloss"}}},
+        "oblivious_trees": [
+            {
+                "splits": [
+                    {"split_type": "OnlineCtr", "split_index": 0, "border": 0.5, "ctr_target_border_idx": 0}
+                ],
+                "leaf_values": [-1.0, 1.0]
+            }
+        ],
+        "scale_and_bias": [1, [0]]
+    }"#;
+
     #[test]
-    fn categorical_and_ctr_models_are_unsupported() {
+    fn reads_a_ctr_model() {
+        let model = model(CTR);
+        let hit = crate::Features::new().cat("a");
+        let miss = crate::Features::new().cat("zzz");
+        assert_eq!(model.predict_features(&hit).expect("row is valid"), 1.0);
+        assert_eq!(model.predict_features(&miss).expect("row is valid"), -1.0);
+    }
+
+    #[test]
+    fn a_missing_ctr_table_is_rejected() {
+        let (before, rest) = CTR.split_once("\"ctr_data\"").expect("key is present");
+        let (_table, after) = rest.split_once("\"model_info\"").expect("next key is present");
+        let broken = format!("{before}\"ctr_data\": {{}},\n        \"model_info\"{after}");
+        assert!(matches!(read(&broken), Err(Error::Format(FormatError::MissingField))));
+    }
+
+    #[test]
+    fn a_counter_table_requires_the_denominator() {
+        let text = CTR.replace("\"counter_denominator\": 2,", "");
+        assert!(matches!(read(&text), Err(Error::Format(FormatError::MissingField))));
+    }
+
+    #[test]
+    fn a_ctr_stride_that_does_not_fit_the_blob_is_rejected() {
+        let text = CTR.replace("\"hash_stride\": 2", "\"hash_stride\": 3");
+        assert!(matches!(read(&text), Err(Error::Format(FormatError::UnexpectedType))));
+    }
+
+    #[test]
+    fn text_features_are_unsupported() {
         let text = MINIMAL.replace(
             "\"float_features\"",
-            "\"categorical_features\": [{\"flat_feature_index\": 1}], \"float_features\"",
+            "\"text_features\": [{\"flat_feature_index\": 1}], \"float_features\"",
         );
         assert!(matches!(read(&text), Err(Error::Unsupported(UnsupportedError::FeatureType))));
-        let other =
-            MINIMAL.replace("\"float_features\"", "\"ctr_data\": \"AAAA\", \"float_features\"");
-        assert!(matches!(read(&other), Err(Error::Unsupported(UnsupportedError::CtrType))));
     }
 
     #[test]
@@ -303,8 +696,20 @@ mod tests {
     }
 
     #[test]
+    fn a_split_index_that_does_not_fit_the_bin_table_is_rejected() {
+        let text = MINIMAL.replace("\"split_index\": 0", "\"split_index\": 9");
+        assert!(matches!(read(&text), Err(Error::Format(FormatError::TreeShape))));
+    }
+
+    #[test]
+    fn a_declared_border_must_match_the_feature_table() {
+        let text = MINIMAL.replace("\"border\": 0.5", "\"border\": 0.25");
+        assert!(matches!(read(&text), Err(Error::Format(FormatError::TreeShape))));
+    }
+
+    #[test]
     fn a_border_that_overflows_f32_is_rejected() {
-        let text = MINIMAL.replace("0.5", "1e300");
+        let text = MINIMAL.replace("[0.5]", "[1e300]");
         assert!(matches!(read(&text), Err(Error::Format(FormatError::NonFiniteValue))));
     }
 
@@ -332,7 +737,6 @@ mod tests {
 
     #[test]
     fn a_treatment_that_is_not_in_the_model_format_is_unsupported() {
-        // `Forbidden` is a training option; CatBoost writes only AsIs, AsFalse and AsTrue.
         let forbidden = MINIMAL.replace("\"AsIs\"", "\"Forbidden\"");
         assert!(matches!(read(&forbidden), Err(Error::Unsupported(UnsupportedError::FeatureType))));
     }

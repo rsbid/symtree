@@ -34,11 +34,21 @@ pub(crate) const MAX_CORE_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum number of float-feature borders in one model.
 pub(crate) const MAX_BORDERS: usize = 10_000_000;
 
+/// Maximum number of CTR tables in one model.
+pub(crate) const MAX_CTR_TABLES: usize = 100_000;
+
+/// Maximum number of buckets in one CTR table.
+pub(crate) const MAX_CTR_BUCKETS: usize = 10_000_000;
+
+/// Maximum number of one-hot hashes across one model.
+pub(crate) const MAX_CATEGORICAL_VALUES: usize = 10_000_000;
+
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_BORDERS, MAX_CORE_BYTES, MAX_DEPTH, MAX_FEATURES, MAX_FILE_BYTES, MAX_JSON_BYTES,
-        MAX_JSON_DEPTH, MAX_JSON_NODES, MAX_TREES,
+        MAX_BORDERS, MAX_CATEGORICAL_VALUES, MAX_CORE_BYTES, MAX_CTR_BUCKETS, MAX_CTR_TABLES,
+        MAX_DEPTH, MAX_FEATURES, MAX_FILE_BYTES, MAX_JSON_BYTES, MAX_JSON_DEPTH, MAX_JSON_NODES,
+        MAX_TREES,
     };
 
     #[test]
@@ -53,6 +63,9 @@ mod tests {
         assert_eq!(MAX_FILE_BYTES, 256 * 1024 * 1024);
         assert_eq!(MAX_CORE_BYTES, 256 * 1024 * 1024);
         assert_eq!(MAX_BORDERS, 10_000_000);
+        assert_eq!(MAX_CTR_TABLES, 100_000);
+        assert_eq!(MAX_CTR_BUCKETS, 10_000_000);
+        assert_eq!(MAX_CATEGORICAL_VALUES, 10_000_000);
     }
 
     #[test]

@@ -1,42 +1,45 @@
 //! The prediction kernel: leaf selection, tree sum and post-processing.
 //!
-//! The kernel is `f64` for the sum but compares features and borders as
-//! `f32`, exactly like CatBoost. It borrows the model and the feature slice
-//! and allocates nothing.
+//! The kernel is `f64` for the sum but compares features and borders as `f32`,
+//! exactly like CatBoost. It borrows the model and the row and allocates
+//! nothing.
 
 use crate::error::{Error, FormatError, ShapeError};
-use crate::model::{Model, ObliviousTree, Verdict};
-use crate::types::{Border, NanMode, narrow_to_f32};
+use crate::features::{FeatureValue, Features};
+use crate::model::{Model, ObliviousTree, Split, Verdict};
+use crate::row::{FeatureRow, FloatRow, Row};
+use crate::types::{FeatureKind, float_goes_right};
 
 impl Model {
-    /// Score one feature vector.
+    /// Score one float feature vector.
     ///
     /// Features are in the model's flat feature order. The result is the raw
-    /// value after `scale` and `bias`, before any link function.
+    /// value after `scale` and `bias`, before any link function. A model with
+    /// categorical features needs [`Model::predict_features`].
     ///
     /// # Errors
     ///
     /// Returns [`ShapeError::WrongLength`] when the row length differs from
-    /// the length reported by [`Model::features`], and
+    /// the length reported by [`Model::features`], [`ShapeError::FeatureType`]
+    /// when the model has a categorical feature, and
     /// [`ShapeError::NanForbidden`] when a `NaN` reaches a feature whose mode
-    /// is [`NanMode::Forbidden`].
+    /// is [`crate::NanMode::Forbidden`].
     pub fn predict(&self, features: &[f64]) -> Result<f64, Error> {
         Ok(self.verdict(features)?.raw())
     }
 
-    /// Score one feature vector and expose the probability when the loss has
-    /// a link function.
+    /// Score one float feature vector and expose the probability when the loss
+    /// has a link function.
     ///
     /// # Errors
     ///
     /// The same shape errors as [`Model::predict`].
     pub fn verdict(&self, features: &[f64]) -> Result<Verdict, Error> {
-        let raw = self.sum_trees(features)?;
-        let approx = self.scale_and_bias().apply(raw);
-        Ok(Verdict::new(approx, self.loss().probability(approx)))
+        let row = self.float_row(features)?;
+        self.verdict_for(&row)
     }
 
-    /// Score many rows with one output allocation.
+    /// Score many float rows with one output allocation.
     ///
     /// # Errors
     ///
@@ -45,7 +48,7 @@ impl Model {
     pub fn predict_many(&self, rows: &[&[f64]]) -> Result<Vec<f64>, Error> {
         let mut scores = Vec::with_capacity(rows.len());
         for row in rows {
-            scores.push(self.verdict(row)?.raw());
+            scores.push(self.predict(row)?);
         }
         Ok(scores)
     }
@@ -59,72 +62,163 @@ impl Model {
     ///
     /// The same shape errors as [`Model::predict`].
     pub fn leaf_indexes(&self, features: &[f64]) -> Result<Vec<usize>, Error> {
-        check_length(features, self.features().len())?;
-        let mut indexes = Vec::with_capacity(self.trees());
-        for tree in self.tree_slices() {
-            indexes.push(leaf_index(tree, features)?);
-        }
-        Ok(indexes)
+        let row = self.float_row(features)?;
+        self.leaf_indexes_for(&row)
     }
 
-    fn sum_trees(&self, features: &[f64]) -> Result<f64, Error> {
-        check_length(features, self.features().len())?;
+    /// Score one row that may mix floats and categories.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShapeError::WrongLength`] when the row length differs from the
+    /// model, and [`ShapeError::FeatureType`] when a value is not the kind the
+    /// model expects at that position.
+    pub fn predict_features(&self, features: &Features) -> Result<f64, Error> {
+        let row = self.feature_row(features)?;
+        Ok(self.verdict_for(&row)?.raw())
+    }
+
+    /// Score one mixed row and expose the probability when the loss has a link
+    /// function.
+    ///
+    /// # Errors
+    ///
+    /// The same shape errors as [`Model::predict_features`].
+    pub fn verdict_features(&self, features: &Features) -> Result<Verdict, Error> {
+        let row = self.feature_row(features)?;
+        self.verdict_for(&row)
+    }
+
+    /// Score many mixed rows with one output allocation.
+    ///
+    /// # Errors
+    ///
+    /// The row that fails is reported with the same shape errors as
+    /// [`Model::predict_features`].
+    pub fn predict_many_features(&self, rows: &[Features]) -> Result<Vec<f64>, Error> {
+        let mut scores = Vec::with_capacity(rows.len());
+        for row in rows {
+            scores.push(self.predict_features(row)?);
+        }
+        Ok(scores)
+    }
+
+    /// The leaf index selected in every tree for a mixed row.
+    ///
+    /// # Errors
+    ///
+    /// The same shape errors as [`Model::predict_features`].
+    pub fn leaf_indexes_features(&self, features: &Features) -> Result<Vec<usize>, Error> {
+        let row = self.feature_row(features)?;
+        self.leaf_indexes_for(&row)
+    }
+
+    fn float_row<'values>(&self, values: &'values [f64]) -> Result<FloatRow<'values>, ShapeError> {
+        check_length(values.len(), self.features().len())?;
+        if let Some(index) = self.features().first_category() {
+            return Err(ShapeError::FeatureType { index });
+        }
+        Ok(FloatRow::new(values))
+    }
+
+    fn feature_row<'values>(
+        &self,
+        values: &'values Features,
+    ) -> Result<FeatureRow<'values>, ShapeError> {
+        check_length(values.len(), self.features().len())?;
+        for (index, kind) in self.features().kinds().iter().enumerate() {
+            let value = values.get(index).ok_or(ShapeError::FeatureType { index })?;
+            let matches = matches!(
+                (*kind, value),
+                (FeatureKind::Float(_), FeatureValue::Float(_))
+                    | (FeatureKind::Category, FeatureValue::Category { .. })
+            );
+            if !matches {
+                return Err(ShapeError::FeatureType { index });
+            }
+        }
+        Ok(FeatureRow::new(values))
+    }
+
+    fn verdict_for(&self, row: &impl Row) -> Result<Verdict, Error> {
+        let raw = self.sum_trees(row)?;
+        let approx = self.scale_and_bias().apply(raw);
+        Ok(Verdict::new(approx, self.loss().probability(approx)))
+    }
+
+    fn sum_trees(&self, row: &impl Row) -> Result<f64, Error> {
         let mut raw = 0.0_f64;
         for tree in self.tree_slices() {
-            let index = leaf_index(tree, features)?;
+            let index = self.leaf_index(tree, row)?;
             let leaf = tree.leaf_values().get(index).copied().ok_or(FormatError::TreeShape)?;
             raw += leaf;
         }
         Ok(raw)
     }
-}
 
-const fn check_length(features: &[f64], expected: usize) -> Result<(), ShapeError> {
-    if features.len() == expected {
-        Ok(())
-    } else {
-        Err(ShapeError::WrongLength { expected, actual: features.len() })
-    }
-}
-
-/// A split must point inside the feature map; both readers reject a model where it does not,
-/// so a miss here is a model defect surfaced at predict time, not a caller mistake.
-fn leaf_index(tree: &ObliviousTree, features: &[f64]) -> Result<usize, Error> {
-    let mut index = 0_usize;
-    for (position, split) in tree.splits().iter().enumerate() {
-        let value = features.get(split.feature().get()).copied().ok_or(FormatError::TreeShape)?;
-        if goes_right(value, split.nan_mode(), split.border())? {
-            index |= 1_usize << position;
+    fn leaf_indexes_for(&self, row: &impl Row) -> Result<Vec<usize>, Error> {
+        let mut indexes = Vec::with_capacity(self.trees());
+        for tree in self.tree_slices() {
+            indexes.push(self.leaf_index(tree, row)?);
         }
+        Ok(indexes)
     }
-    Ok(index)
+
+    /// Select the leaf of one tree. Both readers validate every split at load,
+    /// so a missing feature or table here is a model defect, not caller input;
+    /// it is still a typed error rather than a silent branch.
+    fn leaf_index(&self, tree: &ObliviousTree, row: &impl Row) -> Result<usize, Error> {
+        let mut index = 0_usize;
+        for (position, split) in tree.splits().iter().enumerate() {
+            let right = match split {
+                Split::Float { feature, border, nan_mode } => {
+                    let value = row.float(*feature)?;
+                    float_goes_right(value, *nan_mode, *border)?
+                }
+                Split::OneHot { feature, value } => row.category(*feature)? == *value,
+                Split::Ctr { feature, border } => self.ctr_split(*feature, *border, row)?,
+            };
+            if right {
+                index |= 1_usize << position;
+            }
+        }
+        Ok(index)
+    }
+
+    fn ctr_split(
+        &self,
+        feature: u32,
+        border: crate::types::Border,
+        row: &impl Row,
+    ) -> Result<bool, Error> {
+        let feature_index = usize::try_from(feature).map_err(|_error| FormatError::TreeShape)?;
+        let ctr = self.ctr_feature(feature_index)?;
+        let table = self.ctr_table(ctr.table)?;
+        let value = ctr.evaluate(table, row)?;
+        Ok(value > border.get())
+    }
 }
 
-fn goes_right(value: f64, nan_mode: NanMode, border: Border) -> Result<bool, ShapeError> {
-    if value.is_nan() {
-        match nan_mode {
-            NanMode::Min => Ok(false),
-            NanMode::Max => Ok(true),
-            NanMode::Forbidden => Err(ShapeError::NanForbidden),
-        }
-    } else {
-        Ok(narrow_to_f32(value) > border.get())
-    }
+const fn check_length(actual: usize, expected: usize) -> Result<(), ShapeError> {
+    if actual == expected { Ok(()) } else { Err(ShapeError::WrongLength { expected, actual }) }
 }
 
 #[cfg(test)]
 mod tests {
     #![expect(
+        clippy::assertions_on_result_states,
         clippy::default_numeric_fallback,
         clippy::expect_used,
         reason = "test literals are inferred from the API and a panic is a failed test"
     )]
 
     use super::Model;
+    use crate::ctr::{CtrFeature, CtrTable, CtrType, CtrValues, Projection};
     use crate::error::{FormatError, ShapeError};
+    use crate::features::Features;
     use crate::loss::Loss;
-    use crate::model::{FeatureMap, ObliviousTree, ScaleAndBias, Split};
-    use crate::types::{Border, FeatureIndex, NanMode};
+    use crate::model::{FeatureMap, ModelParts, ObliviousTree, ScaleAndBias, Split};
+    use crate::types::{Border, FeatureIndex, FeatureKind, NanMode};
 
     fn border(value: f64) -> Border {
         Border::new(value).expect("test borders are finite")
@@ -135,7 +229,7 @@ mod tests {
     }
 
     fn split(feature_index: usize, border_value: f64, mode: NanMode) -> Split {
-        Split::new(feature(feature_index), border(border_value), mode)
+        Split::float(feature(feature_index), border(border_value), mode)
     }
 
     #[expect(
@@ -152,14 +246,33 @@ mod tests {
         loss: Loss,
     ) -> Model {
         let tree = ObliviousTree::new(splits, leaves).expect("test tree is valid");
-        let features = FeatureMap::new(vec![mode; feature_count]);
+        let features = FeatureMap::new(vec![FeatureKind::Float(mode); feature_count]);
         let scale_and_bias = ScaleAndBias::new(scale, bias).expect("test scale is finite");
-        Model::new(vec![tree], features, scale_and_bias, loss)
+        Model::new(ModelParts {
+            trees: vec![tree],
+            features,
+            scale_and_bias,
+            loss,
+            ctr_features: Vec::new(),
+            ctr_tables: Vec::new(),
+        })
     }
 
     fn two_level(mode: NanMode) -> Model {
         let splits = vec![split(0, 0.5, mode), split(1, 1.5, mode)];
         model_with(splits, vec![10.0, 11.0, 12.0, 13.0], 2, mode, 1.0, 0.0, Loss::Rmse)
+    }
+
+    fn categorical(features: Vec<FeatureKind>) -> Model {
+        let tree = ObliviousTree::new(vec![], vec![1.0]).expect("tree is valid");
+        Model::new(ModelParts {
+            trees: vec![tree],
+            features: FeatureMap::new(features),
+            scale_and_bias: ScaleAndBias::new(1.0, 0.0).expect("scale is finite"),
+            loss: Loss::Logloss,
+            ctr_features: Vec::new(),
+            ctr_tables: Vec::new(),
+        })
     }
 
     #[test]
@@ -183,7 +296,6 @@ mod tests {
     #[test]
     fn the_comparison_is_strict() {
         let model = two_level(NanMode::Min);
-        // A value equal to the border belongs to the left branch: the comparison is `>`, not `>=`.
         assert_eq!(model.predict(&[0.5, 0.0]).expect("row is valid"), 10.0);
         let next = f32::from_bits(0.5_f32.to_bits() + 1);
         assert_eq!(model.predict(&[f64::from(next), 0.0]).expect("row is valid"), 11.0);
@@ -192,8 +304,6 @@ mod tests {
     #[test]
     fn the_comparison_happens_after_narrowing_to_f32() {
         let model = two_level(NanMode::Min);
-        // Exactly halfway between the border and its f32 successor: narrowing rounds to the
-        // border, so CatBoost takes the left branch. Comparing in f64 would take the right.
         let next = f32::from_bits(0.5_f32.to_bits() + 1);
         let midpoint = f64::from(next).midpoint(0.5);
         assert_ne!(midpoint.to_bits(), 0.5_f64.to_bits(), "the probe must differ from the border");
@@ -207,10 +317,8 @@ mod tests {
         let max = two_level(NanMode::Max);
         assert_eq!(max.predict(&[f64::NAN, 0.0]).expect("row is valid"), 11.0);
         let forbidden = two_level(NanMode::Forbidden);
-        assert!(matches!(
-            forbidden.predict(&[f64::NAN, 0.0]),
-            Err(crate::Error::Shape(ShapeError::NanForbidden))
-        ));
+        let result = forbidden.predict(&[f64::NAN, 0.0]);
+        assert!(matches!(result, Err(crate::Error::Shape(ShapeError::NanForbidden))));
     }
 
     #[test]
@@ -253,16 +361,90 @@ mod tests {
     #[test]
     fn an_inconsistent_tree_cannot_reach_the_leaf_sum() {
         let tree = ObliviousTree::new(vec![], vec![1.0]).expect("tree is valid");
-        let model = Model::new(
-            vec![tree],
-            FeatureMap::new(Vec::new()),
-            ScaleAndBias::new(1.0, 0.0).expect("scale is finite"),
-            Loss::Rmse,
-        );
+        let model = Model::new(ModelParts {
+            trees: vec![tree],
+            features: FeatureMap::new(Vec::new()),
+            scale_and_bias: ScaleAndBias::new(1.0, 0.0).expect("scale is finite"),
+            loss: Loss::Rmse,
+            ctr_features: Vec::new(),
+            ctr_tables: Vec::new(),
+        });
         assert_eq!(model.predict(&[]).expect("empty row is valid").to_bits(), 1.0_f64.to_bits());
         assert!(matches!(
             ObliviousTree::new(vec![split(0, 0.0, NanMode::Min)], vec![]),
             Err(FormatError::TreeShape)
         ));
+    }
+
+    #[test]
+    fn a_float_row_is_rejected_for_a_categorical_model() {
+        let model = categorical(vec![FeatureKind::Category]);
+        assert!(matches!(
+            model.predict(&[0.0]),
+            Err(crate::Error::Shape(ShapeError::FeatureType { index: 0 }))
+        ));
+    }
+
+    #[test]
+    fn a_feature_row_must_match_the_kind_at_every_position() {
+        let model = categorical(vec![FeatureKind::Float(NanMode::Min), FeatureKind::Category]);
+        let good = Features::new().float(1.0).cat("a");
+        assert!(model.predict_features(&good).is_ok());
+        let swapped = Features::new().cat("a").float(1.0);
+        assert!(matches!(
+            model.predict_features(&swapped),
+            Err(crate::Error::Shape(ShapeError::FeatureType { index: 0 }))
+        ));
+        let short = Features::new().float(1.0);
+        assert!(matches!(
+            model.predict_features(&short),
+            Err(crate::Error::Shape(ShapeError::WrongLength { expected: 2, actual: 1 }))
+        ));
+    }
+
+    fn ctr_model() -> Model {
+        let ctr = CtrFeature {
+            table: 0,
+            ctr_type: CtrType::Borders,
+            target_border: 0,
+            prior_num: 0.0,
+            prior_denom: 1.0,
+            shift: 0.0,
+            scale: 1.0,
+            projection: Projection {
+                cats: vec![feature(0)],
+                floats: Vec::new(),
+                one_hots: Vec::new(),
+            },
+        };
+        let hash =
+            crate::hash::combine(0, crate::hash::sign_extend(crate::hash::category_hash("a")));
+        let table = CtrTable::new(
+            vec![(hash, 0_u32)],
+            CtrValues::History { counts: vec![0, 10], classes: 2 },
+            0,
+        )
+        .expect("table is valid");
+        let tree = ObliviousTree::new(vec![Split::ctr(0, border(0.5))], vec![1.0, 2.0])
+            .expect("tree is valid");
+        Model::new(ModelParts {
+            trees: vec![tree],
+            features: FeatureMap::new(vec![FeatureKind::Category]),
+            scale_and_bias: ScaleAndBias::new(1.0, 0.0).expect("scale is finite"),
+            loss: Loss::Rmse,
+            ctr_features: vec![ctr],
+            ctr_tables: vec![table],
+        })
+    }
+
+    #[test]
+    fn a_ctr_split_uses_the_table_lookup() {
+        let model = ctr_model();
+        let hit = Features::new().cat("a");
+        let miss = Features::new().cat("b");
+        assert_eq!(model.predict_features(&hit).expect("row is valid"), 2.0);
+        assert_eq!(model.predict_features(&miss).expect("row is valid"), 1.0);
+        assert_eq!(model.leaf_indexes_features(&miss).expect("row is valid"), vec![0]);
+        assert_eq!(model.leaf_indexes_features(&hit).expect("row is valid"), vec![1]);
     }
 }

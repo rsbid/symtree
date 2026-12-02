@@ -1,24 +1,33 @@
 //! CatBoost `.cbm` container → validated in-memory model.
 //!
 //! The container is `CBM1`, a little-endian `u32` core length and one
-//! `FlatBuffers` `TModelCore`. The reader is hand-written: the schema is not
+//! `FlatBuffers` `TModelCore`. When the core names a `static_provider_v1` part,
+//! the CTR tables follow the core as a `u32` table count and one length-prefixed
+//! `FlatBuffers` table each. The reader is hand-written: the schema is not
 //! generated and the build stays dependency-free. Every offset is bounds
 //! checked, every count is validated before its `Vec` is sized, and a model
 //! this reader does not support is a typed error rather than a silent skip.
 //!
-//! The binary core holds the trees and the feature/border table; the JSON
-//! metadata string in `InfoMap` supplies the loss name. That split is why the
-//! JSON parser is reused here instead of growing a second one.
+//! The binary core holds the trees, the feature table and the CTR descriptors;
+//! the JSON metadata string in `InfoMap` supplies the loss name. That split is
+//! why the JSON parser is reused here instead of growing a second one.
 
 mod flatbuffers;
 
 use self::flatbuffers::{Buffer, Table, Vector};
+use crate::assemble::{
+    self, CatSpec, CtrSpec, FeatureSpec, FloatSpec, OneHotSpec, RawProjection, RawTree,
+};
+use crate::ctr::{CtrBaseKey, CtrTable, CtrType, CtrValues};
 use crate::error::{Error, FormatError, UnsupportedError};
 use crate::json;
-use crate::limits::{MAX_BORDERS, MAX_CORE_BYTES, MAX_DEPTH, MAX_FEATURES, MAX_TREES};
+use crate::limits::{
+    MAX_BORDERS, MAX_CATEGORICAL_VALUES, MAX_CORE_BYTES, MAX_CTR_BUCKETS, MAX_CTR_TABLES,
+    MAX_DEPTH, MAX_FEATURES, MAX_TREES,
+};
 use crate::loss::Loss;
-use crate::model::{FeatureMap, Model, ObliviousTree, ScaleAndBias, Split};
-use crate::types::{Border, FeatureIndex, NanMode};
+use crate::model::{Model, ModelParts, ScaleAndBias};
+use crate::types::{Border, NanMode};
 
 /// The only core layout this reader supports.
 const FORMAT_VERSION: &str = "FlabuffersModel_v1";
@@ -26,27 +35,40 @@ const FORMAT_VERSION: &str = "FlabuffersModel_v1";
 /// The CatBoost container magic.
 const SIGNATURE: &[u8] = b"CBM1";
 
+/// The identifier of the CTR provider part in model metadata.
+const CTR_PART: &str = "static_provider_v1";
+
 /// Read a CatBoost `.cbm` file.
 pub(crate) fn read(bytes: &[u8]) -> Result<Model, Error> {
-    let core = core(bytes)?;
+    let (core, tail) = split(bytes)?;
     let buffer = Buffer::new(core);
     let root = buffer.root()?;
     check_version(buffer, root)?;
     let trees = buffer.table_field(root, 1)?.ok_or(FormatError::MissingField)?;
-    let parts = buffer.vector(root, 3, 4)?;
-    if parts.is_some_and(|vector| vector.len() > 0_usize) {
-        return Err(UnsupportedError::FeatureType.into());
-    }
-    let end = 8_usize.checked_add(core.len()).ok_or(FormatError::LimitExceeded)?;
-    if end != bytes.len() {
-        return Err(FormatError::TrailingBytes.into());
-    }
+    let parts = read_part_ids(buffer, root)?;
     let loss = parse_loss(find_params(buffer, root)?)?;
-    read_model(buffer, trees, loss)
+    if buffer.i32_field(trees, 0)?.unwrap_or(1_i32) != 1_i32 {
+        return Err(UnsupportedError::Loss.into());
+    }
+    reject_unsupported_tables(buffer, trees)?;
+    let features = read_features(buffer, trees)?;
+    let tables = read_tables(&parts, tail)?;
+    let layout = assemble::layout(&features, tables)?;
+    let raw = read_forest(buffer, trees)?;
+    let forest = assemble::build_trees(&raw, &layout.bins)?;
+    let scale_and_bias = read_scale_and_bias(buffer, trees)?;
+    Ok(Model::new(ModelParts {
+        trees: forest,
+        features: layout.features,
+        scale_and_bias,
+        loss,
+        ctr_features: layout.ctr_features,
+        ctr_tables: layout.ctr_tables,
+    }))
 }
 
 /// Split `CBM1` from its `FlatBuffers` core, checking the declared core length.
-fn core(bytes: &[u8]) -> Result<&[u8], Error> {
+fn split(bytes: &[u8]) -> Result<(&[u8], &[u8]), Error> {
     if bytes.len() < 8_usize {
         return Err(FormatError::Truncated.into());
     }
@@ -62,15 +84,224 @@ fn core(bytes: &[u8]) -> Result<&[u8], Error> {
         return Err(FormatError::LimitExceeded.into());
     }
     let end = 8_usize.checked_add(length).ok_or(FormatError::LimitExceeded)?;
-    if end > bytes.len() {
-        return Err(FormatError::Truncated.into());
-    }
-    bytes.get(8_usize..end).ok_or_else(|| FormatError::Truncated.into())
+    let core = bytes.get(8_usize..end).ok_or(FormatError::Truncated)?;
+    let tail = bytes.get(end..).ok_or(FormatError::Truncated)?;
+    Ok((core, tail))
 }
 
 fn check_version(buffer: Buffer<'_>, root: Table) -> Result<(), Error> {
     let version = buffer.string(root, 0_usize)?.ok_or(FormatError::MissingField)?;
     if version == FORMAT_VERSION { Ok(()) } else { Err(UnsupportedError::ContainerVersion.into()) }
+}
+
+/// Model parts follow the core in the order this vector declares them.
+fn read_part_ids(buffer: Buffer<'_>, root: Table) -> Result<Vec<&str>, Error> {
+    let Some(vector) = buffer.vector(root, 3_usize, 4_usize)? else {
+        return Ok(Vec::new());
+    };
+    if vector.len() > 3_usize {
+        return Err(FormatError::LimitExceeded.into());
+    }
+    let mut parts = Vec::with_capacity(vector.len());
+    for index in 0_usize..vector.len() {
+        parts.push(buffer.string_element(vector, index)?);
+    }
+    Ok(parts)
+}
+
+/// Parse the CTR part. Text and embedding parts are unsupported; an unknown
+/// part name is a model this crate does not read, not a model to skip.
+fn read_tables(parts: &[&str], tail: &[u8]) -> Result<Vec<(CtrBaseKey, CtrTable)>, Error> {
+    if parts.is_empty() {
+        return if tail.is_empty() {
+            Ok(Vec::new())
+        } else {
+            Err(FormatError::TrailingBytes.into())
+        };
+    }
+    if parts.len() != 1_usize || parts.first() != Some(&CTR_PART) {
+        return Err(UnsupportedError::FeatureType.into());
+    }
+    read_ctr_data(tail)
+}
+
+fn read_ctr_data(tail: &[u8]) -> Result<Vec<(CtrBaseKey, CtrTable)>, Error> {
+    let (count, mut position) = read_u32(tail, 0_usize)?;
+    let count = usize::try_from(count).map_err(|_error| FormatError::LimitExceeded)?;
+    if count > MAX_CTR_TABLES {
+        return Err(FormatError::LimitExceeded.into());
+    }
+    let mut tables = Vec::with_capacity(count);
+    for _table in 0_usize..count {
+        let (size, next) = read_u32(tail, position)?;
+        let size = usize::try_from(size).map_err(|_error| FormatError::LimitExceeded)?;
+        let end = next.checked_add(size).ok_or(FormatError::LimitExceeded)?;
+        let slice = tail.get(next..end).ok_or(FormatError::Truncated)?;
+        position = end;
+        let (key, table) = read_ctr_table(slice)?;
+        tables.push((key, table));
+    }
+    if position != tail.len() {
+        return Err(FormatError::TrailingBytes.into());
+    }
+    Ok(tables)
+}
+
+fn read_u32(bytes: &[u8], position: usize) -> Result<(u32, usize), FormatError> {
+    let end = position.checked_add(4).ok_or(FormatError::Truncated)?;
+    let slice = bytes.get(position..end).ok_or(FormatError::Truncated)?;
+    let array: [u8; 4] = slice.try_into().map_err(|_error| FormatError::Truncated)?;
+    Ok((u32::from_le_bytes(array), end))
+}
+
+fn read_ctr_table(slice: &[u8]) -> Result<(CtrBaseKey, CtrTable), Error> {
+    let buffer = Buffer::new(slice);
+    let root = buffer.root()?;
+    let base = buffer.table_field(root, 0_usize)?.ok_or(FormatError::MissingField)?;
+    let key = read_base_key(buffer, base)?;
+    let indexes = buffer.vector(root, 1_usize, 1_usize)?;
+    let indexes = match indexes {
+        Some(vector) => buffer.raw_bytes(vector)?,
+        None => &[],
+    };
+    if indexes.len() % 12_usize != 0 {
+        return Err(FormatError::Truncated.into());
+    }
+    let blob = buffer.vector(root, 2_usize, 1_usize)?;
+    let blob = match blob {
+        Some(vector) => buffer.raw_bytes(vector)?,
+        None => &[],
+    };
+    let counter_denominator = buffer.i32_field(root, 3_usize)?.unwrap_or(0_i32);
+    let classes = buffer.i32_field(root, 4_usize)?.unwrap_or(0_i32);
+    let values = parse_blob(blob, key.ctr_type, classes)?;
+    let mut entries = Vec::with_capacity(indexes.len() / 12);
+    for chunk in indexes.chunks_exact(12) {
+        let hash = chunk.get(0_usize..8_usize).ok_or(FormatError::Truncated)?;
+        let hash: [u8; 8] = hash.try_into().map_err(|_error| FormatError::Truncated)?;
+        let hash = u64::from_le_bytes(hash);
+        if hash == u64::MAX {
+            continue;
+        }
+        let index = chunk.get(8_usize..12_usize).ok_or(FormatError::Truncated)?;
+        let index: [u8; 4] = index.try_into().map_err(|_error| FormatError::Truncated)?;
+        entries.push((hash, u32::from_le_bytes(index)));
+    }
+    let table = CtrTable::new(entries, values, counter_denominator)?;
+    Ok((key, table))
+}
+
+fn read_base_key(buffer: Buffer<'_>, base: Table) -> Result<CtrBaseKey, Error> {
+    let combination = buffer.table_field(base, 0_usize)?.ok_or(FormatError::MissingField)?;
+    let projection = read_projection(buffer, combination)?;
+    let ctr_type = CtrType::from_u8(buffer.u8_field(base, 1_usize)?.unwrap_or(0_u8))?;
+    let classifier = buffer.i32_field(base, 2_usize)?.unwrap_or(0_i32);
+    let target_classifier =
+        u32::try_from(classifier).map_err(|_error| FormatError::UnexpectedType)?;
+    Ok(CtrBaseKey {
+        cats: projection.cats,
+        floats: projection
+            .floats
+            .iter()
+            .map(|(index, border)| (*index, border.get().to_bits()))
+            .collect(),
+        one_hots: projection.one_hots,
+        ctr_type,
+        target_classifier,
+    })
+}
+
+fn parse_blob(blob: &[u8], ctr_type: CtrType, classes: i32) -> Result<CtrValues, Error> {
+    if ctr_type.is_mean() {
+        if blob.len() % 8_usize != 0 {
+            return Err(FormatError::Truncated.into());
+        }
+        let mut values = Vec::with_capacity(blob.len() / 8);
+        for chunk in blob.chunks_exact(8) {
+            let sum = chunk.get(0_usize..4_usize).ok_or(FormatError::Truncated)?;
+            let sum: [u8; 4] = sum.try_into().map_err(|_error| FormatError::Truncated)?;
+            let count = chunk.get(4_usize..8_usize).ok_or(FormatError::Truncated)?;
+            let count: [u8; 4] = count.try_into().map_err(|_error| FormatError::Truncated)?;
+            let sum = f32::from_le_bytes(sum);
+            if !sum.is_finite() {
+                return Err(FormatError::NonFiniteValue.into());
+            }
+            values.push(crate::ctr::CtrMean { sum, count: i32::from_le_bytes(count) });
+        }
+        return Ok(CtrValues::Mean(values));
+    }
+    if ctr_type.is_counter() {
+        if blob.len() % 4_usize != 0 {
+            return Err(FormatError::Truncated.into());
+        }
+        let mut values = Vec::with_capacity(blob.len() / 4);
+        for chunk in blob.chunks_exact(4) {
+            let value: [u8; 4] = chunk.try_into().map_err(|_error| FormatError::Truncated)?;
+            values.push(i32::from_le_bytes(value));
+        }
+        return Ok(CtrValues::Count(values));
+    }
+    if classes <= 0_i32 {
+        return Err(FormatError::TreeShape.into());
+    }
+    let classes = usize::try_from(classes).map_err(|_error| FormatError::LimitExceeded)?;
+    let stride = classes.checked_mul(4).ok_or(FormatError::LimitExceeded)?;
+    if stride == 0_usize || blob.len() % stride != 0 {
+        return Err(FormatError::Truncated.into());
+    }
+    let buckets = blob.len() / stride;
+    if buckets > MAX_CTR_BUCKETS {
+        return Err(FormatError::LimitExceeded.into());
+    }
+    let mut counts = Vec::with_capacity(blob.len() / 4);
+    for chunk in blob.chunks_exact(4) {
+        let value: [u8; 4] = chunk.try_into().map_err(|_error| FormatError::Truncated)?;
+        counts.push(i32::from_le_bytes(value));
+    }
+    Ok(CtrValues::History { counts, classes })
+}
+
+fn read_projection(buffer: Buffer<'_>, table: Table) -> Result<RawProjection, Error> {
+    let mut projection =
+        RawProjection { cats: Vec::new(), floats: Vec::new(), one_hots: Vec::new() };
+    if let Some(vector) = buffer.vector(table, 0_usize, 4_usize)? {
+        if vector.len() > MAX_FEATURES {
+            return Err(FormatError::LimitExceeded.into());
+        }
+        for index in 0_usize..vector.len() {
+            let value = buffer.i32_element(vector, index)?;
+            projection
+                .cats
+                .push(usize::try_from(value).map_err(|_error| FormatError::UnexpectedType)?);
+        }
+    }
+    if let Some(vector) = buffer.vector(table, 1_usize, 8_usize)? {
+        if vector.len() > MAX_FEATURES {
+            return Err(FormatError::LimitExceeded.into());
+        }
+        for index in 0_usize..vector.len() {
+            let feature = buffer.struct_i32(vector, index, 0_usize)?;
+            let border = buffer.struct_f32(vector, index, 4_usize)?;
+            let feature = usize::try_from(feature).map_err(|_error| FormatError::UnexpectedType)?;
+            projection.floats.push((feature, Border::new(f64::from(border))?));
+        }
+    }
+    if let Some(vector) = buffer.vector(table, 2_usize, 8_usize)? {
+        if vector.len() > MAX_FEATURES {
+            return Err(FormatError::LimitExceeded.into());
+        }
+        for index in 0_usize..vector.len() {
+            let feature = buffer.struct_i32(vector, index, 0_usize)?;
+            let value = buffer.struct_i32(vector, index, 4_usize)?;
+            let feature = usize::try_from(feature).map_err(|_error| FormatError::UnexpectedType)?;
+            projection.one_hots.push((feature, u32_bits(value)));
+        }
+    }
+    Ok(projection)
+}
+
+const fn u32_bits(value: i32) -> u32 {
+    u32::from_le_bytes(value.to_le_bytes())
 }
 
 fn find_params(buffer: Buffer<'_>, root: Table) -> Result<Option<&str>, Error> {
@@ -110,27 +341,13 @@ fn parse_loss(params: Option<&str>) -> Result<Loss, Error> {
     json::loss_from_params(document.as_object()?)
 }
 
-fn read_model(buffer: Buffer<'_>, table: Table, loss: Loss) -> Result<Model, Error> {
-    if buffer.i32_field(table, 0_usize)?.unwrap_or(1_i32) != 1_i32 {
-        return Err(UnsupportedError::Loss.into());
-    }
-    reject_unsupported_tables(buffer, table)?;
-    let float_features = read_float_features(buffer, table)?;
-    let features = feature_map(&float_features)?;
-    let forest = read_forest(buffer, table, &float_features)?;
-    let scale_and_bias = read_scale_and_bias(buffer, table)?;
-    let trees = build_trees(&forest)?;
-    Ok(Model::new(trees, features, scale_and_bias, loss))
-}
-
+/// Reject the structures this crate deliberately does not read, before any
+/// feature vector is sized.
 fn reject_unsupported_tables(buffer: Buffer<'_>, table: Table) -> Result<(), Error> {
-    for index in [4_usize, 6_usize, 12_usize, 13_usize, 18_usize] {
+    for index in [12_usize, 13_usize, 18_usize] {
         if non_empty_vector(buffer, table, index)? {
             return Err(UnsupportedError::FeatureType.into());
         }
-    }
-    if non_empty_vector(buffer, table, 7_usize)? {
-        return Err(UnsupportedError::CtrType.into());
     }
     for index in [10_usize, 11_usize] {
         if non_empty_vector(buffer, table, index)? {
@@ -144,14 +361,15 @@ fn non_empty_vector(buffer: Buffer<'_>, table: Table, index: usize) -> Result<bo
     Ok(buffer.vector(table, index, 4_usize)?.is_some_and(|vector| vector.len() > 0_usize))
 }
 
-/// One float feature in `FloatFeatures` order.
-struct FloatFeature {
-    flat: usize,
-    nan_mode: NanMode,
-    borders: Vec<Border>,
+fn read_features(buffer: Buffer<'_>, table: Table) -> Result<FeatureSpec, Error> {
+    let floats = read_float_features(buffer, table)?;
+    let cats = read_cat_features(buffer, table)?;
+    let one_hots = read_one_hot_features(buffer, table)?;
+    let ctrs = read_ctr_features(buffer, table)?;
+    Ok(FeatureSpec { floats, cats, one_hots, ctrs })
 }
 
-fn read_float_features(buffer: Buffer<'_>, table: Table) -> Result<Vec<FloatFeature>, Error> {
+fn read_float_features(buffer: Buffer<'_>, table: Table) -> Result<Vec<FloatSpec>, Error> {
     let Some(vector) = buffer.vector(table, 5_usize, 4_usize)? else {
         return Ok(Vec::new());
     };
@@ -162,35 +380,122 @@ fn read_float_features(buffer: Buffer<'_>, table: Table) -> Result<Vec<FloatFeat
     let mut total_borders = 0_usize;
     for index in 0_usize..vector.len() {
         let feature = buffer.table_element(vector, index)?;
+        let position = buffer.i32_field(feature, 1_usize)?.unwrap_or(-1_i32);
+        let position = usize::try_from(position).map_err(|_error| FormatError::UnexpectedType)?;
         let flat = buffer.i32_field(feature, 2_usize)?.unwrap_or(-1_i32);
         let flat = usize::try_from(flat).map_err(|_error| FormatError::UnexpectedType)?;
-        if flat >= MAX_FEATURES {
+        if position >= MAX_FEATURES || flat >= MAX_FEATURES {
             return Err(FormatError::LimitExceeded.into());
         }
         let treatment = buffer.u8_field(feature, 5_usize)?.unwrap_or(0_u8);
         let nan_mode = nan_mode(treatment)?;
-        let borders = read_borders(buffer, feature, &mut total_borders)?;
-        features.push(FloatFeature { flat, nan_mode, borders });
+        let borders = read_borders(buffer, feature, 3_usize, &mut total_borders)?;
+        features.push(FloatSpec { index: position, flat, nan_mode, borders });
     }
     Ok(features)
 }
 
-/// The model stores three treatments (`AsIs`, `AsFalse`, `AsTrue`). A value outside the enum
-/// belongs to a newer CatBoost: the model is well formed but unsupported, not corrupt.
-const fn nan_mode(treatment: u8) -> Result<NanMode, UnsupportedError> {
-    match treatment {
-        0_u8 | 1_u8 => Ok(NanMode::Min),
-        2_u8 => Ok(NanMode::Max),
-        _ => Err(UnsupportedError::FeatureType),
+fn read_cat_features(buffer: Buffer<'_>, table: Table) -> Result<Vec<CatSpec>, Error> {
+    let Some(vector) = buffer.vector(table, 4_usize, 4_usize)? else {
+        return Ok(Vec::new());
+    };
+    if vector.len() > MAX_FEATURES {
+        return Err(FormatError::LimitExceeded.into());
     }
+    let mut features = Vec::with_capacity(vector.len());
+    for index in 0_usize..vector.len() {
+        let feature = buffer.table_element(vector, index)?;
+        let position = buffer.i32_field(feature, 0_usize)?.unwrap_or(-1_i32);
+        let position = usize::try_from(position).map_err(|_error| FormatError::UnexpectedType)?;
+        let flat = buffer.i32_field(feature, 1_usize)?.unwrap_or(-1_i32);
+        let flat = usize::try_from(flat).map_err(|_error| FormatError::UnexpectedType)?;
+        if position >= MAX_FEATURES || flat >= MAX_FEATURES {
+            return Err(FormatError::LimitExceeded.into());
+        }
+        features.push(CatSpec { index: position, flat });
+    }
+    Ok(features)
+}
+
+fn read_one_hot_features(buffer: Buffer<'_>, table: Table) -> Result<Vec<OneHotSpec>, Error> {
+    let Some(vector) = buffer.vector(table, 6_usize, 4_usize)? else {
+        return Ok(Vec::new());
+    };
+    if vector.len() > MAX_FEATURES {
+        return Err(FormatError::LimitExceeded.into());
+    }
+    let mut features = Vec::with_capacity(vector.len());
+    let mut total_values = 0_usize;
+    for index in 0_usize..vector.len() {
+        let feature = buffer.table_element(vector, index)?;
+        let cat_index = buffer.i32_field(feature, 0_usize)?.unwrap_or(-1_i32);
+        let cat_index = usize::try_from(cat_index).map_err(|_error| FormatError::UnexpectedType)?;
+        let Some(values) = buffer.vector(feature, 1_usize, 4_usize)? else {
+            features.push(OneHotSpec { cat_index, values: Vec::new() });
+            continue;
+        };
+        total_values = total_values.checked_add(values.len()).ok_or(FormatError::LimitExceeded)?;
+        if total_values > MAX_CATEGORICAL_VALUES {
+            return Err(FormatError::LimitExceeded.into());
+        }
+        let mut hashes = Vec::with_capacity(values.len());
+        for position in 0_usize..values.len() {
+            hashes.push(u32_bits(buffer.i32_element(values, position)?));
+        }
+        features.push(OneHotSpec { cat_index, values: hashes });
+    }
+    Ok(features)
+}
+
+fn read_ctr_features(buffer: Buffer<'_>, table: Table) -> Result<Vec<CtrSpec>, Error> {
+    let Some(vector) = buffer.vector(table, 7_usize, 4_usize)? else {
+        return Ok(Vec::new());
+    };
+    if vector.len() > MAX_CTR_TABLES {
+        return Err(FormatError::LimitExceeded.into());
+    }
+    let mut features = Vec::with_capacity(vector.len());
+    let mut total_borders = 0_usize;
+    for index in 0_usize..vector.len() {
+        let feature = buffer.table_element(vector, index)?;
+        let ctr = buffer.table_field(feature, 0_usize)?.ok_or(FormatError::MissingField)?;
+        let base = buffer.table_field(ctr, 0_usize)?.ok_or(FormatError::MissingField)?;
+        let combination = buffer.table_field(base, 0_usize)?.ok_or(FormatError::MissingField)?;
+        let projection = read_projection(buffer, combination)?;
+        let ctr_type = CtrType::from_u8(buffer.u8_field(base, 1_usize)?.unwrap_or(0_u8))?;
+        let classifier = buffer.i32_field(base, 2_usize)?.unwrap_or(0_i32);
+        let target_classifier =
+            u32::try_from(classifier).map_err(|_error| FormatError::UnexpectedType)?;
+        let target_border = buffer.i32_field(ctr, 1_usize)?.unwrap_or(0_i32);
+        let target_border =
+            usize::try_from(target_border).map_err(|_error| FormatError::UnexpectedType)?;
+        let prior_num = buffer.f32_field(ctr, 2_usize)?.unwrap_or(0.0_f32);
+        let prior_denom = buffer.f32_field(ctr, 3_usize)?.unwrap_or(1.0_f32);
+        let shift = buffer.f32_field(ctr, 4_usize)?.unwrap_or(0.0_f32);
+        let scale = buffer.f32_field(ctr, 5_usize)?.unwrap_or(1.0_f32);
+        let borders = read_borders(buffer, feature, 1_usize, &mut total_borders)?;
+        features.push(CtrSpec {
+            projection,
+            ctr_type,
+            target_classifier,
+            target_border,
+            prior_num,
+            prior_denom,
+            shift,
+            scale,
+            borders,
+        });
+    }
+    Ok(features)
 }
 
 fn read_borders(
     buffer: Buffer<'_>,
-    feature: Table,
+    table: Table,
+    field: usize,
     total: &mut usize,
 ) -> Result<Vec<Border>, Error> {
-    let Some(vector) = buffer.vector(feature, 3_usize, 4_usize)? else {
+    let Some(vector) = buffer.vector(table, field, 4_usize)? else {
         return Ok(Vec::new());
     };
     *total = total.checked_add(vector.len()).ok_or(FormatError::LimitExceeded)?;
@@ -205,40 +510,14 @@ fn read_borders(
     Ok(borders)
 }
 
-/// Require flat feature indices to be exactly `0..len`.
-fn feature_map(features: &[FloatFeature]) -> Result<FeatureMap, Error> {
-    let mut pairs: Vec<(usize, NanMode)> =
-        features.iter().map(|feature| (feature.flat, feature.nan_mode)).collect();
-    pairs.sort_unstable_by_key(|(flat, _mode)| *flat);
-    let mut previous: Option<usize> = None;
-    for (flat, _mode) in &pairs {
-        if Some(*flat) == previous {
-            return Err(FormatError::DuplicateKey.into());
-        }
-        previous = Some(*flat);
+/// The model stores three treatments (`AsIs`, `AsFalse`, `AsTrue`). A value outside the enum
+/// belongs to a newer CatBoost: the model is well formed but unsupported, not corrupt.
+const fn nan_mode(treatment: u8) -> Result<NanMode, UnsupportedError> {
+    match treatment {
+        0_u8 | 1_u8 => Ok(NanMode::Min),
+        2_u8 => Ok(NanMode::Max),
+        _ => Err(UnsupportedError::FeatureType),
     }
-    for (expected, (flat, _mode)) in pairs.iter().enumerate() {
-        if expected != *flat {
-            return Err(FormatError::MissingField.into());
-        }
-    }
-    Ok(FeatureMap::new(pairs.into_iter().map(|(_flat, mode)| mode).collect()))
-}
-
-/// The bin table: one entry per border, in feature order, as `TreeSplits`
-/// indexes it. Empty-border features contribute nothing.
-fn bin_table(features: &[FloatFeature]) -> Result<Vec<Split>, Error> {
-    let mut bins = Vec::new();
-    for feature in features {
-        if feature.borders.is_empty() {
-            continue;
-        }
-        let index = FeatureIndex::new(feature.flat)?;
-        for border in &feature.borders {
-            bins.push(Split::new(index, *border, feature.nan_mode));
-        }
-    }
-    Ok(bins)
 }
 
 struct Forest {
@@ -246,20 +525,37 @@ struct Forest {
     offsets: Vec<usize>,
     splits: Vec<i32>,
     leaves: Vec<f64>,
-    bins: Vec<Split>,
 }
 
-fn read_forest(
-    buffer: Buffer<'_>,
-    table: Table,
-    features: &[FloatFeature],
-) -> Result<Forest, Error> {
+fn read_forest(buffer: Buffer<'_>, table: Table) -> Result<Vec<RawTree>, Error> {
     let sizes = read_sizes(buffer, table)?;
     let offsets = read_offsets(buffer, table, &sizes)?;
     let splits = read_splits(buffer, table, &sizes)?;
     let leaves = read_leaves(buffer, table, &sizes)?;
-    let bins = bin_table(features)?;
-    Ok(Forest { sizes, offsets, splits, leaves, bins })
+    let forest = Forest { sizes, offsets, splits, leaves };
+    build_forest(&forest)
+}
+
+fn build_forest(forest: &Forest) -> Result<Vec<RawTree>, Error> {
+    let mut trees = Vec::with_capacity(forest.sizes.len());
+    let mut leaf_offset = 0_usize;
+    for (tree_index, depth) in forest.sizes.iter().copied().enumerate() {
+        let start = *forest.offsets.get(tree_index).ok_or(FormatError::TreeShape)?;
+        let mut splits = Vec::with_capacity(depth);
+        for level in 0_usize..depth {
+            let position = start.checked_add(level).ok_or(FormatError::TreeShape)?;
+            let raw = *forest.splits.get(position).ok_or(FormatError::TreeShape)?;
+            splits.push(usize::try_from(raw).map_err(|_error| FormatError::TreeShape)?);
+        }
+        let end = leaf_offset.checked_add(leaf_count(depth)?).ok_or(FormatError::TreeShape)?;
+        let leaves = forest.leaves.get(leaf_offset..end).ok_or(FormatError::TreeShape)?.to_vec();
+        trees.push(RawTree { splits, leaves });
+        leaf_offset = end;
+    }
+    if leaf_offset != forest.leaves.len() {
+        return Err(FormatError::TreeShape.into());
+    }
+    Ok(trees)
 }
 
 fn read_sizes(buffer: Buffer<'_>, table: Table) -> Result<Vec<usize>, Error> {
@@ -400,29 +696,6 @@ const fn check_bias_length(length: Option<usize>) -> Result<(), UnsupportedError
     }
 }
 
-fn build_trees(forest: &Forest) -> Result<Vec<ObliviousTree>, Error> {
-    let mut trees = Vec::with_capacity(forest.sizes.len());
-    let mut leaf_offset = 0_usize;
-    for (tree_index, depth) in forest.sizes.iter().copied().enumerate() {
-        let start = *forest.offsets.get(tree_index).ok_or(FormatError::TreeShape)?;
-        let mut splits = Vec::with_capacity(depth);
-        for level in 0_usize..depth {
-            let position = start.checked_add(level).ok_or(FormatError::TreeShape)?;
-            let raw = *forest.splits.get(position).ok_or(FormatError::TreeShape)?;
-            let index = usize::try_from(raw).map_err(|_error| FormatError::TreeShape)?;
-            splits.push(*forest.bins.get(index).ok_or(FormatError::TreeShape)?);
-        }
-        let end = leaf_offset.checked_add(leaf_count(depth)?).ok_or(FormatError::TreeShape)?;
-        let leaves = forest.leaves.get(leaf_offset..end).ok_or(FormatError::TreeShape)?;
-        trees.push(ObliviousTree::new(splits, leaves.to_vec())?);
-        leaf_offset = end;
-    }
-    if leaf_offset != forest.leaves.len() {
-        return Err(FormatError::TreeShape.into());
-    }
-    Ok(trees)
-}
-
 fn leaf_count(depth: usize) -> Result<usize, FormatError> {
     let shift = u32::try_from(depth).map_err(|_error| FormatError::LimitExceeded)?;
     1_usize.checked_shl(shift).ok_or(FormatError::LimitExceeded)
@@ -436,7 +709,7 @@ mod tests {
 
     use super::flatbuffers::Buffer;
     use super::{
-        FloatFeature, check_bias_length, derive_offsets, feature_map, insert_param, nan_mode, read,
+        check_bias_length, derive_offsets, insert_param, nan_mode, read, read_tables,
         reject_unsupported_tables,
     };
     use crate::error::{Error, FormatError, UnsupportedError};
@@ -616,9 +889,6 @@ mod tests {
 
     #[test]
     fn a_non_symmetric_tree_is_unsupported() {
-        // A one-field table whose field 10 (`NonSymmetricStepNodes`) holds a
-        // one-element vector. The tree fields are absent, so the rejection is
-        // the tree-structure check, not a missing-field error.
         let mut core = vec![0_u8; 48];
         core.get_mut(0_usize..4_usize)
             .expect("root field is in range")
@@ -680,24 +950,7 @@ mod tests {
 
     #[test]
     fn a_treatment_outside_the_model_enum_is_unsupported() {
-        // A newer CatBoost could add a fourth treatment; old bytes are never reinterpreted.
         assert!(matches!(nan_mode(3_u8), Err(UnsupportedError::FeatureType)));
-    }
-
-    #[test]
-    fn flat_feature_indices_must_be_contiguous_from_zero() {
-        let feature =
-            |flat: usize| FloatFeature { flat, nan_mode: NanMode::Min, borders: Vec::new() };
-        let map = feature_map(&[feature(0_usize), feature(1_usize)]).expect("contiguous is valid");
-        assert_eq!(map.len(), 2);
-        assert!(matches!(
-            feature_map(&[feature(0_usize), feature(0_usize)]),
-            Err(Error::Format(FormatError::DuplicateKey))
-        ));
-        assert!(matches!(
-            feature_map(&[feature(0_usize), feature(2_usize)]),
-            Err(Error::Format(FormatError::MissingField))
-        ));
     }
 
     #[test]
@@ -732,5 +985,21 @@ mod tests {
         assert!(matches!(check_bias_length(Some(0_usize)), Ok(())));
         assert!(matches!(check_bias_length(Some(1_usize)), Ok(())));
         assert!(matches!(check_bias_length(Some(2_usize)), Err(UnsupportedError::Loss)));
+    }
+
+    #[test]
+    fn a_part_identifier_this_crate_does_not_read_is_unsupported() {
+        assert!(matches!(
+            read_tables(&["text_provider_v1"], &[]),
+            Err(Error::Unsupported(UnsupportedError::FeatureType))
+        ));
+    }
+
+    #[test]
+    fn a_float_model_has_no_ctr_part() {
+        let bytes = fixture();
+        let (_, tail) = super::split(&bytes).expect("fixture splits");
+        assert!(tail.is_empty(), "the float fixture has no model parts");
+        assert_eq!(read_tables(&[], tail).expect("no parts and no tail").len(), 0);
     }
 }

@@ -6,9 +6,11 @@
 //! assembled from the split decisions in model order.
 //!
 //! Both the canonical `.cbm` container and the JSON export are read into the
-//! same model. Categorical, one-hot, CTR, text and embedding features are not
-//! supported yet; a model that is not supported is rejected at load with a
-//! typed error rather than scored approximately.
+//! same model. Float, categorical, one-hot and CTR features are supported; text
+//! and embedding features and multiclass losses are not, and a model that is
+//! not supported is rejected at load with a typed error rather than scored
+//! approximately. A model with categorical features is scored through
+//! [`Features`], which carries the category strings.
 //!
 //! # Example
 //!
@@ -32,8 +34,28 @@
     clippy::redundant_pub_crate,
     reason = "the module is crate-private; `pub` would trip `unreachable_pub`"
 )]
+mod assemble;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "the module is crate-private; `pub` would trip `unreachable_pub`"
+)]
 mod cbm;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "the module is crate-private; `pub` would trip `unreachable_pub`"
+)]
+mod ctr;
 mod error;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "the module is crate-private; `pub` would trip `unreachable_pub`"
+)]
+mod features;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "the module is crate-private; `pub` would trip `unreachable_pub`"
+)]
+mod hash;
 #[expect(
     clippy::redundant_pub_crate,
     reason = "the module is crate-private; `pub` would trip `unreachable_pub`"
@@ -59,9 +81,15 @@ mod predict;
     clippy::redundant_pub_crate,
     reason = "the module is crate-private; `pub` would trip `unreachable_pub`"
 )]
+mod row;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "the module is crate-private; `pub` would trip `unreachable_pub`"
+)]
 mod types;
 
 pub use error::{Error, FormatError, ShapeError, UnsupportedError};
+pub use features::Features;
 pub use loss::Loss;
 pub use model::{FeatureMap, Model, Verdict};
-pub use types::NanMode;
+pub use types::{FeatureKind, NanMode};

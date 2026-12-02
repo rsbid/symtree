@@ -58,6 +58,21 @@ impl Value {
         }
     }
 
+    /// A signed integer, as written for a one-hot value or a CTR count.
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "the value is checked to be integral and inside the i32 range first"
+    )]
+    pub(crate) fn as_i32(&self) -> Result<i32, FormatError> {
+        if let Self::Number { value, integral: true } = *self {
+            if (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value) {
+                return Ok(value as i32);
+            }
+        }
+        Err(FormatError::UnexpectedType)
+    }
+
     #[expect(
         clippy::as_conversions,
         clippy::cast_possible_truncation,

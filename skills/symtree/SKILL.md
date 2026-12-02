@@ -26,11 +26,15 @@ fn main() -> Result<(), symtree::Error> {
 - Pass features in the **model's flat feature order**, not the training frame's order. Check once
   with `model.features().len()`.
 - Both the canonical `.cbm` container and the JSON export (`catboost export-model --format json`)
-  are read into the same model. Categorical, one-hot, CTR, text and embedding features are rejected
-  with a typed error until they are implemented.
+  are read into the same model. Float, categorical (one-hot and CTR) features are supported; text
+  and embedding features are rejected with a typed error.
 - A model that cannot be scored correctly is rejected at load with a typed error. Do not catch it
   and fall back to another runtime: a wrong number is worse than a clear failure.
 - Do not `unwrap()` the loader in a service; propagate `symtree::Error` and log the variant.
+- For a model with categorical features, build a `Features` row in flat order:
+  `Features::new().float(0.5).cat("Moscow")`, then `predict_features`, `verdict_features`,
+  `predict_many_features` or `leaf_indexes_features`. Do not invent a hash: the string is hashed
+  with CatBoost's `CityHash` version 1 at the boundary.
 - For a probability, use `model.verdict(&features)?.probability()`; it is `None` for regression
   losses by design.
 - Score batches with `predict_many`, not a loop of `predict`, when the row count is large.
@@ -42,6 +46,7 @@ fn main() -> Result<(), symtree::Error> {
 
 - Training a model → CatBoost itself.
 - A generic multi-framework runtime → `tract` / `ort`.
-- A model with categorical or CTR features → `symtree` rejects it; they are not implemented yet.
 - Text or embedding features in the model → `symtree` rejects it; there is no silent fallback.
+- A multiclass model (`MultiClass`, `MultiClassOneVsAll`) → the scalar API cannot expose the
+  vector; `symtree` rejects it.
 - A model server → this is a library.
