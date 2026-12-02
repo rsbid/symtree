@@ -25,7 +25,11 @@ for manifest in corpus/v1/*/manifest.toml; do
   case_dir=$(dirname "$manifest")
   pinned=$(sed -n 's/^model_json_sha256 = "\([0-9a-f]\{64\}\)"$/\1/p' "$manifest")
   if [[ -z "$pinned" ]]; then
-    echo "$manifest: no model_json_sha256" >&2
+    if grep -q '^formats = \["cbm"\]$' "$manifest"; then
+      count=$((count + 1))
+      continue
+    fi
+    echo "$manifest: no model_json_sha256 and not declared cbm-only" >&2
     status=1
     continue
   fi
