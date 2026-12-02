@@ -1,0 +1,22 @@
+[package]
+name = "symtree"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+readme = "../../README.md"
+publish = true
+description = "CatBoost model inference in pure Rust: JSON in, f64 out, no C++, no FFI, zero dependencies"
+keywords = ["catboost", "machine-learning", "inference", "gradient-boosting"]
+categories = ["science", "algorithms"]
+
+[lints]
+workspace = true
+
+[dependencies]
+
+[[example]]
+name = "01_quickstart"
+path = "examples/01_quickstart.rs"

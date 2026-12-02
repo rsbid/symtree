@@ -1,0 +1,8 @@
+/target
+**/target
+catboost_info/
+*.cbsnapshot
+.venv/
+__pycache__/
+*.pyc
+.DS_Store

@@ -1,0 +1,211 @@
+//! Typed errors for loading a model and scoring a row.
+//!
+//! There is one variant per caller action. A malformed model is a load error;
+//! a malformed row is a shape error; a model that is well formed but outside
+//! this milestone is an unsupported error. No variant carries a free-form
+//! `String`: the message is assembled from the variant.
+
+use std::fmt;
+
+/// Why a model file could not be parsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormatError {
+    /// The bytes are neither a JSON object nor a recognised container.
+    UnknownSignature,
+    /// The input ended in the middle of a value.
+    Truncated,
+    /// A value was followed by more bytes than one model.
+    TrailingBytes,
+    /// `leaf_values` does not match the number of splits in a tree.
+    TreeShape,
+    /// A leaf, border, scale or bias is `NaN` or infinite.
+    NonFiniteValue,
+    /// A count or a nesting depth exceeds the documented limit.
+    LimitExceeded,
+    /// A required JSON key is absent.
+    MissingField,
+    /// A JSON object contains the same key twice.
+    DuplicateKey,
+    /// A JSON value has the wrong type for its position.
+    UnexpectedType,
+    /// The JSON text is syntactically invalid.
+    Json,
+}
+
+/// Why a feature vector cannot be scored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShapeError {
+    /// The row length differs from the model's feature count.
+    WrongLength {
+        /// Number of features the model expects.
+        expected: usize,
+        /// Number of values supplied by the caller.
+        actual: usize,
+    },
+    /// A `NaN` reached a feature whose `nan_mode` is `Forbidden`.
+    NanForbidden,
+}
+
+/// Why a well-formed model is outside the supported surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsupportedError {
+    /// A feature or split type other than a float feature.
+    FeatureType,
+    /// A loss whose output shape this milestone does not expose.
+    Loss,
+    /// A CTR feature or table.
+    CtrType,
+    /// A container format that is not read yet, such as `CBM1`.
+    ContainerVersion,
+}
+
+/// The error returned by every fallible `symtree` operation.
+#[derive(Debug)]
+pub enum Error {
+    /// The model file could not be read from disk.
+    Io(std::io::Error),
+    /// The model bytes are malformed.
+    Format(FormatError),
+    /// The feature vector does not fit the model.
+    Shape(ShapeError),
+    /// The model is valid but not supported by this milestone.
+    Unsupported(UnsupportedError),
+}
+
+impl fmt::Display for FormatError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownSignature => formatter.write_str("unknown model signature"),
+            Self::Truncated => formatter.write_str("model input is truncated"),
+            Self::TrailingBytes => formatter.write_str("model input has trailing bytes"),
+            Self::TreeShape => formatter.write_str("tree splits and leaves do not match"),
+            Self::NonFiniteValue => formatter.write_str("model contains a non-finite value"),
+            Self::LimitExceeded => formatter.write_str("model exceeds a documented limit"),
+            Self::MissingField => formatter.write_str("model is missing a required field"),
+            Self::DuplicateKey => formatter.write_str("JSON object repeats a key"),
+            Self::UnexpectedType => formatter.write_str("JSON value has an unexpected type"),
+            Self::Json => formatter.write_str("model JSON is malformed"),
+        }
+    }
+}
+
+impl fmt::Display for ShapeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WrongLength { expected, actual } => {
+                write!(formatter, "expected {expected} features, got {actual}")
+            }
+            Self::NanForbidden => formatter.write_str("NaN is forbidden for this feature"),
+        }
+    }
+}
+
+impl fmt::Display for UnsupportedError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FeatureType => formatter.write_str("unsupported feature or split type"),
+            Self::Loss => formatter.write_str("unsupported loss function"),
+            Self::CtrType => formatter.write_str("unsupported CTR feature"),
+            Self::ContainerVersion => formatter.write_str("unsupported model container"),
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(source) => write!(formatter, "cannot read model: {source}"),
+            Self::Format(source) => write!(formatter, "cannot parse model: {source}"),
+            Self::Shape(source) => write!(formatter, "cannot score row: {source}"),
+            Self::Unsupported(source) => write!(formatter, "unsupported model: {source}"),
+        }
+    }
+}
+
+impl std::error::Error for FormatError {}
+impl std::error::Error for ShapeError {}
+impl std::error::Error for UnsupportedError {}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(source) => Some(source),
+            Self::Format(source) => Some(source),
+            Self::Shape(source) => Some(source),
+            Self::Unsupported(source) => Some(source),
+        }
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(source: std::io::Error) -> Self {
+        Self::Io(source)
+    }
+}
+
+impl From<FormatError> for Error {
+    fn from(source: FormatError) -> Self {
+        Self::Format(source)
+    }
+}
+
+impl From<ShapeError> for Error {
+    fn from(source: ShapeError) -> Self {
+        Self::Shape(source)
+    }
+}
+
+impl From<UnsupportedError> for Error {
+    fn from(source: UnsupportedError) -> Self {
+        Self::Unsupported(source)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, FormatError, ShapeError, UnsupportedError};
+
+    #[test]
+    fn format_errors_have_distinct_messages() {
+        let variants = [
+            FormatError::UnknownSignature,
+            FormatError::Truncated,
+            FormatError::TrailingBytes,
+            FormatError::TreeShape,
+            FormatError::NonFiniteValue,
+            FormatError::LimitExceeded,
+            FormatError::MissingField,
+            FormatError::DuplicateKey,
+            FormatError::UnexpectedType,
+            FormatError::Json,
+        ];
+        let mut messages = Vec::new();
+        for variant in variants {
+            messages.push(variant.to_string());
+        }
+        for (index, message) in messages.iter().enumerate() {
+            assert!(!message.is_empty(), "variant {index} has an empty message");
+            for other in messages.iter().skip(index + 1) {
+                assert_ne!(message, other, "two format errors share a message");
+            }
+        }
+    }
+
+    #[test]
+    fn shape_error_reports_lengths() {
+        let error = ShapeError::WrongLength { expected: 3, actual: 2 };
+        assert_eq!(error.to_string(), "expected 3 features, got 2");
+    }
+
+    #[test]
+    fn unsupported_error_is_displayed() {
+        assert_eq!(UnsupportedError::CtrType.to_string(), "unsupported CTR feature");
+    }
+
+    #[test]
+    fn top_level_error_delegates_and_exposes_a_source() {
+        let error = Error::from(FormatError::TreeShape);
+        assert_eq!(error.to_string(), "cannot parse model: tree splits and leaves do not match");
+        assert!(std::error::Error::source(&error).is_some());
+    }
+}

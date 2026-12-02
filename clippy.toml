@@ -1,0 +1,34 @@
+cognitive-complexity-threshold = 15
+too-many-arguments-threshold = 4
+too-many-lines-threshold = 80
+excessive-nesting-threshold = 4
+
+max-struct-bools = 1
+max-fn-params-bools = 1
+pass-by-value-size-limit = 64
+trivial-copy-size-limit = 16
+array-size-threshold = 1024
+stack-size-threshold = 65536
+vec-box-size-threshold = 256
+enum-variant-size-threshold = 64
+large-error-threshold = 64
+
+doc-valid-idents = [
+  "CatBoost",
+  "CatBoost's",
+  "JSON",
+  "NaN",
+  "Python",
+  "Rust",
+  "ONNX",
+  "FFI",
+  "API",
+  "CTR",
+  "M1",
+  "M2",
+  "M3",
+]
+
+# Prediction and loading must not depend on a per-process iteration seed.
+# Use sorted vectors and binary search; the model is small enough.
+disallowed-types = ["std::collections::HashMap", "std::collections::HashSet"]

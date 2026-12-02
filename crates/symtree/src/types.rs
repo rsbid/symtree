@@ -1,0 +1,115 @@
+//! Domain types at the reader boundary.
+//!
+//! A raw `usize` or `f64` is only legal while it is being turned into one of
+//! these types or inside a local loop. The model stores `FeatureIndex` and
+//! `Border`, never bare primitives with a hidden meaning.
+
+use crate::error::FormatError;
+use crate::limits::MAX_FEATURES;
+
+/// How a feature treats `NaN` before its split comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NanMode {
+    /// `NaN` behaves as a value below every border.
+    Min,
+    /// `NaN` behaves as a value above every border.
+    Max,
+    /// `NaN` is rejected with [`crate::ShapeError::NanForbidden`].
+    Forbidden,
+}
+
+/// Position of a feature in the model's flat input vector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct FeatureIndex(usize);
+
+impl FeatureIndex {
+    pub(crate) const fn new(value: usize) -> Result<Self, FormatError> {
+        if value < MAX_FEATURES { Ok(Self(value)) } else { Err(FormatError::LimitExceeded) }
+    }
+
+    #[must_use]
+    pub(crate) const fn get(self) -> usize {
+        self.0
+    }
+}
+
+/// A split border stored and compared as `f32`, exactly like CatBoost.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Border(f32);
+
+impl Border {
+    pub(crate) const fn new(value: f64) -> Result<Self, FormatError> {
+        let narrowed = narrow_to_f32(value);
+        if narrowed.is_finite() { Ok(Self(narrowed)) } else { Err(FormatError::NonFiniteValue) }
+    }
+
+    #[must_use]
+    pub(crate) const fn get(self) -> f32 {
+        self.0
+    }
+}
+
+/// Narrow a value to the `f32` CatBoost uses for float features and borders.
+///
+/// This is the only lossy cast in the crate. It lives in one place so the
+/// split semantics are auditable: a finite `f64` above `f32::MAX` becomes
+/// infinite here, which is what the reference implementation does when it
+/// narrows the input. A model border that becomes non-finite is rejected
+/// before it reaches the kernel.
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "CatBoost compares float32 values; this is the single documented narrowing point"
+)]
+pub(crate) const fn narrow_to_f32(value: f64) -> f32 {
+    value as f32
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(clippy::expect_used, reason = "in tests a panic is a failed test")]
+
+    use super::{Border, FeatureIndex, NanMode, narrow_to_f32};
+    use crate::error::FormatError;
+
+    fn next_up(value: f32) -> f32 {
+        f32::from_bits(value.to_bits() + 1)
+    }
+
+    #[test]
+    fn a_border_keeps_catboost_f32_value() {
+        let border = Border::new(0.1).expect("0.1 is a finite border");
+        assert_eq!(border.get().to_bits(), 0.1_f32.to_bits());
+        assert_eq!(narrow_to_f32(0.1).to_bits(), 0.1_f32.to_bits());
+    }
+
+    #[test]
+    fn a_value_between_two_f32_neighbours_is_distinct() {
+        let border = Border::new(f64::from(0.1_f32)).expect("finite border");
+        let next = next_up(border.get());
+        assert_ne!(border.get().to_bits(), next.to_bits());
+        assert_eq!(narrow_to_f32(f64::from(next)).to_bits(), next.to_bits());
+    }
+
+    #[test]
+    fn a_non_finite_border_is_rejected() {
+        assert!(matches!(Border::new(f64::NAN), Err(FormatError::NonFiniteValue)));
+        assert!(matches!(Border::new(f64::INFINITY), Err(FormatError::NonFiniteValue)));
+        assert!(matches!(Border::new(1.0e300), Err(FormatError::NonFiniteValue)));
+    }
+
+    #[test]
+    fn feature_index_is_capped() {
+        assert_eq!(FeatureIndex::new(0).expect("zero is valid").get(), 0);
+        assert!(matches!(
+            FeatureIndex::new(crate::limits::MAX_FEATURES),
+            Err(FormatError::LimitExceeded)
+        ));
+    }
+
+    #[test]
+    fn nan_modes_are_distinct() {
+        assert_ne!(NanMode::Min, NanMode::Max);
+        assert_ne!(NanMode::Max, NanMode::Forbidden);
+    }
+}

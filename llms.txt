@@ -1,0 +1,48 @@
+# symtree
+
+> CatBoost model inference in pure Rust: the JSON export in, `f64` out, no C++, no FFI, no unsafe,
+> zero dependencies.
+
+M1 reads the CatBoost JSON export for float features and scalar losses. `.cbm` is the canonical
+production format and is the next milestone; it is recognised and rejected with a typed error until
+then. An unsupported model is never scored approximately.
+
+## Install
+
+```toml
+[dependencies]
+symtree = "0.1"
+```
+
+## Quickstart
+
+```rust
+use symtree::Model;
+
+fn main() -> Result<(), symtree::Error> {
+    let model = Model::from_path("model.json")?;
+    let score: f64 = model.predict(&[0.5, 1.0, 3.2])?;
+    println!("{score}");
+    Ok(())
+}
+```
+
+Features are in the model's flat feature order. `model.features().len()` is the expected row
+length. `model.verdict(&features)?.probability()` is `Some` only for classification losses.
+
+## Supported now
+
+- CatBoost JSON export;
+- float features and `nan_mode` (`AsFalse`/`AsIs` as `Min`, `AsTrue` as `Max`);
+- `Logloss`, `CrossEntropy`, `RMSE`, `MAE`, `Quantile`, `MAPE`;
+- `scale`/`bias` post-processing.
+
+Not yet: `.cbm`, `MultiClass`, categorical features, one-hot, CTR, text and embeddings. These are
+rejected with a typed error at load, not silently ignored.
+
+## Docs
+
+- <https://docs.rs/symtree>
+- <https://github.com/rsbid/symtree>
+
+License: MIT OR Apache-2.0. Not affiliated with Yandex; CatBoost is a trademark of its owners.
