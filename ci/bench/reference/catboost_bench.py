@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Benchmark the Python CatBoost implementation on the same rows as symtree.
+
+The Python binding calls the same native applier as the C API, plus the Python
+argument marshalling. It is measured in batch mode only: a per-row Python loop
+measures the interpreter, not the model, and the C API harness already covers
+the per-row native cost.
+
+The output is the same TSV header as `symtree-bench --format tsv`, so the files
+can be concatenated and compared without post-processing.
+
+Requires `catboost` and `numpy` in the active Python environment.
+"""
+
+import argparse
+import statistics
+import sys
+import time
+
+import numpy as np
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--rows-file", required=True)
+    parser.add_argument("--case", default="case")
+    parser.add_argument("--depth", default="-")
+    parser.add_argument("--rows", type=int, default=100_000)
+    parser.add_argument("--reps", type=int, default=5)
+    parser.add_argument("--warmup", type=int, default=10)
+    args = parser.parse_args()
+    if args.rows <= 0 or args.reps <= 0 or not 0 <= args.warmup <= 90:
+        parser.error("--rows and --reps must be positive; --warmup is 0..=90")
+    return args
+
+
+def percentile(values: list[float], percent: int) -> float:
+    ordered = sorted(values)
+    rank = max(1, (len(ordered) * percent + 99) // 100)
+    return ordered[min(rank, len(ordered)) - 1]
+
+
+def main() -> int:
+    args = parse_args()
+    try:
+        from catboost import CatBoost
+    except ImportError:
+        raise SystemExit("catboost is not installed; run `pip install catboost`")
+
+    source = np.loadtxt(args.rows_file, delimiter="\t", dtype=np.float64, ndmin=2)
+
+    loads: list[float] = []
+    for _ in range(args.reps):
+        start = time.perf_counter_ns()
+        model = CatBoost()
+        model.load_model(args.model)
+        loads.append((time.perf_counter_ns() - start) / 1e6)
+
+    model = CatBoost()
+    model.load_model(args.model)
+    features = len(model.feature_names_)
+    if source.shape[1] != features:
+        raise SystemExit(f"{args.rows_file}: expected {features} features, got {source.shape[1]}")
+    trees = int(model.tree_count_)
+
+    rows = source[np.arange(args.rows) % source.shape[0]]
+    warm_rows = max(1, args.rows * args.warmup // 100)
+    pred = model.predict(rows[:warm_rows], prediction_type="RawFormulaVal", thread_count=1)
+    checksum = float(np.sum(pred, dtype=np.float64))
+
+    samples: list[float] = []
+    for _ in range(args.reps):
+        start = time.perf_counter_ns()
+        pred = model.predict(rows, prediction_type="RawFormulaVal", thread_count=1)
+        samples.append((time.perf_counter_ns() - start) / args.rows)
+        checksum += float(np.sum(pred, dtype=np.float64))
+
+    per_row_ns = statistics.median(samples)
+    speedup = "nan"
+    print(
+        "\t".join(
+            [
+                "python-catboost",
+                args.case,
+                args.depth,
+                str(trees),
+                str(features),
+                str(args.rows),
+                f"{statistics.median(loads):.3f}",
+                "nan",
+                "nan",
+                f"{per_row_ns:.1f}",
+                f"{percentile(samples, 99):.1f}",
+                speedup,
+                f"{1e9 / per_row_ns:.0f}" if per_row_ns > 0 else "nan",
+                "-",
+                "-",
+                "-",
+                "-",
+                f"{checksum:.9f}",
+            ]
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

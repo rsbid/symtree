@@ -41,8 +41,18 @@ bash ci/check-corpus.sh
 echo "== zero dependencies"
 bash ci/check-zero-deps.sh
 
+echo "== bench fmt"
+cargo fmt --manifest-path ci/bench/Cargo.toml --check
+
+echo "== bench clippy"
+cargo clippy --manifest-path ci/bench/Cargo.toml --all-targets --locked -- -D warnings
+
+echo "== bench test"
+cargo test --manifest-path ci/bench/Cargo.toml --locked
+
 echo "== msrv $msrv"
 cargo "+$msrv" check --workspace --all-features --locked
+cargo "+$msrv" check --manifest-path ci/bench/Cargo.toml --locked
 
 echo "== dependencies"
 cargo machete --with-metadata

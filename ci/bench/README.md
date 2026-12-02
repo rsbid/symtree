@@ -1,0 +1,112 @@
+# symtree benchmark
+
+A standalone workspace that measures the core crate on the checked-in float
+corpus. It is not a member of the product graph: the core never depends on the
+benchmark, and `cargo test --workspace` from the repository root never builds
+it.
+
+The harness has no dependency other than `symtree`. Timings use
+`std::time::Instant`, allocation counts come from a global allocator wrapper,
+and the statistics are a median plus a nearest-rank p99 over repeated runs.
+
+## Run
+
+```bash
+./ci/bench/run.sh
+```
+
+or directly:
+
+```bash
+cargo run --release --manifest-path ci/bench/Cargo.toml -- \
+    --rows 100000 --reps 5
+```
+
+Options:
+
+| Option | Meaning |
+|---|---|
+| `--corpus DIR` | corpus directory, default `corpus/v1` relative to this workspace |
+| `--rows N` | rows in one timed run, default `100000`; the source rows are cycled |
+| `--reps N` | timed runs per mode, default `5` |
+| `--warmup PERCENT` | warmup share of the batch, default `10` |
+| `--case NAME` | run only this case; repeatable |
+| `--format table\|tsv` | human table (default) or the comparison format |
+
+Only float-feature cases are benchmarked. Categorical and text cases are
+skipped because the measured entry point is `Model::predict(&[f64])` and the
+flat C API comparison accepts float rows only.
+
+## What is measured
+
+- **model load**: `Model::from_path` in milliseconds, separate from prediction;
+- **per-row**: a loop of `Model::predict` over the whole batch;
+- **batch**: one `Model::predict_many` over the whole batch;
+- **allocation**: allocation events and requested bytes for one single-row call
+  and for one batch call;
+- **p99**: computed over the repeated runs, not over individual calls, so the
+  timer overhead does not dominate;
+- **checksum**: the sum of all predictions, printed so the work cannot be
+  optimized away.
+
+`speedup = per_row / batch`; a value near 1.0 is expected because
+`predict_many` reuses the same allocation-free kernel per row and allocates
+only the result vector.
+
+## Comparing with CatBoost and FFI
+
+Every implementation emits the same TSV header (`--format tsv`), so results can
+be concatenated:
+
+```bash
+cargo run --release --manifest-path ci/bench/Cargo.toml -- \
+    --format tsv > symtree.tsv
+```
+
+### Native CatBoost C API
+
+`reference/capi_bench.cpp` calls `ModelCalcerCreate`, `LoadFullModelFromFile`
+and `CalcModelPredictionFlat` directly. This is the native path that every Rust
+FFI crate wraps: `catboost-sys` exposes these symbols through bindgen, and
+`catboost-rs` / `catboost-rust` / `catboost-portable` add a layer on top.
+Measuring the C API gives the latency floor and separates the cost of the trees
+from the cost of crossing the FFI boundary.
+
+```bash
+g++ -O3 -std=c++17 -I"$CATBOOST_INCLUDE" ci/bench/reference/capi_bench.cpp \
+    -L"$CATBOOST_LIB" -lcatboostmodel -o /tmp/capi_bench
+LD_LIBRARY_PATH="$CATBOOST_LIB" /tmp/capi_bench \
+    --model corpus/v1/many-trees/model.cbm \
+    --rows-file corpus/v1/many-trees/rows.tsv \
+    --case many-trees --depth 6 --rows 100000 --reps 5
+```
+
+`$CATBOOST_INCLUDE` is the directory with `c_api.h`; `$CATBOOST_LIB` contains
+`libcatboostmodel.so`. The C API applier is single-threaded, which is what the
+comparison wants.
+
+### Python CatBoost
+
+```bash
+python3 ci/bench/reference/catboost_bench.py \
+    --model corpus/v1/many-trees/model.cbm \
+    --rows-file corpus/v1/many-trees/rows.tsv \
+    --case many-trees --depth 6 --rows 100000 --reps 5
+```
+
+The Python binding calls the same native applier but adds argument marshalling.
+It is measured in batch mode with `thread_count=1`; a per-row Python loop would
+measure the interpreter, not the model. Per-row columns are `nan` and
+allocation columns are `-` because neither is measured on that path.
+
+### Fair comparison
+
+- one model file and one row file per case;
+- the same batch size, warmup and repetition count;
+- `thread_count=1` for CatBoost, matching the single-threaded symtree kernel;
+- model load is reported separately and excluded from prediction latency;
+- Python import, process start and model download are outside the timed region;
+- versions and hardware are recorded with the published numbers.
+
+An implementation that cannot be built on the machine is reported as `-` with
+the reason; the native C API number remains the reference floor.

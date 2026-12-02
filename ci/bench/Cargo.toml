@@ -1,0 +1,20 @@
+[package]
+name = "symtree-bench"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+description = "Standalone benchmark harness for the symtree core crate"
+
+[dependencies]
+symtree = { path = "../../crates/symtree" }
+
+# A standalone workspace: the benchmark is not a member of the product graph and
+# is never built by `cargo test --workspace` from the repository root.
+[workspace]
+
+[lints.rust]
+unused_results = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
