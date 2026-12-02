@@ -11,8 +11,8 @@ use crate::limits::{
     MAX_CALCER_OUTPUTS, MAX_DICTIONARY_BUCKETS, MAX_TEXT_CALCERS, MAX_TEXT_FEATURES,
 };
 use crate::text::{
-    Calcer, DelimiterMode, Dictionary, EmptyTokens, Guid, Lowercasing, NumberPolicy, TextModel,
-    Tokenizer, TokenizerOptions,
+    Bm25, Calcer, DelimiterMode, Dictionary, EmptyTokens, Guid, Lowercasing, NaiveBayes,
+    NumberPolicy, TextModel, Tokenizer, TokenizerOptions,
 };
 
 const PART_ID: &[u8; 16] = b"text_process_v2\0";
@@ -277,18 +277,45 @@ fn read_dictionary(cursor: &mut Cursor<'_>) -> Result<(Guid, Dictionary), Error>
     let meta_length = cursor.u64()?;
     let meta =
         cursor.take(usize::try_from(meta_length).map_err(|_error| FormatError::LimitExceeded)?)?;
-    let bucket_length = cursor.u64()?;
-    let seed = cursor.u64()?;
-    let bucket_bytes = cursor
-        .take(usize::try_from(bucket_length).map_err(|_error| FormatError::LimitExceeded)?)?;
-    let expected = 16_u64
+    let (dictionary_size, gram_order, skip_step, end_of_sentence, insert_end_of_sentence) =
+        read_dictionary_options(meta)?;
+    let (first, first_seed, first_length) = read_bucket_table(cursor)?;
+    let mut expected = 16_u64
         .checked_add(meta_length)
         .and_then(|value| value.checked_add(16))
-        .and_then(|value| value.checked_add(bucket_length))
+        .and_then(|value| value.checked_add(first_length))
         .ok_or(FormatError::LimitExceeded)?;
+    let dictionary = match gram_order {
+        1_i32 => {
+            validate_token_ids(&first, dictionary_size)?;
+            Dictionary::new_unigram(first, first_seed, end_of_sentence, insert_end_of_sentence)?
+        }
+        2_i32 => {
+            let (grams, gram_seed, gram_length) = read_bucket_table(cursor)?;
+            expected = expected
+                .checked_add(16)
+                .and_then(|value| value.checked_add(gram_length))
+                .ok_or(FormatError::LimitExceeded)?;
+            validate_token_ids(&grams, dictionary_size)?;
+            Dictionary::new_bigram(
+                first,
+                first_seed,
+                grams,
+                gram_seed,
+                skip_step,
+                end_of_sentence,
+                insert_end_of_sentence,
+            )?
+        }
+        _ => return Err(UnsupportedError::TextProcessing.into()),
+    };
     if total_length != expected {
         return Err(FormatError::UnexpectedType.into());
     }
+    Ok((guid, dictionary))
+}
+
+fn read_dictionary_options(meta: &[u8]) -> Result<(usize, i32, usize, u32, bool), Error> {
     let buffer = Buffer::new(meta);
     let root = buffer.root()?;
     let dictionary_size = buffer.i32_field(root, 0)?.unwrap_or(0_i32);
@@ -297,7 +324,8 @@ fn read_dictionary(cursor: &mut Cursor<'_>) -> Result<(Guid, Dictionary), Error>
     let options = buffer.table_field(root, 1)?.ok_or(FormatError::MissingField)?;
     let token_level = buffer.u8_field(options, 0)?.unwrap_or(0_u8);
     let gram_order = buffer.i32_field(options, 1)?.unwrap_or(1_i32);
-    if token_level != 0 || gram_order != 1_i32 {
+    let skip_step = buffer.i32_field(options, 2)?.unwrap_or(0_i32);
+    if token_level != 0 || !matches!(gram_order, 1_i32 | 2_i32) || skip_step < 0_i32 {
         return Err(UnsupportedError::TextProcessing.into());
     }
     let _unknown = buffer.i32_field(root, 2)?.unwrap_or(0_i32);
@@ -308,30 +336,52 @@ fn read_dictionary(cursor: &mut Cursor<'_>) -> Result<(Guid, Dictionary), Error>
     if end_policy > 1 {
         return Err(FormatError::UnexpectedType.into());
     }
-    let insert_end_of_sentence = end_policy == 1;
-    if bucket_length % 16 != 0 {
+    Ok((
+        dictionary_size,
+        gram_order,
+        usize::try_from(skip_step).map_err(|_error| FormatError::UnexpectedType)?,
+        end_of_sentence,
+        end_policy == 1,
+    ))
+}
+
+type BucketData = (Vec<(u64, u32)>, u64, u64);
+
+fn read_bucket_table(cursor: &mut Cursor<'_>) -> Result<BucketData, Error> {
+    let length = cursor.u64()?;
+    let seed = cursor.u64()?;
+    let bytes =
+        cursor.take(usize::try_from(length).map_err(|_error| FormatError::LimitExceeded)?)?;
+    if length % 16 != 0 {
         return Err(FormatError::Truncated.into());
     }
-    let bucket_count =
-        usize::try_from(bucket_length / 16).map_err(|_error| FormatError::LimitExceeded)?;
-    if bucket_count > MAX_DICTIONARY_BUCKETS {
+    let count = usize::try_from(length / 16).map_err(|_error| FormatError::LimitExceeded)?;
+    if count > MAX_DICTIONARY_BUCKETS {
         return Err(FormatError::LimitExceeded.into());
     }
-    let mut buckets = Vec::with_capacity(bucket_count);
-    for chunk in bucket_bytes.chunks_exact(16) {
+    let mut buckets = Vec::with_capacity(count);
+    for chunk in bytes.chunks_exact(16) {
         let hash = read_u64(chunk.get(0..8).ok_or(FormatError::Truncated)?)?;
         let token_id = read_u32(chunk.get(8..12).ok_or(FormatError::Truncated)?)?;
-        if hash != EMPTY_HASH && dictionary_size != 0 {
-            let token_id =
-                usize::try_from(token_id).map_err(|_error| FormatError::UnexpectedType)?;
-            if token_id >= dictionary_size {
-                return Err(FormatError::UnexpectedType.into());
-            }
-        }
         buckets.push((hash, token_id));
     }
-    let dictionary = Dictionary::new(buckets, seed, end_of_sentence, insert_end_of_sentence)?;
-    Ok((guid, dictionary))
+    Ok((buckets, seed, length))
+}
+
+fn validate_token_ids(buckets: &[(u64, u32)], dictionary_size: usize) -> Result<(), Error> {
+    if dictionary_size == 0 {
+        return Ok(());
+    }
+    for (hash, token_id) in buckets {
+        if *hash == EMPTY_HASH {
+            continue;
+        }
+        let token_id = usize::try_from(*token_id).map_err(|_error| FormatError::UnexpectedType)?;
+        if token_id >= dictionary_size {
+            return Err(FormatError::UnexpectedType.into());
+        }
+    }
+    Ok(())
 }
 
 fn read_calcer(cursor: &mut Cursor<'_>) -> Result<(Guid, Calcer), Error> {
@@ -349,15 +399,155 @@ fn read_calcer(cursor: &mut Cursor<'_>) -> Result<(Guid, Calcer), Error> {
         .collect::<Result<Vec<u32>, FormatError>>()?;
     let union_type = buffer.u8_field(root, 2)?.ok_or(FormatError::MissingField)?;
     let parameters = buffer.table_field(root, 3)?.ok_or(FormatError::MissingField)?;
-    if calcer_type != 0 || union_type != 3 {
-        return Err(UnsupportedError::TextProcessing.into());
-    }
-    let num_tokens = buffer.i32_field(parameters, 0)?.unwrap_or(0_i32);
-    let num_tokens = u32::try_from(num_tokens).map_err(|_error| FormatError::UnexpectedType)?;
-    if active.iter().any(|token_id| *token_id >= num_tokens) {
+    let calcer = match (calcer_type, union_type) {
+        (0, 3) => {
+            let num_tokens = buffer.i32_field(parameters, 0)?.unwrap_or(0_i32);
+            let num_tokens =
+                u32::try_from(num_tokens).map_err(|_error| FormatError::UnexpectedType)?;
+            if active.iter().any(|token_id| *token_id >= num_tokens) {
+                return Err(FormatError::UnexpectedType.into());
+            }
+            Calcer::BagOfWords { active }
+        }
+        (1, 2) => {
+            let num_classes = class_count(buffer, parameters)?;
+            let class_prior = f64::from(buffer.f32_field(parameters, 1)?.unwrap_or(0.5_f32));
+            let token_prior = f64::from(buffer.f32_field(parameters, 2)?.unwrap_or(0.5_f32));
+            let num_seen_tokens = buffer.u64_field(parameters, 3)?.unwrap_or(0_u64);
+            let class_docs = read_u32_values(buffer, parameters, 4, num_classes)?;
+            let class_total_tokens = read_u64_values(buffer, parameters, 5, num_classes)?;
+            let frequencies = read_frequencies(cursor)?;
+            Calcer::NaiveBayes(NaiveBayes::new(
+                active,
+                num_classes,
+                class_prior,
+                token_prior,
+                num_seen_tokens,
+                class_docs,
+                class_total_tokens,
+                frequencies,
+            )?)
+        }
+        (2, 1) => {
+            let num_classes = class_count(buffer, parameters)?;
+            let k = f64::from(buffer.f32_field(parameters, 1)?.unwrap_or(1.5_f32));
+            let b = f64::from(buffer.f32_field(parameters, 2)?.unwrap_or(0.75_f32));
+            let truncate_border = f64::from(buffer.f32_field(parameters, 3)?.unwrap_or(0.001_f32));
+            let total_tokens = buffer.u64_field(parameters, 4)?.unwrap_or(0_u64);
+            let class_total_tokens = read_u64_values(buffer, parameters, 5, num_classes)?;
+            let frequencies = read_frequencies(cursor)?;
+            Calcer::Bm25(Bm25::new(
+                active,
+                num_classes,
+                k,
+                b,
+                truncate_border,
+                total_tokens,
+                class_total_tokens,
+                frequencies,
+            )?)
+        }
+        _ => return Err(UnsupportedError::TextProcessing.into()),
+    };
+    Ok((guid, calcer))
+}
+
+fn class_count(buffer: Buffer<'_>, parameters: Table) -> Result<u32, Error> {
+    let num_classes = buffer.i32_field(parameters, 0)?.unwrap_or(0_i32);
+    let num_classes = u32::try_from(num_classes).map_err(|_error| FormatError::UnexpectedType)?;
+    if num_classes == 0 {
         return Err(FormatError::UnexpectedType.into());
     }
-    Ok((guid, Calcer::BagOfWords { active }))
+    Ok(num_classes)
+}
+
+fn read_u32_values(
+    buffer: Buffer<'_>,
+    parameters: Table,
+    field: usize,
+    expected: u32,
+) -> Result<Vec<u32>, Error> {
+    let Some(vector) = buffer.vector(parameters, field, 4)? else {
+        return Err(FormatError::MissingField.into());
+    };
+    if vector.len() != usize::try_from(expected).map_err(|_error| FormatError::LimitExceeded)? {
+        return Err(FormatError::UnexpectedType.into());
+    }
+    let mut values = Vec::with_capacity(vector.len());
+    for index in 0..vector.len() {
+        values.push(
+            u32::try_from(buffer.i32_element(vector, index)?)
+                .map_err(|_error| FormatError::UnexpectedType)?,
+        );
+    }
+    Ok(values)
+}
+
+fn read_u64_values(
+    buffer: Buffer<'_>,
+    parameters: Table,
+    field: usize,
+    expected: u32,
+) -> Result<Vec<u64>, Error> {
+    let Some(vector) = buffer.vector(parameters, field, 8)? else {
+        return Err(FormatError::MissingField.into());
+    };
+    if vector.len() != usize::try_from(expected).map_err(|_error| FormatError::LimitExceeded)? {
+        return Err(FormatError::UnexpectedType.into());
+    }
+    let mut values = Vec::with_capacity(vector.len());
+    for index in 0..vector.len() {
+        values.push(buffer.u64_element(vector, index)?);
+    }
+    Ok(values)
+}
+
+fn read_frequencies(cursor: &mut Cursor<'_>) -> Result<Vec<Vec<(u32, u32)>>, Error> {
+    let class_count = cursor.u32()?;
+    let class_count = usize::try_from(class_count).map_err(|_error| FormatError::LimitExceeded)?;
+    if class_count == 0 || class_count > MAX_CALCER_OUTPUTS {
+        return Err(FormatError::LimitExceeded.into());
+    }
+    let mut tables = Vec::with_capacity(class_count);
+    let mut total_buckets = 0_usize;
+    for _class in 0..class_count {
+        let _bucket_mask = cursor.u64()?;
+        let filled = cursor.u64()?;
+        let _grow_threshold = cursor.u64()?;
+        let bucket_count = cursor.u32()?;
+        let bucket_count =
+            usize::try_from(bucket_count).map_err(|_error| FormatError::LimitExceeded)?;
+        if filled > u64::try_from(bucket_count).unwrap_or(u64::MAX) {
+            return Err(FormatError::UnexpectedType.into());
+        }
+        total_buckets =
+            total_buckets.checked_add(bucket_count).ok_or(FormatError::LimitExceeded)?;
+        if total_buckets > MAX_CALCER_OUTPUTS {
+            return Err(FormatError::LimitExceeded.into());
+        }
+        let mut frequencies = Vec::with_capacity(bucket_count);
+        for _bucket in 0..bucket_count {
+            let key = cursor.u32()?;
+            let value = cursor.u32()?;
+            if key != u32::MAX {
+                frequencies.push((key, value));
+            }
+        }
+        let empty_marker = cursor.u32()?;
+        let _default_value = cursor.u32()?;
+        if empty_marker != u32::MAX {
+            return Err(FormatError::UnexpectedType.into());
+        }
+        frequencies.sort_unstable_by_key(|(key, _value)| *key);
+        if frequencies.windows(2).any(|pair| match pair {
+            [left, right] => left.0 == right.0,
+            _ => false,
+        }) {
+            return Err(FormatError::DuplicateKey.into());
+        }
+        tables.push(frequencies);
+    }
+    Ok(tables)
 }
 
 fn check_magic(bytes: &[u8], magic: &[u8]) -> Result<(), FormatError> {

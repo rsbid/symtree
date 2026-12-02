@@ -178,6 +178,11 @@ impl<'bytes> Buffer<'bytes> {
         self.field(table, index)?.map_or(Ok(None), |position| self.read_f64(position).map(Some))
     }
 
+    /// Read a `u64` field.
+    pub(crate) fn u64_field(self, table: Table, index: usize) -> Result<Option<u64>, FormatError> {
+        self.field(table, index)?.map_or(Ok(None), |position| self.read_u64(position).map(Some))
+    }
+
     /// Read the `i32` at a vector element.
     pub(crate) fn i32_element(self, vector: Vector, index: usize) -> Result<i32, FormatError> {
         let position = vector.element(index)?;
@@ -194,6 +199,12 @@ impl<'bytes> Buffer<'bytes> {
     pub(crate) fn f64_element(self, vector: Vector, index: usize) -> Result<f64, FormatError> {
         let position = vector.element(index)?;
         self.read_f64(position)
+    }
+
+    /// Read the `u64` at a vector element.
+    pub(crate) fn u64_element(self, vector: Vector, index: usize) -> Result<u64, FormatError> {
+        let position = vector.element(index)?;
+        self.read_u64(position)
     }
 
     /// Read the table at a vector element.
@@ -293,6 +304,11 @@ impl<'bytes> Buffer<'bytes> {
     fn read_f64(self, position: usize) -> Result<f64, FormatError> {
         let bytes = self.read_array::<8>(position)?;
         Ok(f64::from_le_bytes(bytes))
+    }
+
+    fn read_u64(self, position: usize) -> Result<u64, FormatError> {
+        let bytes = self.read_array::<8>(position)?;
+        Ok(u64::from_le_bytes(bytes))
     }
 }
 

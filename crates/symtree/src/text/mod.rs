@@ -1,4 +1,4 @@
-//! Text-feature runtime: tokenizer, dictionary and `BoW` calcer.
+//! Text-feature runtime: tokenizer, dictionary and the text calcers.
 //!
 //! CatBoost turns a text feature into estimated float features before the
 //! trees are applied. The model stores a `text_process_v2` part with the
@@ -18,7 +18,7 @@ use crate::limits::{
     MAX_CALCER_OUTPUTS, MAX_DICTIONARY_BUCKETS, MAX_TEXT_CALCERS, MAX_TEXT_FEATURES,
 };
 use crate::row::Row;
-use crate::types::FeatureIndex;
+use crate::types::{FeatureIndex, narrow_to_f32};
 
 /// One CatBoost GUID: four little-endian words stored inline in `FlatBuffers`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -182,22 +182,15 @@ struct Bucket {
     token_id: u32,
 }
 
-/// A unigram word dictionary serialized as an open-addressing hash table.
+/// The immutable hash table of one CatBoost mmap dictionary.
 #[derive(Debug, Clone)]
-pub(crate) struct Dictionary {
+struct BucketTable {
     buckets: Vec<Bucket>,
     seed: u64,
-    end_of_sentence: u32,
-    insert_end_of_sentence: bool,
 }
 
-impl Dictionary {
-    pub(crate) fn new(
-        buckets: Vec<(u64, u32)>,
-        seed: u64,
-        end_of_sentence: u32,
-        insert_end_of_sentence: bool,
-    ) -> Result<Self, Error> {
+impl BucketTable {
+    fn new(buckets: Vec<(u64, u32)>, seed: u64) -> Result<Self, Error> {
         if buckets.is_empty() || !buckets.len().is_power_of_two() {
             return Err(FormatError::UnexpectedType.into());
         }
@@ -206,25 +199,133 @@ impl Dictionary {
         }
         let buckets =
             buckets.into_iter().map(|(hash, token_id)| Bucket { hash, token_id }).collect();
-        Ok(Self { buckets, seed, end_of_sentence, insert_end_of_sentence })
+        Ok(Self { buckets, seed })
+    }
+
+    fn lookup(&self, token: &str) -> Option<u32> {
+        self.probe(murmur_hash64(token.as_bytes(), self.seed))
+    }
+}
+
+/// A unigram or bigram word dictionary.
+#[derive(Debug, Clone)]
+enum DictionaryKind {
+    Unigram(BucketTable),
+    Bigram { tokens: BucketTable, grams: BucketTable, skip_step: usize },
+}
+
+/// A dictionary serialized as one or more open-addressing hash tables.
+#[derive(Debug, Clone)]
+pub(crate) struct Dictionary {
+    kind: DictionaryKind,
+    end_of_sentence: u32,
+    insert_end_of_sentence: bool,
+}
+
+impl Dictionary {
+    pub(crate) fn new_unigram(
+        buckets: Vec<(u64, u32)>,
+        seed: u64,
+        end_of_sentence: u32,
+        insert_end_of_sentence: bool,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            kind: DictionaryKind::Unigram(BucketTable::new(buckets, seed)?),
+            end_of_sentence,
+            insert_end_of_sentence,
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a bigram dictionary needs the two tables, their seeds and the policies"
+    )]
+    pub(crate) fn new_bigram(
+        token_buckets: Vec<(u64, u32)>,
+        token_seed: u64,
+        gram_buckets: Vec<(u64, u32)>,
+        gram_seed: u64,
+        skip_step: usize,
+        end_of_sentence: u32,
+        insert_end_of_sentence: bool,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            kind: DictionaryKind::Bigram {
+                tokens: BucketTable::new(token_buckets, token_seed)?,
+                grams: BucketTable::new(gram_buckets, gram_seed)?,
+                skip_step,
+            },
+            end_of_sentence,
+            insert_end_of_sentence,
+        })
     }
 
     /// Map tokens to token ids. Unknown tokens are skipped, matching
     /// `TDictionaryProxy::Apply`'s default policy.
     pub(crate) fn apply(&self, tokens: &[Cow<'_, str>], ids: &mut Vec<u32>) {
         ids.clear();
-        for token in tokens {
-            let hash = murmur_hash64(token.as_bytes(), self.seed);
-            if let Some(token_id) = self.lookup(hash) {
-                ids.push(token_id);
+        match &self.kind {
+            DictionaryKind::Unigram(table) => self.apply_unigram(table, tokens, ids),
+            DictionaryKind::Bigram { tokens: token_table, grams, skip_step } => {
+                self.apply_bigram(token_table, grams, *skip_step, tokens, ids);
             }
         }
+    }
+
+    fn apply_unigram(&self, table: &BucketTable, tokens: &[Cow<'_, str>], ids: &mut Vec<u32>) {
+        ids.extend(tokens.iter().filter_map(|token| table.lookup(token)));
         if self.insert_end_of_sentence {
             ids.push(self.end_of_sentence);
         }
     }
 
-    fn lookup(&self, hash: u64) -> Option<u32> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the helper keeps the two hash tables and the token buffers explicit"
+    )]
+    fn apply_bigram(
+        &self,
+        token_table: &BucketTable,
+        grams: &BucketTable,
+        skip_step: usize,
+        tokens: &[Cow<'_, str>],
+        ids: &mut Vec<u32>,
+    ) {
+        let mut internal: Vec<u32> =
+            tokens.iter().map(|token| token_table.lookup(token).unwrap_or(u32::MAX)).collect();
+        if self.insert_end_of_sentence {
+            internal.push(token_table.lookup("").unwrap_or(u32::MAX));
+        }
+        let step = skip_step.saturating_add(1);
+        let end = internal.len().saturating_sub(step);
+        for index in 0..end {
+            let Some(first) = internal.get(index).copied() else {
+                return;
+            };
+            let Some(second) = internal.get(index.saturating_add(step)).copied() else {
+                return;
+            };
+            if first == u32::MAX || second == u32::MAX {
+                continue;
+            }
+            let hash = bigram_hash(first, second, grams.seed);
+            if let Some(token_id) = grams.probe(hash) {
+                ids.push(token_id);
+            }
+        }
+    }
+}
+
+fn bigram_hash(first: u32, second: u32, seed: u64) -> u64 {
+    let mut bytes = [0_u8; 8];
+    for (slot, word) in bytes.chunks_exact_mut(4).zip([first, second]) {
+        slot.copy_from_slice(&word.to_le_bytes());
+    }
+    murmur_hash64(&bytes, seed)
+}
+
+impl BucketTable {
+    fn probe(&self, hash: u64) -> Option<u32> {
         let mask = self.buckets.len().wrapping_sub(1);
         let mut index = usize::try_from(hash & u64::try_from(mask).ok()?).ok()?;
         for _step in 0..self.buckets.len() {
@@ -241,32 +342,72 @@ impl Dictionary {
     }
 }
 
-/// The dictionary output for one text value: the distinct token ids in
-/// ascending order. `BoW` only needs membership; the count is added when the
-/// `NaiveBayes` and `BM25` calcers land.
+/// The dictionary output for one text value: token ids with their counts, in
+/// ascending id order.
 #[derive(Debug, Clone)]
 pub(crate) struct TextBag {
-    ids: Vec<u32>,
+    tokens: Vec<(u32, u32)>,
 }
 
 impl TextBag {
     pub(crate) fn new(mut ids: Vec<u32>) -> Self {
         ids.sort_unstable();
-        ids.dedup();
-        Self { ids }
+        let mut tokens: Vec<(u32, u32)> = Vec::with_capacity(ids.len());
+        for token_id in ids {
+            match tokens.last_mut() {
+                Some((last, count)) if *last == token_id => *count = count.saturating_add(1),
+                _ => tokens.push((token_id, 1)),
+            }
+        }
+        Self { tokens }
     }
 
     fn contains(&self, token_id: u32) -> bool {
-        self.ids.binary_search(&token_id).is_ok()
+        self.tokens.binary_search_by_key(&token_id, |(id, _count)| *id).is_ok()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.tokens.iter().copied()
     }
 }
 
-/// One text feature estimator. Only `BoW` is read in this version;
-/// `NaiveBayes` and `BM25` are parsed as unsupported rather than guessed.
+/// One text feature estimator.
 #[derive(Debug, Clone)]
 pub(crate) enum Calcer {
     /// Bag of words: one binary output per active token id.
-    BagOfWords { active: Vec<u32> },
+    BagOfWords {
+        /// Token ids whose presence is emitted.
+        active: Vec<u32>,
+    },
+    /// Multinomial Naive Bayes: one probability per active class.
+    NaiveBayes(NaiveBayes),
+    /// BM25: one score per active class.
+    Bm25(Bm25),
+}
+
+/// The parameters and per-class frequency tables of a Naive Bayes calcer.
+#[derive(Debug, Clone)]
+pub(crate) struct NaiveBayes {
+    active: Vec<u32>,
+    class_prior: f64,
+    token_prior: f64,
+    num_seen_tokens: u64,
+    class_docs: Vec<u32>,
+    class_total_tokens: Vec<u64>,
+    frequencies: Vec<Vec<(u32, u32)>>,
+}
+
+/// The parameters and per-class frequency tables of a BM25 calcer.
+#[derive(Debug, Clone)]
+pub(crate) struct Bm25 {
+    active: Vec<u32>,
+    num_classes: u32,
+    k: f64,
+    b: f64,
+    total_tokens: u64,
+    class_total_tokens: Vec<u64>,
+    frequencies: Vec<Vec<(u32, u32)>>,
+    truncated_inverse_class_frequency: Vec<f64>,
 }
 
 const fn bow_bit(present: bool) -> f32 {
@@ -278,20 +419,224 @@ impl Calcer {
     pub(crate) fn feature_count(&self) -> usize {
         match self {
             Self::BagOfWords { active } => active.len(),
+            Self::NaiveBayes(calcer) => calcer.active.len(),
+            Self::Bm25(calcer) => calcer.active.len(),
         }
     }
 
     pub(crate) fn compute(&self, text: &TextBag, output: &mut [f32]) -> Result<(), Error> {
         match self {
-            Self::BagOfWords { active } => {
-                if output.len() != active.len() {
-                    return Err(FormatError::TreeShape.into());
-                }
-                for (slot, token_id) in output.iter_mut().zip(active) {
-                    *slot = bow_bit(text.contains(*token_id));
-                }
-                Ok(())
+            Self::BagOfWords { active } => compute_bow(active, text, output),
+            Self::NaiveBayes(calcer) => calcer.compute(text, output),
+            Self::Bm25(calcer) => calcer.compute(text, output),
+        }
+    }
+}
+
+fn compute_bow(active: &[u32], text: &TextBag, output: &mut [f32]) -> Result<(), Error> {
+    if output.len() != active.len() {
+        return Err(FormatError::TreeShape.into());
+    }
+    for (slot, token_id) in output.iter_mut().zip(active) {
+        *slot = bow_bit(text.contains(*token_id));
+    }
+    Ok(())
+}
+
+impl NaiveBayes {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the calcer parameters and tables are all required"
+    )]
+    pub(crate) fn new(
+        active: Vec<u32>,
+        num_classes: u32,
+        class_prior: f64,
+        token_prior: f64,
+        num_seen_tokens: u64,
+        class_docs: Vec<u32>,
+        class_total_tokens: Vec<u64>,
+        frequencies: Vec<Vec<(u32, u32)>>,
+    ) -> Result<Self, Error> {
+        if frequencies.len() != usize::try_from(num_classes).unwrap_or(0)
+            || class_docs.len() != frequencies.len()
+            || class_total_tokens.len() != frequencies.len()
+            || frequencies.is_empty()
+        {
+            return Err(FormatError::UnexpectedType.into());
+        }
+        Ok(Self {
+            active,
+            class_prior,
+            token_prior,
+            num_seen_tokens,
+            class_docs,
+            class_total_tokens,
+            frequencies,
+        })
+    }
+
+    fn compute(&self, text: &TextBag, output: &mut [f32]) -> Result<(), Error> {
+        if output.len() != self.active.len() {
+            return Err(FormatError::TreeShape.into());
+        }
+        let mut log_probs = Vec::with_capacity(self.frequencies.len());
+        for class in 0..self.frequencies.len() {
+            log_probs.push(self.log_prob(class, text)?);
+        }
+        softmax(&mut log_probs);
+        for (slot, class) in output.iter_mut().zip(&self.active) {
+            let value = log_probs
+                .get(usize::try_from(*class).map_err(|_error| FormatError::TreeShape)?)
+                .ok_or(FormatError::TreeShape)?;
+            *slot = narrow_to_f32(*value);
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::suboptimal_flops,
+        reason = "FMA changes the last bits; CatBoost uses separate multiplications and additions"
+    )]
+    fn log_prob(&self, class: usize, text: &TextBag) -> Result<f64, Error> {
+        let docs = self.class_docs.get(class).ok_or(FormatError::TreeShape)?;
+        let mut value = (f64::from(*docs) + self.class_prior).ln();
+        let total = self.class_total_tokens.get(class).ok_or(FormatError::TreeShape)?;
+        let mut class_tokens = u64_to_f64(*total);
+        class_tokens += self.token_prior * (u64_to_f64(self.num_seen_tokens) + 1.0_f64);
+        let mut text_length = 0.0_f64;
+        for (token_id, count) in text.iter() {
+            let count = f64::from(count);
+            text_length += count;
+            let mut numerator = self.token_prior;
+            if let Some(frequency) = frequency(&self.frequencies, class, token_id) {
+                numerator += f64::from(frequency);
+            } else {
+                class_tokens += self.token_prior;
             }
+            value += count * numerator.ln();
+        }
+        Ok(value - text_length * class_tokens.ln())
+    }
+}
+
+impl Bm25 {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the calcer parameters and tables are all required"
+    )]
+    pub(crate) fn new(
+        active: Vec<u32>,
+        num_classes: u32,
+        k: f64,
+        b: f64,
+        truncate_border: f64,
+        total_tokens: u64,
+        class_total_tokens: Vec<u64>,
+        frequencies: Vec<Vec<(u32, u32)>>,
+    ) -> Result<Self, Error> {
+        let class_count = usize::try_from(num_classes).unwrap_or(0);
+        if frequencies.len() != class_count
+            || class_total_tokens.len() != class_count
+            || class_count == 0
+        {
+            return Err(FormatError::UnexpectedType.into());
+        }
+        let classes = u32::try_from(class_count).map_err(|_error| FormatError::LimitExceeded)?;
+        let mut truncated_inverse_class_frequency = Vec::with_capacity(class_count + 1);
+        for classes_with_term in 0..=classes {
+            let numerator = f64::from(classes.saturating_sub(classes_with_term)) + 0.5_f64;
+            let denominator = f64::from(classes_with_term) + 0.5_f64;
+            truncated_inverse_class_frequency
+                .push((numerator / denominator).ln().max(truncate_border));
+        }
+        Ok(Self {
+            active,
+            num_classes,
+            k,
+            b,
+            total_tokens,
+            class_total_tokens,
+            frequencies,
+            truncated_inverse_class_frequency,
+        })
+    }
+
+    #[expect(
+        clippy::suboptimal_flops,
+        reason = "FMA changes the last bits; CatBoost uses separate multiplications and additions"
+    )]
+    fn compute(&self, text: &TextBag, output: &mut [f32]) -> Result<(), Error> {
+        if output.len() != self.active.len() {
+            return Err(FormatError::TreeShape.into());
+        }
+        let classes = self.frequencies.len();
+        let mean_length = u64_to_f64(self.total_tokens) / f64::from(self.num_classes);
+        let mut scores = vec![0.0_f64; classes];
+        for (token_id, count) in text.iter() {
+            let nonzero = (0..classes)
+                .filter(|class| frequency(&self.frequencies, *class, token_id).is_some())
+                .count();
+            let inverse = *self
+                .truncated_inverse_class_frequency
+                .get(nonzero)
+                .ok_or(FormatError::TreeShape)?;
+            for (class, score) in scores.iter_mut().enumerate() {
+                let term_frequency =
+                    frequency(&self.frequencies, class, token_id).map_or(0.0_f64, f64::from);
+                let class_length =
+                    u64_to_f64(*self.class_total_tokens.get(class).ok_or(FormatError::TreeShape)?);
+                let term = score_term(term_frequency, self.k, self.b, mean_length, class_length);
+                *score += inverse * term * f64::from(count);
+            }
+        }
+        for (slot, class) in output.iter_mut().zip(&self.active) {
+            let value = scores
+                .get(usize::try_from(*class).map_err(|_error| FormatError::TreeShape)?)
+                .ok_or(FormatError::TreeShape)?;
+            *slot = narrow_to_f32(*value);
+        }
+        Ok(())
+    }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::as_conversions,
+    reason = "token counts are far below the 2^53 integers f64 represents exactly"
+)]
+const fn u64_to_f64(value: u64) -> f64 {
+    value as f64
+}
+
+#[expect(clippy::too_many_arguments, reason = "the BM25 score is defined by these five parameters")]
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "FMA changes the last bits; CatBoost uses separate multiplications and additions"
+)]
+fn score_term(term_frequency: f64, k: f64, b: f64, mean_length: f64, class_length: f64) -> f64 {
+    if term_frequency == 0.0_f64 {
+        return 0.0;
+    }
+    term_frequency * (k + 1.0) / (term_frequency + k * (1.0 - b + b * mean_length / class_length))
+}
+
+fn frequency(frequencies: &[Vec<(u32, u32)>], class: usize, token_id: u32) -> Option<u32> {
+    let table = frequencies.get(class)?;
+    let index = table.binary_search_by_key(&token_id, |(stored, _count)| *stored).ok()?;
+    table.get(index).map(|(_id, count)| *count)
+}
+
+fn softmax(values: &mut [f64]) {
+    let maximum = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mut total = 0.0_f64;
+    for value in values.iter_mut() {
+        *value = (*value - maximum).exp();
+        total += *value;
+    }
+    if total > 0.0_f64 {
+        for value in values.iter_mut() {
+            *value /= total;
         }
     }
 }
@@ -663,9 +1008,13 @@ mod tests {
 
     #[test]
     fn dictionary_maps_known_tokens_and_skips_unknown() {
-        let dictionary =
-            Dictionary::new(vec![(murmur_hash64(b"red", 7), 0), (u64::MAX, 0)], 7, 3, false)
-                .expect("dictionary is valid");
+        let dictionary = Dictionary::new_unigram(
+            vec![(murmur_hash64(b"red", 7), 0), (u64::MAX, 0)],
+            7,
+            3,
+            false,
+        )
+        .expect("dictionary is valid");
         let mut ids = Vec::new();
         dictionary.apply(&[std::borrow::Cow::Borrowed("red")], &mut ids);
         assert_eq!(ids, [0]);
@@ -685,7 +1034,7 @@ mod tests {
     #[test]
     fn a_non_power_of_two_dictionary_is_rejected() {
         assert!(matches!(
-            Dictionary::new(vec![(u64::MAX, 0); 3], 0, 0, false),
+            Dictionary::new_unigram(vec![(u64::MAX, 0); 3], 0, 0, false),
             Err(crate::Error::Format(FormatError::UnexpectedType))
         ));
     }

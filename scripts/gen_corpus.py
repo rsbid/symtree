@@ -83,6 +83,46 @@ def word_bow_processing(lowercasing: bool = False, split_by_set: bool = False) -
     }
 
 
+def bigram_nb_processing() -> dict:
+    """The BiGram + Word, BoW + NaiveBayes pipeline CatBoost uses by default."""
+    processing = word_bow_processing()
+    word = processing["dictionaries"][0]
+    bigram = dict(word)
+    bigram["dictionary_id"] = "BiGram"
+    bigram["gram_order"] = "2"
+    processing["dictionaries"] = [bigram, word]
+    processing["feature_processing"] = {
+        "default": [
+            {
+                "dictionaries_names": ["BiGram", "Word"],
+                "feature_calcers": ["BoW"],
+                "tokenizers_names": ["Space"],
+            },
+            {
+                "dictionaries_names": ["Word"],
+                "feature_calcers": ["NaiveBayes"],
+                "tokenizers_names": ["Space"],
+            },
+        ]
+    }
+    return processing
+
+
+def bm25_processing() -> dict:
+    """A Word + BM25 pipeline."""
+    processing = word_bow_processing()
+    processing["feature_processing"] = {
+        "default": [
+            {
+                "dictionaries_names": ["Word"],
+                "feature_calcers": ["BM25"],
+                "tokenizers_names": ["Space"],
+            }
+        ]
+    }
+    return processing
+
+
 @dataclass(frozen=True)
 class Case:
     name: str
@@ -357,6 +397,34 @@ CASES = (
         text_processing=word_bow_processing(),
         probe_limit=8,
         seed=47,
+        json=False,
+    ),
+    Case(
+        "text-bigram-nb",
+        "Logloss",
+        depth=3,
+        iterations=70,
+        features=4,
+        train_rows=800,
+        rows=32,
+        text_positions=(1,),
+        text_processing=bigram_nb_processing(),
+        probe_limit=8,
+        seed=61,
+        json=False,
+    ),
+    Case(
+        "text-bm25",
+        "Logloss",
+        depth=3,
+        iterations=50,
+        features=2,
+        train_rows=600,
+        rows=24,
+        text_positions=(1,),
+        text_processing=bm25_processing(),
+        probe_limit=8,
+        seed=67,
         json=False,
     ),
 )
