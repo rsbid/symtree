@@ -1,0 +1,132 @@
+//! Corpus helpers shared by the integration tests: paths, rows, manifest and tolerances.
+//!
+//! The tolerances come from `manifest.toml`, not from the test source: a case that records a
+//! different tolerance must change the gate. The manifest fields are also checked against the
+//! files so a stale manifest cannot pass silently.
+
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::redundant_pub_crate,
+    reason = "in tests a panic is a failed test; the module is crate-private, `pub` would trip `unreachable_pub`"
+)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// The golden corpus pinned by the prediction contract.
+pub(crate) const CORPUS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../corpus/v1");
+
+/// Tolerances recorded in `[tolerance]`.
+pub(crate) struct Tolerances {
+    pub(crate) raw_abs: f64,
+    pub(crate) raw_rel: f64,
+    pub(crate) probability_abs: f64,
+}
+
+/// The manifest fields the tests can check against the model and the files.
+pub(crate) struct Manifest {
+    pub(crate) name: String,
+    pub(crate) trees: usize,
+    pub(crate) rows: usize,
+    pub(crate) tolerances: Tolerances,
+}
+
+/// Case directories, sorted so a failure order is stable.
+pub(crate) fn case_directories() -> Vec<PathBuf> {
+    let mut cases: Vec<PathBuf> = fs::read_dir(CORPUS)
+        .expect("corpus directory is readable")
+        .map(|entry| entry.expect("directory entry is readable").path())
+        .filter(|path| path.is_dir())
+        .collect();
+    cases.sort();
+    assert!(!cases.is_empty(), "corpus is empty: {CORPUS}");
+    cases
+}
+
+/// Read `[case]`, `[tolerance]` and the parts of `[files]` the tests pin.
+///
+/// The manifest is generated TOML with one `key = value` per line; a full TOML parser would be a
+/// dependency the crate does not have, and a silently ignored key is exactly what must not happen,
+/// so every key the tests need is required below.
+pub(crate) fn read_manifest(case: &Path) -> Manifest {
+    let text = read_text(&case.join("manifest.toml"));
+    let mut section = String::new();
+    let mut name = None;
+    let mut trees = None;
+    let mut rows = None;
+    let mut raw_abs = None;
+    let mut raw_rel = None;
+    let mut probability_abs = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(header) = line.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) else {
+            let (key, value) = line.split_once('=').expect("manifest line is a key = value pair");
+            let key = key.trim();
+            let value = value.trim();
+            match (section.as_str(), key) {
+                ("case", "name") => name = Some(unquoted(value)),
+                ("case", "trees") => trees = Some(parse_usize(value)),
+                ("case", "rows") => rows = Some(parse_usize(value)),
+                ("tolerance", "raw_abs") => raw_abs = Some(parse_float(value)),
+                ("tolerance", "raw_rel") => raw_rel = Some(parse_float(value)),
+                ("tolerance", "probability_abs") => probability_abs = Some(parse_float(value)),
+                _ => {}
+            }
+            continue;
+        };
+        header.clone_into(&mut section);
+    }
+    Manifest {
+        name: name.expect("manifest records the case name"),
+        trees: trees.expect("manifest records the tree count"),
+        rows: rows.expect("manifest records the row count"),
+        tolerances: Tolerances {
+            raw_abs: raw_abs.expect("manifest records raw_abs"),
+            raw_rel: raw_rel.expect("manifest records raw_rel"),
+            probability_abs: probability_abs.expect("manifest records probability_abs"),
+        },
+    }
+}
+
+/// Read `rows.tsv` into feature vectors.
+pub(crate) fn read_rows(path: &Path) -> Vec<Vec<f64>> {
+    read_text(path)
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| line.split('\t').map(parse_float).collect())
+        .collect()
+}
+
+/// Whether `actual` is within the tolerance the manifest records.
+pub(crate) fn close(actual: f64, expected: f64, absolute: f64, relative: f64) -> bool {
+    if actual.to_bits() == expected.to_bits() {
+        return true;
+    }
+    let difference = (actual - expected).abs();
+    difference <= absolute || difference <= relative * expected.abs()
+}
+
+fn read_text(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+pub(crate) fn parse_float(text: &str) -> f64 {
+    match text {
+        "nan" | "NaN" => f64::NAN,
+        "inf" | "Infinity" => f64::INFINITY,
+        "-inf" | "-Infinity" => f64::NEG_INFINITY,
+        _ => text.parse::<f64>().expect("value is a float"),
+    }
+}
+
+fn parse_usize(text: &str) -> usize {
+    text.trim().parse().expect("manifest count is an integer")
+}
+
+fn unquoted(text: &str) -> String {
+    text.trim().trim_matches('"').to_owned()
+}

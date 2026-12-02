@@ -1,118 +1,133 @@
 //! Golden parity against the Python-CatBoost reference.
 //!
-//! Leaf indices must match exactly. Raw and probability values are compared
-//! with the tolerance recorded in each manifest; the numbers come from Python,
-//! never from this crate.
+//! Leaf indices must match exactly, and raw/probability values must match within the tolerance
+//! recorded in `manifest.toml`; the numbers come from Python, never from this crate. Both the
+//! canonical `.cbm` container and the JSON export are scored, so neither reader can drift while
+//! the other stays correct.
 
 #![expect(clippy::expect_used, clippy::panic, reason = "in tests a panic is a failed test")]
 
-use std::fs;
-use std::path::{Path, PathBuf};
+mod support;
 
+use std::fs;
+use std::path::Path;
+
+use support::{Manifest, close, read_rows};
 use symtree::Model;
 
-const CORPUS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../corpus/v1");
-const RAW_ABS: f64 = 1e-9;
-const RAW_REL: f64 = 1e-12;
-const PROBABILITY_ABS: f64 = 1e-9;
-
-#[test]
-fn golden_corpus_matches_the_reference() {
-    let mut cases = case_directories();
-    cases.sort();
-    assert!(!cases.is_empty(), "corpus is empty: {CORPUS}");
-    for case in cases {
-        check_case(&case);
-    }
+/// One case directory with everything the gate compares against.
+struct Case {
+    name: String,
+    manifest: Manifest,
+    rows: Vec<Vec<f64>>,
+    expected: Vec<Expected>,
+    leaves: Vec<Vec<usize>>,
 }
 
-fn case_directories() -> Vec<PathBuf> {
-    fs::read_dir(CORPUS)
-        .expect("corpus directory is readable")
-        .map(|entry| entry.expect("directory entry is readable").path())
-        .filter(|path| path.is_dir())
-        .collect()
-}
-
-fn check_case(case: &Path) {
-    let name =
-        case.file_name().and_then(|value| value.to_str()).expect("case directory has a UTF-8 name");
-    let model = Model::from_path(case.join("model.json")).expect("model loads");
-    let rows = read_rows(&case.join("rows.tsv"));
-    let expected = read_expected(&case.join("expected.tsv"));
-    let leaves = read_leaves(&case.join("leaves.tsv"));
-    assert_eq!(rows.len(), expected.len(), "{name}: rows and expected differ");
-    assert_eq!(rows.len(), leaves.len(), "{name}: rows and leaves differ");
-    assert!(!rows.is_empty(), "{name}: a case must contain at least one row");
-    assert_eq!(
-        rows.first().map(Vec::len),
-        Some(model.features().len()),
-        "{name}: row width differs from the model"
-    );
-
-    let mut batch_rows: Vec<&[f64]> = Vec::with_capacity(rows.len());
-    let mut batch_scores: Vec<f64> = Vec::with_capacity(rows.len());
-    for (row_index, row) in rows.iter().enumerate() {
-        let verdict =
-            model.verdict(row).unwrap_or_else(|error| panic!("{name} row {row_index}: {error}"));
-        let expected_row = expected.get(row_index).expect("row index is in range");
-        assert!(
-            close(verdict.raw(), expected_row.raw, RAW_ABS, RAW_REL),
-            "{name} row {row_index}: raw expected {}, got {}",
-            expected_row.raw,
-            verdict.raw()
-        );
-        match (verdict.probability(), expected_row.probability) {
-            (None, None) => {}
-            (Some(actual), Some(wanted)) => assert!(
-                (actual - wanted).abs() <= PROBABILITY_ABS,
-                "{name} row {row_index}: probability expected {wanted}, got {actual}"
-            ),
-            (actual, wanted) => {
-                panic!("{name} row {row_index}: probability expected {wanted:?}, got {actual:?}")
-            }
-        }
-
-        let predicted =
-            model.predict(row).unwrap_or_else(|error| panic!("{name} row {row_index}: {error}"));
-        assert_eq!(
-            predicted.to_bits(),
-            verdict.raw().to_bits(),
-            "{name} row {row_index}: predict and verdict disagree"
-        );
-        assert_eq!(
-            model
-                .leaf_indexes(row)
-                .unwrap_or_else(|error| panic!("{name} row {row_index}: {error}")),
-            *leaves.get(row_index).expect("row index is in range"),
-            "{name} row {row_index}: leaf indices differ"
-        );
-        batch_rows.push(row);
-        batch_scores.push(verdict.raw());
-    }
-
-    let batch = model.predict_many(&batch_rows).expect("batch rows are valid");
-    assert_eq!(batch.len(), batch_scores.len(), "{name}: batch length");
-    for (row_index, (single, batched)) in batch_scores.iter().zip(batch.iter()).enumerate() {
-        assert_eq!(
-            single.to_bits(),
-            batched.to_bits(),
-            "{name} row {row_index}: predict_many differs from predict"
-        );
-    }
-}
-
+/// One row of `expected.tsv`.
 struct Expected {
     raw: f64,
     probability: Option<f64>,
 }
 
-fn read_rows(path: &Path) -> Vec<Vec<f64>> {
-    read_text(path)
-        .lines()
-        .filter(|line| !line.is_empty())
-        .map(|line| line.split('\t').map(parse_float).collect())
-        .collect()
+#[test]
+fn golden_corpus_matches_the_reference() {
+    for case in support::case_directories() {
+        check_case(&case);
+    }
+}
+
+fn check_case(directory: &Path) {
+    let name = directory
+        .file_name()
+        .and_then(|value| value.to_str())
+        .expect("case directory has a UTF-8 name")
+        .to_owned();
+    let manifest = support::read_manifest(directory);
+    let rows = read_rows(&directory.join("rows.tsv"));
+    let expected = read_expected(&directory.join("expected.tsv"));
+    let leaves = read_leaves(&directory.join("leaves.tsv"));
+    assert_eq!(manifest.name, name, "{name}: manifest name differs");
+    assert_eq!(manifest.rows, rows.len(), "{name}: manifest row count differs");
+    assert_eq!(rows.len(), expected.len(), "{name}: rows and expected differ");
+    assert_eq!(rows.len(), leaves.len(), "{name}: rows and leaves differ");
+    assert!(!rows.is_empty(), "{name}: a case must contain at least one row");
+    let case = Case { name, manifest, rows, expected, leaves };
+    for (label, file) in [("json", "model.json"), ("cbm", "model.cbm")] {
+        let model = Model::from_path(directory.join(file)).expect("model loads");
+        check_model(&case, label, &model);
+    }
+}
+
+fn check_model(case: &Case, label: &str, model: &Model) {
+    let name = case.name.as_str();
+    assert_eq!(
+        model.trees(),
+        case.manifest.trees,
+        "{name}/{label}: tree count differs from the manifest"
+    );
+    assert_eq!(
+        case.rows.first().map(Vec::len),
+        Some(model.features().len()),
+        "{name}/{label}: row width differs from the model"
+    );
+    let tolerances = &case.manifest.tolerances;
+    let mut batch_rows: Vec<&[f64]> = Vec::with_capacity(case.rows.len());
+    let mut batch_scores: Vec<f64> = Vec::with_capacity(case.rows.len());
+    for (row_index, row) in case.rows.iter().enumerate() {
+        let verdict = model
+            .verdict(row)
+            .unwrap_or_else(|error| panic!("{name}/{label} row {row_index}: {error}"));
+        let expected = case.expected.get(row_index).expect("row index is in range");
+        assert!(
+            close(verdict.raw(), expected.raw, tolerances.raw_abs, tolerances.raw_rel),
+            "{name}/{label} row {row_index}: raw expected {}, got {}",
+            expected.raw,
+            verdict.raw()
+        );
+        match (verdict.probability(), expected.probability) {
+            (None, None) => {}
+            (Some(actual), Some(wanted)) => assert!(
+                (actual - wanted).abs() <= tolerances.probability_abs,
+                "{name}/{label} row {row_index}: probability expected {wanted}, got {actual}"
+            ),
+            (actual, wanted) => {
+                panic!(
+                    "{name}/{label} row {row_index}: probability expected {wanted:?}, got {actual:?}"
+                )
+            }
+        }
+        let predicted = model
+            .predict(row)
+            .unwrap_or_else(|error| panic!("{name}/{label} row {row_index}: {error}"));
+        assert_eq!(
+            predicted.to_bits(),
+            verdict.raw().to_bits(),
+            "{name}/{label} row {row_index}: predict and verdict disagree"
+        );
+        assert_eq!(
+            model
+                .leaf_indexes(row)
+                .unwrap_or_else(|error| panic!("{name}/{label} row {row_index}: {error}")),
+            *case.leaves.get(row_index).expect("row index is in range"),
+            "{name}/{label} row {row_index}: leaf indices differ"
+        );
+        batch_rows.push(row);
+        batch_scores.push(verdict.raw());
+    }
+    let batch = model.predict_many(&batch_rows).expect("batch rows are valid");
+    assert_eq!(batch.len(), batch_scores.len(), "{name}/{label}: batch length");
+    for (row_index, (single, batched)) in batch_scores.iter().zip(batch.iter()).enumerate() {
+        assert_eq!(
+            single.to_bits(),
+            batched.to_bits(),
+            "{name}/{label} row {row_index}: predict_many differs from predict"
+        );
+    }
+}
+
+fn read_text(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }
 
 fn read_expected(path: &Path) -> Vec<Expected> {
@@ -122,8 +137,12 @@ fn read_expected(path: &Path) -> Vec<Expected> {
         .map(|line| {
             let (raw, probability) = line.split_once('\t').expect("expected row has two columns");
             Expected {
-                raw: parse_float(raw),
-                probability: if probability == "-" { None } else { Some(parse_float(probability)) },
+                raw: support::parse_float(raw),
+                probability: if probability == "-" {
+                    None
+                } else {
+                    Some(support::parse_float(probability))
+                },
             }
         })
         .collect()
@@ -133,31 +152,6 @@ fn read_leaves(path: &Path) -> Vec<Vec<usize>> {
     read_text(path)
         .lines()
         .filter(|line| !line.is_empty())
-        .map(|line| {
-            line.split('\t')
-                .map(|value| value.parse::<usize>().expect("leaf index is a usize"))
-                .collect()
-        })
+        .map(|line| line.split('\t').map(|value| value.parse().expect("leaf index")).collect())
         .collect()
-}
-
-fn read_text(path: &Path) -> String {
-    fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
-}
-
-fn parse_float(text: &str) -> f64 {
-    match text {
-        "nan" | "NaN" => f64::NAN,
-        "inf" | "Infinity" => f64::INFINITY,
-        "-inf" | "-Infinity" => f64::NEG_INFINITY,
-        _ => text.parse::<f64>().expect("row value is a float"),
-    }
-}
-
-fn close(actual: f64, expected: f64, absolute: f64, relative: f64) -> bool {
-    if actual.to_bits() == expected.to_bits() {
-        return true;
-    }
-    let difference = (actual - expected).abs();
-    difference <= absolute || difference <= relative * expected.abs()
 }
