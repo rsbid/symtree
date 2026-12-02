@@ -76,7 +76,8 @@ impl<'bytes> Buffer<'bytes> {
         if offset == 0 {
             return Ok(None);
         }
-        if offset >= usize::from(table.object_size) {
+        // The first four bytes of a table are its own soffset; a field cannot live there.
+        if offset < 4 || offset >= usize::from(table.object_size) {
             return Err(FormatError::Truncated);
         }
         let position = table.position.checked_add(offset).ok_or(FormatError::Truncated)?;
@@ -229,6 +230,14 @@ impl<'bytes> Buffer<'bytes> {
     }
 }
 
+impl Table {
+    /// Absolute position of the vtable, used by tests that blank an optional field.
+    #[cfg(test)]
+    pub(crate) const fn vtable(self) -> usize {
+        self.vtable
+    }
+}
+
 impl Vector {
     /// Number of elements, already checked against the buffer length.
     #[must_use]
@@ -314,6 +323,19 @@ mod tests {
         assert_eq!(buffer.i32_element(vector, 0).expect("first element"), 7);
         assert_eq!(buffer.i32_element(vector, 1).expect("second element"), 9);
         assert!(matches!(buffer.i32_element(vector, 2), Err(FormatError::Truncated)));
+    }
+
+    #[test]
+    fn rejects_a_field_offset_inside_the_table_soffset() {
+        let mut bytes = ONE_FIELD;
+        // The vtable entry for field 0 lives at 8..10 and holds the offset from the table.
+        bytes
+            .get_mut(8_usize..10_usize)
+            .expect("field entry is in range")
+            .copy_from_slice(&1_u16.to_le_bytes());
+        let buffer = Buffer::new(&bytes);
+        let root = buffer.root().expect("root is valid");
+        assert!(matches!(buffer.i32_field(root, 0), Err(FormatError::Truncated)));
     }
 
     #[test]

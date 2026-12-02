@@ -12,7 +12,7 @@
 
 mod flatbuffers;
 
-use self::flatbuffers::{Buffer, Table};
+use self::flatbuffers::{Buffer, Table, Vector};
 use crate::error::{Error, FormatError, UnsupportedError};
 use crate::json;
 use crate::limits::{MAX_BORDERS, MAX_CORE_BYTES, MAX_DEPTH, MAX_FEATURES, MAX_TREES};
@@ -82,14 +82,24 @@ fn find_params(buffer: Buffer<'_>, root: Table) -> Result<Option<&str>, Error> {
         let entry = buffer.table_element(vector, index)?;
         let key = buffer.string(entry, 0_usize)?.ok_or(FormatError::MissingField)?;
         let value = buffer.string(entry, 1_usize)?.ok_or(FormatError::MissingField)?;
-        if key == "params" {
-            if params.is_some() {
-                return Err(FormatError::DuplicateKey.into());
-            }
-            params = Some(value);
-        }
+        insert_param(&mut params, key, value)?;
     }
     Ok(params)
+}
+
+/// Keep the first `params` entry; a repeated key is a malformed `InfoMap`.
+fn insert_param<'input>(
+    params: &mut Option<&'input str>,
+    key: &str,
+    value: &'input str,
+) -> Result<(), FormatError> {
+    if key == "params" {
+        if params.is_some() {
+            return Err(FormatError::DuplicateKey);
+        }
+        *params = Some(value);
+    }
+    Ok(())
 }
 
 fn parse_loss(params: Option<&str>) -> Result<Loss, Error> {
@@ -165,11 +175,13 @@ fn read_float_features(buffer: Buffer<'_>, table: Table) -> Result<Vec<FloatFeat
     Ok(features)
 }
 
-const fn nan_mode(treatment: u8) -> Result<NanMode, FormatError> {
+/// The model stores three treatments (`AsIs`, `AsFalse`, `AsTrue`). A value outside the enum
+/// belongs to a newer CatBoost: the model is well formed but unsupported, not corrupt.
+const fn nan_mode(treatment: u8) -> Result<NanMode, UnsupportedError> {
     match treatment {
         0_u8 | 1_u8 => Ok(NanMode::Min),
         2_u8 => Ok(NanMode::Max),
-        _ => Err(FormatError::UnexpectedType),
+        _ => Err(UnsupportedError::FeatureType),
     }
 }
 
@@ -269,23 +281,33 @@ fn read_sizes(buffer: Buffer<'_>, table: Table) -> Result<Vec<usize>, Error> {
     Ok(sizes)
 }
 
+/// Tree start offsets are derivable from the sizes; the schema marks the stored vector as
+/// optional ("unnecessary, but useful for zero copy"). Derive them and, when the vector is
+/// present, require it to agree instead of trusting it.
 fn read_offsets(buffer: Buffer<'_>, table: Table, sizes: &[usize]) -> Result<Vec<usize>, Error> {
+    let derived = derive_offsets(sizes)?;
     let values = read_i32_vector(buffer, table, 3_usize, MAX_TREES)?;
-    if values.is_empty() && sizes.is_empty() {
-        return Ok(Vec::new());
+    if values.is_empty() {
+        return Ok(derived);
     }
     if values.len() != sizes.len() {
         return Err(FormatError::TreeShape.into());
     }
-    let mut offsets = Vec::with_capacity(sizes.len());
-    let mut expected = 0_usize;
-    for (value, depth) in values.iter().zip(sizes) {
-        let offset = usize::try_from(*value).map_err(|_error| FormatError::TreeShape)?;
-        if offset != expected {
+    for (value, offset) in values.iter().zip(&derived) {
+        let declared = usize::try_from(*value).map_err(|_error| FormatError::TreeShape)?;
+        if declared != *offset {
             return Err(FormatError::TreeShape.into());
         }
-        offsets.push(offset);
-        expected = expected.checked_add(*depth).ok_or(FormatError::LimitExceeded)?;
+    }
+    Ok(derived)
+}
+
+fn derive_offsets(sizes: &[usize]) -> Result<Vec<usize>, FormatError> {
+    let mut offsets = Vec::with_capacity(sizes.len());
+    let mut start = 0_usize;
+    for depth in sizes {
+        offsets.push(start);
+        start = start.checked_add(*depth).ok_or(FormatError::LimitExceeded)?;
     }
     Ok(offsets)
 }
@@ -361,13 +383,21 @@ fn read_leaves(buffer: Buffer<'_>, table: Table, sizes: &[usize]) -> Result<Vec<
 fn read_scale_and_bias(buffer: Buffer<'_>, table: Table) -> Result<ScaleAndBias, Error> {
     let scale = buffer.f64_field(table, 14_usize)?.unwrap_or(1.0_f64);
     let fallback = buffer.f64_field(table, 15_usize)?.unwrap_or(0.0_f64);
-    let bias = match buffer.vector(table, 16_usize, 8_usize)? {
+    let multi_bias = buffer.vector(table, 16_usize, 8_usize)?;
+    check_bias_length(multi_bias.map(Vector::len))?;
+    let bias = match multi_bias {
         Some(vector) if vector.len() == 1_usize => buffer.f64_element(vector, 0_usize)?,
-        Some(vector) if vector.len() == 0_usize => fallback,
-        Some(_vector) => return Err(UnsupportedError::Loss.into()),
-        None => fallback,
+        Some(_) | None => fallback,
     };
     Ok(ScaleAndBias::new(scale, bias)?)
+}
+
+/// The scalar API exposes one bias; a longer `MultiBias` vector is a multiclass model.
+const fn check_bias_length(length: Option<usize>) -> Result<(), UnsupportedError> {
+    match length {
+        None | Some(0_usize | 1_usize) => Ok(()),
+        Some(_longer) => Err(UnsupportedError::Loss),
+    }
 }
 
 fn build_trees(forest: &Forest) -> Result<Vec<ObliviousTree>, Error> {
@@ -405,9 +435,13 @@ mod tests {
     use std::fs;
 
     use super::flatbuffers::Buffer;
-    use super::{read, reject_unsupported_tables};
+    use super::{
+        FloatFeature, check_bias_length, derive_offsets, feature_map, insert_param, nan_mode, read,
+        reject_unsupported_tables,
+    };
     use crate::error::{Error, FormatError, UnsupportedError};
     use crate::loss::Loss;
+    use crate::types::NanMode;
 
     const FIXTURE: &str =
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../corpus/v1/float-shallow/model.cbm");
@@ -439,6 +473,46 @@ mod tests {
             .get_mut(position..position + 4)
             .expect("element is in range")
             .copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// Rewrite the declared length of a `TModelTrees` vector; the elements behind it are ignored
+    /// by a reader that rejects the length, so the value only has to fit the buffer.
+    fn mutate_vector_length(bytes: &mut [u8], field: usize, element_size: usize, length: u32) {
+        let core = bytes.get(8_usize..).expect("core is present");
+        let buffer = Buffer::new(core);
+        let root = buffer.root().expect("root is valid");
+        let trees = buffer
+            .table_field(root, 1_usize)
+            .expect("trees are readable")
+            .expect("trees are present");
+        let vector = buffer
+            .vector(trees, field, element_size)
+            .expect("vector is readable")
+            .expect("vector is present");
+        let position = vector.start().checked_add(4_usize).expect("length field fits");
+        bytes
+            .get_mut(position..position + 4_usize)
+            .expect("length field is in range")
+            .copy_from_slice(&length.to_le_bytes());
+    }
+
+    /// Blank a `TModelTrees` field in its vtable so the reader sees the field as absent.
+    fn blank_tree_field(bytes: &mut [u8], field: usize) {
+        let core = bytes.get(8_usize..).expect("core is present");
+        let buffer = Buffer::new(core);
+        let root = buffer.root().expect("root is valid");
+        let trees = buffer
+            .table_field(root, 1_usize)
+            .expect("trees are readable")
+            .expect("trees are present");
+        let entry =
+            trees.vtable().checked_add(4_usize).and_then(|base| base.checked_add(field * 2_usize));
+        let position =
+            entry.expect("vtable entry fits").checked_add(8_usize).expect("file offset fits");
+        bytes
+            .get_mut(position..position + 2_usize)
+            .expect("vtable entry is in range")
+            .copy_from_slice(&0_u16.to_le_bytes());
     }
 
     fn mutate_f64(bytes: &mut [u8], field: usize, value: f64) {
@@ -573,5 +647,90 @@ mod tests {
             reject_unsupported_tables(buffer, root),
             Err(Error::Unsupported(UnsupportedError::TreeType))
         ));
+    }
+
+    #[test]
+    fn tree_start_offsets_are_optional() {
+        let original = read(&fixture()).expect("fixture is valid");
+        let mut bytes = fixture();
+        blank_tree_field(&mut bytes, 3_usize);
+        let derived = read(&bytes).expect("a model without the optional offsets still loads");
+        assert_eq!(derived.trees(), original.trees(), "the derived offsets keep every tree");
+        let row = [0.0_f64; 5];
+        assert_eq!(
+            derived.predict(&row).expect("row is valid").to_bits(),
+            original.predict(&row).expect("row is valid").to_bits(),
+            "the derived offsets select the same leaves"
+        );
+    }
+
+    #[test]
+    fn a_declared_offset_that_disagrees_with_the_sizes_is_rejected() {
+        let mut bytes = fixture();
+        mutate_i32(&mut bytes, 3_usize, 1_usize, 99_i32);
+        assert!(matches!(read(&bytes), Err(Error::Format(FormatError::TreeShape))));
+    }
+
+    #[test]
+    fn nan_treatments_map_to_the_two_catboost_modes() {
+        assert_eq!(nan_mode(0_u8).expect("AsIs is supported"), NanMode::Min);
+        assert_eq!(nan_mode(1_u8).expect("AsFalse is supported"), NanMode::Min);
+        assert_eq!(nan_mode(2_u8).expect("AsTrue is supported"), NanMode::Max);
+    }
+
+    #[test]
+    fn a_treatment_outside_the_model_enum_is_unsupported() {
+        // A newer CatBoost could add a fourth treatment; old bytes are never reinterpreted.
+        assert!(matches!(nan_mode(3_u8), Err(UnsupportedError::FeatureType)));
+    }
+
+    #[test]
+    fn flat_feature_indices_must_be_contiguous_from_zero() {
+        let feature =
+            |flat: usize| FloatFeature { flat, nan_mode: NanMode::Min, borders: Vec::new() };
+        let map = feature_map(&[feature(0_usize), feature(1_usize)]).expect("contiguous is valid");
+        assert_eq!(map.len(), 2);
+        assert!(matches!(
+            feature_map(&[feature(0_usize), feature(0_usize)]),
+            Err(Error::Format(FormatError::DuplicateKey))
+        ));
+        assert!(matches!(
+            feature_map(&[feature(0_usize), feature(2_usize)]),
+            Err(Error::Format(FormatError::MissingField))
+        ));
+    }
+
+    #[test]
+    fn tree_start_offsets_are_derived_from_the_sizes() {
+        assert_eq!(derive_offsets(&[2_usize, 0_usize, 3_usize]).expect("sizes fit"), vec![0, 2, 2]);
+        assert_eq!(derive_offsets(&[]).expect("no trees"), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn a_repeated_params_key_is_rejected() {
+        let mut params = None;
+        insert_param(&mut params, "other", "ignored").expect("an unrelated key is ignored");
+        assert_eq!(params, None);
+        insert_param(&mut params, "params", "{}").expect("the first entry is kept");
+        assert!(matches!(
+            insert_param(&mut params, "params", "{}"),
+            Err(FormatError::DuplicateKey)
+        ));
+        assert_eq!(params, Some("{}"));
+    }
+
+    #[test]
+    fn a_multiclass_bias_vector_is_rejected_at_load() {
+        let mut bytes = fixture();
+        mutate_vector_length(&mut bytes, 16_usize, 8_usize, 2_u32);
+        assert!(matches!(read(&bytes), Err(Error::Unsupported(UnsupportedError::Loss))));
+    }
+
+    #[test]
+    fn a_multiclass_bias_vector_is_unsupported() {
+        assert!(matches!(check_bias_length(None), Ok(())));
+        assert!(matches!(check_bias_length(Some(0_usize)), Ok(())));
+        assert!(matches!(check_bias_length(Some(1_usize)), Ok(())));
+        assert!(matches!(check_bias_length(Some(2_usize)), Err(UnsupportedError::Loss)));
     }
 }

@@ -8,7 +8,7 @@ use std::path::Path;
 use crate::cbm;
 use crate::error::{Error, FormatError};
 use crate::json;
-use crate::limits::MAX_DEPTH;
+use crate::limits::{MAX_DEPTH, MAX_FILE_BYTES};
 use crate::loss::Loss;
 use crate::types::{Border, FeatureIndex, NanMode};
 
@@ -29,9 +29,16 @@ impl Model {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`] when the file cannot be read, and any load error
-    /// documented on [`Model::from_bytes`].
+    /// Returns [`Error::Io`] when the file cannot be read, [`FormatError::LimitExceeded`]
+    /// when the file exceeds the documented size limit, and any load error documented on
+    /// [`Model::from_bytes`].
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self, Error> {
+        let path = path.as_ref();
+        let length = usize::try_from(std::fs::metadata(path)?.len())
+            .map_err(|_error| FormatError::LimitExceeded)?;
+        if length > MAX_FILE_BYTES {
+            return Err(FormatError::LimitExceeded.into());
+        }
         let bytes = std::fs::read(path)?;
         Self::from_bytes(&bytes)
     }

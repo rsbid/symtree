@@ -59,21 +59,19 @@ impl Model {
     ///
     /// The same shape errors as [`Model::predict`].
     pub fn leaf_indexes(&self, features: &[f64]) -> Result<Vec<usize>, Error> {
-        let expected = self.features().len();
-        check_length(features, expected)?;
+        check_length(features, self.features().len())?;
         let mut indexes = Vec::with_capacity(self.trees());
         for tree in self.tree_slices() {
-            indexes.push(leaf_index(tree, features, expected)?);
+            indexes.push(leaf_index(tree, features)?);
         }
         Ok(indexes)
     }
 
     fn sum_trees(&self, features: &[f64]) -> Result<f64, Error> {
-        let expected = self.features().len();
-        check_length(features, expected)?;
+        check_length(features, self.features().len())?;
         let mut raw = 0.0_f64;
         for tree in self.tree_slices() {
-            let index = leaf_index(tree, features, expected)?;
+            let index = leaf_index(tree, features)?;
             let leaf = tree.leaf_values().get(index).copied().ok_or(FormatError::TreeShape)?;
             raw += leaf;
         }
@@ -89,17 +87,12 @@ const fn check_length(features: &[f64], expected: usize) -> Result<(), ShapeErro
     }
 }
 
-fn leaf_index(
-    tree: &ObliviousTree,
-    features: &[f64],
-    expected: usize,
-) -> Result<usize, ShapeError> {
+/// A split must point inside the feature map; both readers reject a model where it does not,
+/// so a miss here is a model defect surfaced at predict time, not a caller mistake.
+fn leaf_index(tree: &ObliviousTree, features: &[f64]) -> Result<usize, Error> {
     let mut index = 0_usize;
     for (position, split) in tree.splits().iter().enumerate() {
-        let value = features
-            .get(split.feature().get())
-            .copied()
-            .ok_or(ShapeError::WrongLength { expected, actual: features.len() })?;
+        let value = features.get(split.feature().get()).copied().ok_or(FormatError::TreeShape)?;
         if goes_right(value, split.nan_mode(), split.border())? {
             index |= 1_usize << position;
         }
@@ -188,11 +181,23 @@ mod tests {
     }
 
     #[test]
-    fn the_comparison_is_strict_and_in_f32() {
+    fn the_comparison_is_strict() {
         let model = two_level(NanMode::Min);
+        // A value equal to the border belongs to the left branch: the comparison is `>`, not `>=`.
         assert_eq!(model.predict(&[0.5, 0.0]).expect("row is valid"), 10.0);
         let next = f32::from_bits(0.5_f32.to_bits() + 1);
         assert_eq!(model.predict(&[f64::from(next), 0.0]).expect("row is valid"), 11.0);
+    }
+
+    #[test]
+    fn the_comparison_happens_after_narrowing_to_f32() {
+        let model = two_level(NanMode::Min);
+        // Exactly halfway between the border and its f32 successor: narrowing rounds to the
+        // border, so CatBoost takes the left branch. Comparing in f64 would take the right.
+        let next = f32::from_bits(0.5_f32.to_bits() + 1);
+        let midpoint = f64::from(next).midpoint(0.5);
+        assert_ne!(midpoint.to_bits(), 0.5_f64.to_bits(), "the probe must differ from the border");
+        assert_eq!(model.predict(&[midpoint, 0.0]).expect("row is valid"), 10.0);
     }
 
     #[test]

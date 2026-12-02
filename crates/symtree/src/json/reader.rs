@@ -84,11 +84,12 @@ fn reject_duplicate_or_gap(features: &[FloatFeatureMeta]) -> Result<(), FormatEr
     Ok(())
 }
 
+/// CatBoost records exactly three treatments (`AsIs`, `AsFalse`, `AsTrue`); `Forbidden` is a
+/// training option and never reaches the model. An unknown name is unsupported, not guessed.
 fn parse_nan_mode(treatment: &str) -> Result<NanMode, UnsupportedError> {
     match treatment {
         "AsIs" | "AsFalse" => Ok(NanMode::Min),
         "AsTrue" => Ok(NanMode::Max),
-        "Forbidden" => Ok(NanMode::Forbidden),
         _ => Err(UnsupportedError::FeatureType),
     }
 }
@@ -325,13 +326,21 @@ mod tests {
     fn nan_treatment_selects_the_branch() {
         let max = MINIMAL.replace("\"AsIs\"", "\"AsTrue\"");
         assert_eq!(model(&max).predict(&[f64::NAN]).expect("row is valid"), 1.0);
-        let forbidden = MINIMAL.replace("\"AsIs\"", "\"Forbidden\"");
-        assert!(matches!(
-            model(&forbidden).predict(&[f64::NAN]),
-            Err(Error::Shape(crate::ShapeError::NanForbidden))
-        ));
         let unknown = MINIMAL.replace("\"AsIs\"", "\"Something\"");
         assert!(matches!(read(&unknown), Err(Error::Unsupported(UnsupportedError::FeatureType))));
+    }
+
+    #[test]
+    fn a_treatment_that_is_not_in_the_model_format_is_unsupported() {
+        // `Forbidden` is a training option; CatBoost writes only AsIs, AsFalse and AsTrue.
+        let forbidden = MINIMAL.replace("\"AsIs\"", "\"Forbidden\"");
+        assert!(matches!(read(&forbidden), Err(Error::Unsupported(UnsupportedError::FeatureType))));
+    }
+
+    #[test]
+    fn flat_feature_indices_must_be_contiguous_from_zero() {
+        let text = MINIMAL.replace("\"flat_feature_index\": 0", "\"flat_feature_index\": 1");
+        assert!(matches!(read(&text), Err(Error::Format(FormatError::MissingField))));
     }
 
     #[test]

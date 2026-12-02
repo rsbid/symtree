@@ -6,7 +6,7 @@
 //! because the whole model file is already in memory.
 
 use crate::error::FormatError;
-use crate::limits::{MAX_JSON_BYTES, MAX_JSON_DEPTH};
+use crate::limits::{MAX_JSON_BYTES, MAX_JSON_DEPTH, MAX_JSON_NODES};
 
 /// A parsed JSON value.
 #[derive(Debug, Clone, PartialEq)]
@@ -99,10 +99,16 @@ pub(crate) fn optional_field<'object>(
 
 /// Parse one JSON value. Trailing non-whitespace bytes are an error.
 pub(crate) fn parse(text: &str) -> Result<Value, FormatError> {
-    if text.len() > MAX_JSON_BYTES {
+    parse_within(text, MAX_JSON_BYTES, MAX_JSON_NODES)
+}
+
+/// Parse with explicit limits so the byte and node budgets are testable without a
+/// quarter-gigabyte fixture.
+fn parse_within(text: &str, max_bytes: usize, max_nodes: usize) -> Result<Value, FormatError> {
+    if text.len() > max_bytes {
         return Err(FormatError::LimitExceeded);
     }
-    let mut parser = Parser { bytes: text.as_bytes(), position: 0 };
+    let mut parser = Parser { bytes: text.as_bytes(), position: 0, nodes: 0, max_nodes };
     parser.skip_whitespace();
     let value = parser.parse_value(0)?;
     parser.skip_whitespace();
@@ -112,6 +118,8 @@ pub(crate) fn parse(text: &str) -> Result<Value, FormatError> {
 struct Parser<'input> {
     bytes: &'input [u8],
     position: usize,
+    nodes: usize,
+    max_nodes: usize,
 }
 
 impl Parser<'_> {
@@ -146,6 +154,10 @@ impl Parser<'_> {
 
     fn parse_value(&mut self, depth: usize) -> Result<Value, FormatError> {
         if depth > MAX_JSON_DEPTH {
+            return Err(FormatError::LimitExceeded);
+        }
+        self.nodes = self.nodes.checked_add(1).ok_or(FormatError::LimitExceeded)?;
+        if self.nodes > self.max_nodes {
             return Err(FormatError::LimitExceeded);
         }
         match self.peek().ok_or(FormatError::Truncated)? {
@@ -351,7 +363,7 @@ impl Parser<'_> {
 mod tests {
     #![expect(clippy::expect_used, reason = "in tests a panic is a failed test")]
 
-    use super::{Value, optional_field, parse, required_field};
+    use super::{Value, optional_field, parse, parse_within, required_field};
     use crate::error::FormatError;
 
     fn object(value: &Value) -> &[(String, Value)] {
@@ -414,6 +426,19 @@ mod tests {
     fn enforces_the_nesting_limit() {
         let text = format!("{}{}", "[".repeat(70), "]".repeat(70));
         assert!(matches!(parse(&text), Err(FormatError::LimitExceeded)));
+    }
+
+    #[test]
+    fn enforces_the_byte_limit_before_parsing() {
+        assert!(matches!(parse_within("{}", 1, 10), Err(FormatError::LimitExceeded)));
+        assert!(matches!(parse_within("{}", 2, 10), Ok(Value::Object(_))));
+    }
+
+    #[test]
+    fn enforces_the_node_budget_before_allocating_a_dense_array() {
+        // `[1,2,3]` is four values: the array and three numbers.
+        assert!(matches!(parse_within("[1,2,3]", 64, 3), Err(FormatError::LimitExceeded)));
+        assert!(matches!(parse_within("[1,2,3]", 64, 4), Ok(Value::Array(_))));
     }
 
     #[test]

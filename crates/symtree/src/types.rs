@@ -15,6 +15,10 @@ pub enum NanMode {
     /// `NaN` behaves as a value above every border.
     Max,
     /// `NaN` is rejected with [`crate::ShapeError::NanForbidden`].
+    ///
+    /// A CatBoost model records only [`Self::Min`] (`AsIs`, `AsFalse`) and [`Self::Max`]
+    /// (`AsTrue`); `Forbidden` is a training option, so a file cannot ask for it. The kernel
+    /// still defines the behaviour and the split tests exercise it.
     Forbidden,
 }
 
@@ -84,11 +88,17 @@ mod tests {
     }
 
     #[test]
-    fn a_value_between_two_f32_neighbours_is_distinct() {
-        let border = Border::new(f64::from(0.1_f32)).expect("finite border");
-        let next = next_up(border.get());
-        assert_ne!(border.get().to_bits(), next.to_bits());
-        assert_eq!(narrow_to_f32(f64::from(next)).to_bits(), next.to_bits());
+    fn a_value_between_two_f32_neighbours_narrows_to_the_lower_one() {
+        let lower = 0.5_f32;
+        let upper = next_up(lower);
+        let midpoint = f64::from(upper).midpoint(f64::from(lower));
+        assert_ne!(
+            midpoint.to_bits(),
+            f64::from(lower).to_bits(),
+            "the midpoint is not the border"
+        );
+        assert_eq!(narrow_to_f32(midpoint).to_bits(), lower.to_bits());
+        assert_ne!(narrow_to_f32(midpoint).to_bits(), upper.to_bits());
     }
 
     #[test]
