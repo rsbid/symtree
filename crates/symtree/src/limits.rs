@@ -43,29 +43,51 @@ pub(crate) const MAX_CTR_BUCKETS: usize = 10_000_000;
 /// Maximum number of one-hot hashes across one model.
 pub(crate) const MAX_CATEGORICAL_VALUES: usize = 10_000_000;
 
+/// Maximum number of text features in one model.
+pub(crate) const MAX_TEXT_FEATURES: usize = 10_000;
+
+/// Maximum number of text-processing calcers in one model.
+pub(crate) const MAX_TEXT_CALCERS: usize = 10_000;
+
+/// Maximum number of estimated values produced by the text calcers.
+pub(crate) const MAX_CALCER_OUTPUTS: usize = 10_000_000;
+
+/// Maximum number of buckets in one text dictionary.
+pub(crate) const MAX_DICTIONARY_BUCKETS: usize = 10_000_000;
+
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_BORDERS, MAX_CATEGORICAL_VALUES, MAX_CORE_BYTES, MAX_CTR_BUCKETS, MAX_CTR_TABLES,
-        MAX_DEPTH, MAX_FEATURES, MAX_FILE_BYTES, MAX_JSON_BYTES, MAX_JSON_DEPTH, MAX_JSON_NODES,
+        MAX_BORDERS, MAX_CALCER_OUTPUTS, MAX_CATEGORICAL_VALUES, MAX_CORE_BYTES, MAX_CTR_BUCKETS,
+        MAX_CTR_TABLES, MAX_DEPTH, MAX_DICTIONARY_BUCKETS, MAX_FEATURES, MAX_FILE_BYTES,
+        MAX_JSON_BYTES, MAX_JSON_DEPTH, MAX_JSON_NODES, MAX_TEXT_CALCERS, MAX_TEXT_FEATURES,
         MAX_TREES,
     };
 
     #[test]
     fn documented_limits_are_unchanged() {
-        assert_eq!(MAX_TREES, 100_000);
-        assert_eq!(MAX_FEATURES, 1_000_000);
-        assert_eq!(MAX_DEPTH, 16);
+        let limits = [
+            (MAX_TREES, 100_000),
+            (MAX_FEATURES, 1_000_000),
+            (MAX_DEPTH, 16),
+            (MAX_JSON_DEPTH, 64),
+            (MAX_JSON_BYTES, 256 * 1024 * 1024),
+            (MAX_JSON_NODES, 16_000_000),
+            (MAX_FILE_BYTES, 256 * 1024 * 1024),
+            (MAX_CORE_BYTES, 256 * 1024 * 1024),
+            (MAX_BORDERS, 10_000_000),
+            (MAX_CTR_TABLES, 100_000),
+            (MAX_CTR_BUCKETS, 10_000_000),
+            (MAX_CATEGORICAL_VALUES, 10_000_000),
+            (MAX_TEXT_FEATURES, 10_000),
+            (MAX_TEXT_CALCERS, 10_000),
+            (MAX_CALCER_OUTPUTS, 10_000_000),
+            (MAX_DICTIONARY_BUCKETS, 10_000_000),
+        ];
+        for (actual, expected) in limits {
+            assert_eq!(actual, expected);
+        }
         assert_eq!(1_usize << MAX_DEPTH, 65_536);
-        assert_eq!(MAX_JSON_DEPTH, 64);
-        assert_eq!(MAX_JSON_BYTES, 256 * 1024 * 1024);
-        assert_eq!(MAX_JSON_NODES, 16_000_000);
-        assert_eq!(MAX_FILE_BYTES, 256 * 1024 * 1024);
-        assert_eq!(MAX_CORE_BYTES, 256 * 1024 * 1024);
-        assert_eq!(MAX_BORDERS, 10_000_000);
-        assert_eq!(MAX_CTR_TABLES, 100_000);
-        assert_eq!(MAX_CTR_BUCKETS, 10_000_000);
-        assert_eq!(MAX_CATEGORICAL_VALUES, 10_000_000);
     }
 
     #[test]

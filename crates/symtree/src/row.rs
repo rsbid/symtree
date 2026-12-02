@@ -15,6 +15,9 @@ pub(crate) trait Row {
 
     /// The category hash at a flat position.
     fn category(&self, index: FeatureIndex) -> Result<u32, ShapeError>;
+
+    /// The text value at a flat position.
+    fn text(&self, index: FeatureIndex) -> Result<&str, ShapeError>;
 }
 
 /// A row of float values, the shape [`crate::Model::predict`] accepts.
@@ -40,6 +43,10 @@ impl Row for FloatRow<'_> {
     fn category(&self, index: FeatureIndex) -> Result<u32, ShapeError> {
         Err(ShapeError::FeatureType { index: index.get() })
     }
+
+    fn text(&self, index: FeatureIndex) -> Result<&str, ShapeError> {
+        Err(ShapeError::FeatureType { index: index.get() })
+    }
 }
 
 /// A row built from [`Features`], which may mix floats and categories.
@@ -57,8 +64,8 @@ impl<'values> FeatureRow<'values> {
 impl Row for FeatureRow<'_> {
     fn float(&self, index: FeatureIndex) -> Result<f64, ShapeError> {
         match self.values.get(index.get()) {
-            Some(FeatureValue::Float(value)) => Ok(value),
-            Some(FeatureValue::Category { .. }) | None => {
+            Some(FeatureValue::Float(value)) => Ok(*value),
+            Some(FeatureValue::Category { .. } | FeatureValue::Text(_)) | None => {
                 Err(ShapeError::FeatureType { index: index.get() })
             }
         }
@@ -66,8 +73,17 @@ impl Row for FeatureRow<'_> {
 
     fn category(&self, index: FeatureIndex) -> Result<u32, ShapeError> {
         match self.values.get(index.get()) {
-            Some(FeatureValue::Category { hash, .. }) => Ok(hash),
-            Some(FeatureValue::Float(_)) | None => {
+            Some(FeatureValue::Category { hash }) => Ok(*hash),
+            Some(FeatureValue::Float(_) | FeatureValue::Text(_)) | None => {
+                Err(ShapeError::FeatureType { index: index.get() })
+            }
+        }
+    }
+
+    fn text(&self, index: FeatureIndex) -> Result<&str, ShapeError> {
+        match self.values.get(index.get()) {
+            Some(FeatureValue::Text(value)) => Ok(value),
+            Some(FeatureValue::Float(_) | FeatureValue::Category { .. }) | None => {
                 Err(ShapeError::FeatureType { index: index.get() })
             }
         }

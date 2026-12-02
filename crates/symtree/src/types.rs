@@ -29,6 +29,8 @@ pub enum FeatureKind {
     Float(NanMode),
     /// A categorical feature; the value is a string hashed at the boundary.
     Category,
+    /// A text feature; the value is a string tokenized by the model.
+    Text,
 }
 
 /// Position of a feature in the model's flat input vector.

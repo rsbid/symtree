@@ -13,10 +13,12 @@
 //! why the JSON parser is reused here instead of growing a second one.
 
 mod flatbuffers;
+mod text;
 
 use self::flatbuffers::{Buffer, Table, Vector};
 use crate::assemble::{
-    self, CatSpec, CtrSpec, FeatureSpec, FloatSpec, OneHotSpec, RawProjection, RawTree,
+    self, CatSpec, CtrSpec, EstimatedSpec, FeatureSpec, FloatSpec, OneHotSpec, RawProjection,
+    RawTree, TextSpec,
 };
 use crate::ctr::{CtrBaseKey, CtrTable, CtrType, CtrValues};
 use crate::error::{Error, FormatError, UnsupportedError};
@@ -38,6 +40,10 @@ const SIGNATURE: &[u8] = b"CBM1";
 /// The identifier of the CTR provider part in model metadata.
 const CTR_PART: &str = "static_provider_v1";
 
+/// The identifier of the text-processing part in model metadata. CatBoost
+/// serializes the 16-byte `StringIdentifier`, including its trailing NUL.
+const TEXT_PART: &str = "text_process_v2\0";
+
 /// Read a CatBoost `.cbm` file.
 pub(crate) fn read(bytes: &[u8]) -> Result<Model, Error> {
     let (core, tail) = split(bytes)?;
@@ -52,8 +58,8 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Model, Error> {
     }
     reject_unsupported_tables(buffer, trees)?;
     let features = read_features(buffer, trees)?;
-    let tables = read_tables(&parts, tail)?;
-    let layout = assemble::layout(&features, tables)?;
+    let parts = read_tables(&parts, tail)?;
+    let layout = assemble::layout(&features, parts.ctr, parts.text)?;
     let raw = read_forest(buffer, trees)?;
     let forest = assemble::build_trees(&raw, &layout.bins)?;
     let scale_and_bias = read_scale_and_bias(buffer, trees)?;
@@ -64,6 +70,8 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Model, Error> {
         loss,
         ctr_features: layout.ctr_features,
         ctr_tables: layout.ctr_tables,
+        estimated: layout.estimated,
+        text: layout.text,
     }))
 }
 
@@ -109,23 +117,48 @@ fn read_part_ids(buffer: Buffer<'_>, root: Table) -> Result<Vec<&str>, Error> {
     Ok(parts)
 }
 
-/// Parse the CTR part. Text and embedding parts are unsupported; an unknown
-/// part name is a model this crate does not read, not a model to skip.
-fn read_tables(parts: &[&str], tail: &[u8]) -> Result<Vec<(CtrBaseKey, CtrTable)>, Error> {
-    if parts.is_empty() {
-        return if tail.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Err(FormatError::TrailingBytes.into())
-        };
-    }
-    if parts.len() != 1_usize || parts.first() != Some(&CTR_PART) {
-        return Err(UnsupportedError::FeatureType.into());
-    }
-    read_ctr_data(tail)
+/// The model parts that follow the `FlatBuffers` core.
+#[derive(Debug, Default)]
+struct Parts {
+    ctr: Vec<(CtrBaseKey, CtrTable)>,
+    text: Option<crate::text::TextModel>,
 }
 
-fn read_ctr_data(tail: &[u8]) -> Result<Vec<(CtrBaseKey, CtrTable)>, Error> {
+/// Parse the declared model parts in order. An unknown part name is a model
+/// this crate does not read, not a model to skip.
+fn read_tables(parts: &[&str], tail: &[u8]) -> Result<Parts, Error> {
+    let mut position = 0_usize;
+    let mut ctr: Option<Vec<(CtrBaseKey, CtrTable)>> = None;
+    let mut text = None;
+    for part in parts {
+        let rest = tail.get(position..).ok_or(FormatError::Truncated)?;
+        match *part {
+            CTR_PART => {
+                if ctr.is_some() {
+                    return Err(FormatError::DuplicateKey.into());
+                }
+                let (tables, used) = read_ctr_data(rest)?;
+                position = position.checked_add(used).ok_or(FormatError::LimitExceeded)?;
+                ctr = Some(tables);
+            }
+            TEXT_PART => {
+                if text.is_some() {
+                    return Err(FormatError::DuplicateKey.into());
+                }
+                let (model, used) = text::read(rest)?;
+                position = position.checked_add(used).ok_or(FormatError::LimitExceeded)?;
+                text = Some(model);
+            }
+            _ => return Err(UnsupportedError::FeatureType.into()),
+        }
+    }
+    if position != tail.len() {
+        return Err(FormatError::TrailingBytes.into());
+    }
+    Ok(Parts { ctr: ctr.unwrap_or_default(), text })
+}
+
+fn read_ctr_data(tail: &[u8]) -> Result<(Vec<(CtrBaseKey, CtrTable)>, usize), Error> {
     let (count, mut position) = read_u32(tail, 0_usize)?;
     let count = usize::try_from(count).map_err(|_error| FormatError::LimitExceeded)?;
     if count > MAX_CTR_TABLES {
@@ -141,10 +174,7 @@ fn read_ctr_data(tail: &[u8]) -> Result<Vec<(CtrBaseKey, CtrTable)>, Error> {
         let (key, table) = read_ctr_table(slice)?;
         tables.push((key, table));
     }
-    if position != tail.len() {
-        return Err(FormatError::TrailingBytes.into());
-    }
-    Ok(tables)
+    Ok((tables, position))
 }
 
 fn read_u32(bytes: &[u8], position: usize) -> Result<(u32, usize), FormatError> {
@@ -344,10 +374,8 @@ fn parse_loss(params: Option<&str>) -> Result<Loss, Error> {
 /// Reject the structures this crate deliberately does not read, before any
 /// feature vector is sized.
 fn reject_unsupported_tables(buffer: Buffer<'_>, table: Table) -> Result<(), Error> {
-    for index in [12_usize, 13_usize, 18_usize] {
-        if non_empty_vector(buffer, table, index)? {
-            return Err(UnsupportedError::FeatureType.into());
-        }
+    if non_empty_vector(buffer, table, 18_usize)? {
+        return Err(UnsupportedError::FeatureType.into());
     }
     for index in [10_usize, 11_usize] {
         if non_empty_vector(buffer, table, index)? {
@@ -366,7 +394,58 @@ fn read_features(buffer: Buffer<'_>, table: Table) -> Result<FeatureSpec, Error>
     let cats = read_cat_features(buffer, table)?;
     let one_hots = read_one_hot_features(buffer, table)?;
     let ctrs = read_ctr_features(buffer, table)?;
-    Ok(FeatureSpec { floats, cats, one_hots, ctrs })
+    let texts = read_text_features(buffer, table)?;
+    let estimated = read_estimated_features(buffer, table)?;
+    Ok(FeatureSpec { floats, cats, one_hots, ctrs, texts, estimated })
+}
+
+fn read_text_features(buffer: Buffer<'_>, table: Table) -> Result<Vec<TextSpec>, Error> {
+    let Some(vector) = buffer.vector(table, 12_usize, 4_usize)? else {
+        return Ok(Vec::new());
+    };
+    if vector.len() > MAX_FEATURES {
+        return Err(FormatError::LimitExceeded.into());
+    }
+    let mut features = Vec::with_capacity(vector.len());
+    for position in 0_usize..vector.len() {
+        let feature = buffer.table_element(vector, position)?;
+        let index = buffer.i32_field(feature, 0_usize)?.unwrap_or(-1_i32);
+        let index = usize::try_from(index).map_err(|_error| FormatError::UnexpectedType)?;
+        let flat = buffer.i32_field(feature, 1_usize)?.unwrap_or(-1_i32);
+        let flat = usize::try_from(flat).map_err(|_error| FormatError::UnexpectedType)?;
+        if index >= MAX_FEATURES || flat >= MAX_FEATURES {
+            return Err(FormatError::LimitExceeded.into());
+        }
+        features.push(TextSpec { index, flat });
+    }
+    Ok(features)
+}
+
+fn read_estimated_features(buffer: Buffer<'_>, table: Table) -> Result<Vec<EstimatedSpec>, Error> {
+    let Some(vector) = buffer.vector(table, 13_usize, 4_usize)? else {
+        return Ok(Vec::new());
+    };
+    if vector.len() > MAX_FEATURES {
+        return Err(FormatError::LimitExceeded.into());
+    }
+    let mut features = Vec::with_capacity(vector.len());
+    let mut total_borders = 0_usize;
+    for position in 0_usize..vector.len() {
+        let feature = buffer.table_element(vector, position)?;
+        let source = buffer.i32_field(feature, 0_usize)?.unwrap_or(-1_i32);
+        let text_index = usize::try_from(source).map_err(|_error| FormatError::UnexpectedType)?;
+        let guid = buffer.struct_field(feature, 1_usize, 16)?.ok_or(FormatError::MissingField)?;
+        let calcer = crate::text::Guid::from_bytes(guid)?;
+        let local = buffer.i32_field(feature, 2_usize)?.unwrap_or(-1_i32);
+        let local_id = usize::try_from(local).map_err(|_error| FormatError::UnexpectedType)?;
+        let source_type = buffer.u8_field(feature, 4_usize)?.unwrap_or(0_u8);
+        if source_type != 0 {
+            return Err(UnsupportedError::FeatureType.into());
+        }
+        let borders = read_borders(buffer, feature, 3_usize, &mut total_borders)?;
+        features.push(EstimatedSpec { text_index, calcer, local_id, borders });
+    }
+    Ok(features)
 }
 
 fn read_float_features(buffer: Buffer<'_>, table: Table) -> Result<Vec<FloatSpec>, Error> {
@@ -1000,6 +1079,6 @@ mod tests {
         let bytes = fixture();
         let (_, tail) = super::split(&bytes).expect("fixture splits");
         assert!(tail.is_empty(), "the float fixture has no model parts");
-        assert_eq!(read_tables(&[], tail).expect("no parts and no tail").len(), 0);
+        assert_eq!(read_tables(&[], tail).expect("no parts and no tail").ctr.len(), 0);
     }
 }

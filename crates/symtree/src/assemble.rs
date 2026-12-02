@@ -13,6 +13,7 @@ use crate::ctr::{CtrBaseKey, CtrFeature, CtrTable, CtrType, FloatSplit, OneHotSp
 use crate::error::{Error, FormatError};
 use crate::limits::{MAX_CTR_TABLES, MAX_FEATURES};
 use crate::model::{FeatureMap, ObliviousTree, Split};
+use crate::text::{Guid, TextModel};
 use crate::types::{Border, FeatureIndex, FeatureKind, NanMode};
 
 /// One float feature as the reader decoded it.
@@ -42,6 +43,28 @@ pub(crate) struct OneHotSpec {
     /// Categorical feature index this table belongs to.
     pub(crate) cat_index: usize,
     pub(crate) values: Vec<u32>,
+}
+
+/// One text feature as the reader decoded it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TextSpec {
+    /// Position among text features; estimated features reference this.
+    pub(crate) index: usize,
+    /// Position in the flat input vector.
+    pub(crate) flat: usize,
+}
+
+/// One estimated feature: a text calcer output with its split borders.
+#[derive(Debug, Clone)]
+pub(crate) struct EstimatedSpec {
+    /// Source text feature, by its internal index.
+    pub(crate) text_index: usize,
+    /// Calcer that produces the value.
+    pub(crate) calcer: Guid,
+    /// Output index inside the calcer.
+    pub(crate) local_id: usize,
+    /// Every border of the feature, in model order.
+    pub(crate) borders: Vec<Border>,
 }
 
 /// A CTR projection before indices are resolved to flat positions.
@@ -77,6 +100,8 @@ pub(crate) struct FeatureSpec {
     pub(crate) cats: Vec<CatSpec>,
     pub(crate) one_hots: Vec<OneHotSpec>,
     pub(crate) ctrs: Vec<CtrSpec>,
+    pub(crate) texts: Vec<TextSpec>,
+    pub(crate) estimated: Vec<EstimatedSpec>,
 }
 
 /// The validated, prediction-ready feature layout.
@@ -91,6 +116,10 @@ pub(crate) struct Layout {
     pub(crate) float_flats: Vec<usize>,
     /// Categorical feature index → flat position.
     pub(crate) cat_flats: Vec<usize>,
+    /// Estimated feature index → output slot in the text calcer buffer.
+    pub(crate) estimated: Vec<usize>,
+    /// The text-processing runtime, when the model has text features.
+    pub(crate) text: Option<TextModel>,
 }
 
 /// A tree as the reader found it: split indices plus leaves.
@@ -110,6 +139,7 @@ pub(crate) struct RawTree {
 pub(crate) fn layout(
     features: &FeatureSpec,
     mut tables: Vec<(CtrBaseKey, CtrTable)>,
+    mut text: Option<TextModel>,
 ) -> Result<Layout, Error> {
     if tables.len() > MAX_CTR_TABLES {
         return Err(FormatError::LimitExceeded.into());
@@ -121,8 +151,23 @@ pub(crate) fn layout(
     }) {
         return Err(FormatError::DuplicateKey.into());
     }
-    let (float_flats, cat_flats) = validate_indices(features)?;
-    let map = build_map(features, &float_flats, &cat_flats)?;
+    if features.texts.is_empty() != text.is_none() {
+        return Err(FormatError::MissingField.into());
+    }
+    let (float_flats, cat_flats, text_flats) = validate_indices(features)?;
+    let map = build_map(features, &float_flats, &cat_flats, &text_flats)?;
+    let (estimated, text) = match text.as_mut() {
+        Some(model) => {
+            model.attach_flats(&text_flats)?;
+            let references: Vec<(usize, Guid, usize)> = features
+                .estimated
+                .iter()
+                .map(|feature| (feature.text_index, feature.calcer, feature.local_id))
+                .collect();
+            (model.resolve_estimated(&references)?, text)
+        }
+        None => (Vec::new(), None),
+    };
     let bins = build_bins(features, &float_flats, &cat_flats)?;
     let ctr_features = resolve_ctrs(features, &float_flats, &cat_flats, &tables)?;
     Ok(Layout {
@@ -132,6 +177,8 @@ pub(crate) fn layout(
         ctr_tables: tables.into_iter().map(|(_key, table)| table).collect(),
         float_flats,
         cat_flats,
+        estimated,
+        text,
     })
 }
 
@@ -154,15 +201,19 @@ pub(crate) fn build_trees(raw: &[RawTree], bins: &[Split]) -> Result<Vec<Oblivio
 }
 
 /// Require feature indices to be exactly `0..len` and flat positions unique.
-fn validate_indices(features: &FeatureSpec) -> Result<(Vec<usize>, Vec<usize>), FormatError> {
+/// Flat index of every float, categorical and text feature, in that order.
+type FlatIndices = (Vec<usize>, Vec<usize>, Vec<usize>);
+
+fn validate_indices(features: &FeatureSpec) -> Result<FlatIndices, FormatError> {
     let float_flats = contiguous(features.floats.iter().map(|f| (f.index, f.flat)))?;
     let cat_flats = contiguous(features.cats.iter().map(|c| (c.index, c.flat)))?;
-    let total = float_flats.len().saturating_add(cat_flats.len());
+    let text_flats = contiguous(features.texts.iter().map(|t| (t.index, t.flat)))?;
+    let total = float_flats.len().saturating_add(cat_flats.len()).saturating_add(text_flats.len());
     if total > MAX_FEATURES {
         return Err(FormatError::LimitExceeded);
     }
     let mut seen = vec![false; total];
-    for flat in float_flats.iter().chain(cat_flats.iter()) {
+    for flat in float_flats.iter().chain(cat_flats.iter()).chain(text_flats.iter()) {
         let Some(entry) = seen.get_mut(*flat) else {
             return Err(FormatError::MissingField);
         };
@@ -174,7 +225,7 @@ fn validate_indices(features: &FeatureSpec) -> Result<(Vec<usize>, Vec<usize>), 
     if seen.iter().any(|entry| !entry) {
         return Err(FormatError::MissingField);
     }
-    Ok((float_flats, cat_flats))
+    Ok((float_flats, cat_flats, text_flats))
 }
 
 /// Map feature index → flat position, checking the indices are contiguous.
@@ -200,15 +251,23 @@ fn build_map(
     features: &FeatureSpec,
     float_flats: &[usize],
     cat_flats: &[usize],
+    text_flats: &[usize],
 ) -> Result<FeatureMap, FormatError> {
-    let length = float_flats.len().saturating_add(cat_flats.len());
+    let length = float_flats.len().saturating_add(cat_flats.len()).saturating_add(text_flats.len());
     let mut kinds = vec![FeatureKind::Category; length];
     for feature in &features.floats {
         let kind = FeatureKind::Float(feature.nan_mode);
         let slot = kinds.get_mut(feature.flat).ok_or(FormatError::MissingField)?;
         *slot = kind;
     }
-    if float_flats.len() != features.floats.len() || cat_flats.len() != features.cats.len() {
+    for feature in &features.texts {
+        let slot = kinds.get_mut(feature.flat).ok_or(FormatError::MissingField)?;
+        *slot = FeatureKind::Text;
+    }
+    if float_flats.len() != features.floats.len()
+        || cat_flats.len() != features.cats.len()
+        || text_flats.len() != features.texts.len()
+    {
         return Err(FormatError::MissingField);
     }
     Ok(FeatureMap::new(kinds))
@@ -226,6 +285,12 @@ fn build_bins(
         let index = FeatureIndex::new(flat)?;
         for border in &feature.borders {
             bins.push(Split::float(index, *border, feature.nan_mode));
+        }
+    }
+    for (position, feature) in features.estimated.iter().enumerate() {
+        let index = u32::try_from(position).map_err(|_error| FormatError::LimitExceeded)?;
+        for border in &feature.borders {
+            bins.push(Split::estimated(index, *border));
         }
     }
     for one_hot in &features.one_hots {
@@ -360,12 +425,14 @@ mod tests {
             cats: vec![CatSpec { index: 0, flat: 1 }],
             one_hots: vec![OneHotSpec { cat_index: 0, values: vec![7] }],
             ctrs: Vec::new(),
+            texts: Vec::new(),
+            estimated: Vec::new(),
         }
     }
 
     #[test]
     fn bins_follow_catboost_order() {
-        let layout = layout(&features(), Vec::new()).expect("layout is valid");
+        let layout = layout(&features(), Vec::new(), None).expect("layout is valid");
         assert_eq!(layout.bins.len(), 2);
         assert!(matches!(layout.bins.first(), Some(Split::Float { .. })));
         assert!(matches!(layout.bins.get(1), Some(Split::OneHot { .. })));
@@ -377,7 +444,7 @@ mod tests {
         let mut spec = features();
         spec.cats[0].flat = 0;
         assert!(matches!(
-            layout(&spec, Vec::new()),
+            layout(&spec, Vec::new(), None),
             Err(crate::Error::Format(FormatError::DuplicateKey))
         ));
     }
@@ -387,7 +454,7 @@ mod tests {
         let mut spec = features();
         spec.cats[0].flat = 2;
         assert!(matches!(
-            layout(&spec, Vec::new()),
+            layout(&spec, Vec::new(), None),
             Err(crate::Error::Format(FormatError::MissingField))
         ));
     }
@@ -411,7 +478,7 @@ mod tests {
             borders: vec![border(0.5)],
         });
         assert!(matches!(
-            layout(&spec, Vec::new()),
+            layout(&spec, Vec::new(), None),
             Err(crate::Error::Format(FormatError::MissingField))
         ));
     }
@@ -440,7 +507,7 @@ mod tests {
         };
         let table =
             CtrTable::new(vec![(7, 0)], CtrValues::Count(vec![1]), 1).expect("table is valid");
-        let layout = layout(&spec, vec![(key, table)]).expect("layout is valid");
+        let layout = layout(&spec, vec![(key, table)], None).expect("layout is valid");
         assert_eq!(layout.ctr_features.len(), 1);
         assert_eq!(layout.ctr_features[0].projection.cats.len(), 1);
         assert_eq!(layout.ctr_features[0].projection.cats[0].get(), 1);
@@ -474,7 +541,7 @@ mod tests {
         let table =
             CtrTable::new(Vec::new(), CtrValues::History { counts: vec![1, 2], classes: 2 }, 0)
                 .expect("table is valid");
-        let result = layout(&spec, vec![(key, table)]);
+        let result = layout(&spec, vec![(key, table)], None);
         assert!(matches!(result, Err(crate::Error::Format(FormatError::TreeShape))));
     }
 
@@ -496,14 +563,14 @@ mod tests {
             scale: 1.0,
             borders: Vec::new(),
         });
-        let result = layout(&spec, Vec::new());
+        let result = layout(&spec, Vec::new(), None);
         assert!(matches!(result, Err(crate::Error::Format(FormatError::NonFiniteValue))));
     }
 
     #[test]
     fn a_tree_split_must_address_the_bin_table() {
         let raw = [RawTree { splits: vec![0], leaves: vec![1.0, 2.0] }];
-        let layout = layout(&features(), Vec::new()).expect("layout is valid");
+        let layout = layout(&features(), Vec::new(), None).expect("layout is valid");
         assert_eq!(
             build_trees(&raw, &layout.bins).expect("a valid split builds one tree").len(),
             1
@@ -517,7 +584,7 @@ mod tests {
 
     #[test]
     fn a_layout_keeps_the_feature_map_consistent() {
-        let layout: Layout = layout(&features(), Vec::new()).expect("layout is valid");
+        let layout: Layout = layout(&features(), Vec::new(), None).expect("layout is valid");
         let map: &FeatureMap = &layout.features;
         assert_eq!(map.len(), 2);
         assert!(matches!(map.kinds().first(), Some(FeatureKind::Float(NanMode::Min))));

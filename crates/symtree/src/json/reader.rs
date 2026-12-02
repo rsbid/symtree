@@ -29,7 +29,7 @@ pub(crate) fn read(text: &str) -> Result<Model, Error> {
     let loss = parse_loss(root)?;
     let scale_and_bias = parse_scale_and_bias(root)?;
     let tables = parse_ctr_data(root)?;
-    let layout = assemble::layout(&features, tables)?;
+    let layout = assemble::layout(&features, tables, None)?;
     let raw = parse_trees(root, &layout)?;
     let trees = assemble::build_trees(&raw, &layout.bins)?;
     Ok(Model::new(ModelParts {
@@ -39,6 +39,8 @@ pub(crate) fn read(text: &str) -> Result<Model, Error> {
         loss,
         ctr_features: layout.ctr_features,
         ctr_tables: layout.ctr_tables,
+        estimated: Vec::new(),
+        text: None,
     }))
 }
 
@@ -474,6 +476,7 @@ fn parse_splits(entries: &[Value], layout: &assemble::Layout) -> Result<Vec<usiz
                     return Err(FormatError::TreeShape.into());
                 }
             }
+            Split::Estimated { .. } => return Err(UnsupportedError::FeatureType.into()),
             Split::Ctr { feature, border } => {
                 if split_type != "OnlineCtr" {
                     return Err(UnsupportedError::FeatureType.into());

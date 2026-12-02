@@ -6,11 +6,14 @@
 //! assembled from the split decisions in model order.
 //!
 //! Both the canonical `.cbm` container and the JSON export are read into the
-//! same model. Float, categorical, one-hot and CTR features are supported; text
-//! and embedding features and multiclass losses are not, and a model that is
-//! not supported is rejected at load with a typed error rather than scored
-//! approximately. A model with categorical features is scored through
-//! [`Features`], which carries the category strings.
+//! same model. Float, categorical, one-hot and CTR features are supported, and
+//! text features are read from `.cbm` with a `ByDelimiter` tokenizer, a unigram
+//! `Word` dictionary and the `BoW` calcer. CatBoost cannot export a text model
+//! to JSON. Embedding features and multiclass losses are not supported, and a
+//! model that is not supported is rejected at load with a typed error rather
+//! than scored approximately. A model with categorical or text features is
+//! scored through [`Features`], which carries the category strings and text
+//! values.
 //!
 //! # Example
 //!
@@ -82,6 +85,11 @@ mod predict;
     reason = "the module is crate-private; `pub` would trip `unreachable_pub`"
 )]
 mod row;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "the module is crate-private; `pub` would trip `unreachable_pub`"
+)]
+mod text;
 #[expect(
     clippy::redundant_pub_crate,
     reason = "the module is crate-private; `pub` would trip `unreachable_pub`"

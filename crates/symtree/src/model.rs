@@ -11,6 +11,7 @@ use crate::error::{Error, FormatError};
 use crate::json;
 use crate::limits::{MAX_DEPTH, MAX_FILE_BYTES};
 use crate::loss::Loss;
+use crate::text::TextModel;
 use crate::types::{Border, FeatureIndex, FeatureKind, NanMode};
 
 /// A CatBoost model ready to score feature vectors.
@@ -22,6 +23,8 @@ pub struct Model {
     loss: Loss,
     ctr_features: Vec<CtrFeature>,
     ctr_tables: Vec<CtrTable>,
+    pub(crate) estimated: Vec<usize>,
+    pub(crate) text: Option<TextModel>,
 }
 
 impl Model {
@@ -106,6 +109,8 @@ impl Model {
             loss: parts.loss,
             ctr_features: parts.ctr_features,
             ctr_tables: parts.ctr_tables,
+            estimated: parts.estimated,
+            text: parts.text,
         }
     }
 
@@ -137,6 +142,8 @@ pub(crate) struct ModelParts {
     pub(crate) loss: Loss,
     pub(crate) ctr_features: Vec<CtrFeature>,
     pub(crate) ctr_tables: Vec<CtrTable>,
+    pub(crate) estimated: Vec<usize>,
+    pub(crate) text: Option<TextModel>,
 }
 
 /// One prediction: the post-processed raw value and an optional probability.
@@ -200,10 +207,16 @@ impl FeatureMap {
         self.kinds.iter().any(|kind| matches!(kind, FeatureKind::Category))
     }
 
-    /// The first categorical feature, used to reject a float-only row.
+    /// Whether the model has at least one text feature.
     #[must_use]
-    pub(crate) fn first_category(&self) -> Option<usize> {
-        self.kinds.iter().position(|kind| matches!(kind, FeatureKind::Category))
+    pub fn has_text(&self) -> bool {
+        self.kinds.iter().any(|kind| matches!(kind, FeatureKind::Text))
+    }
+
+    /// The first feature that is not a float, used to reject `predict(&[f64])`.
+    #[must_use]
+    pub(crate) fn first_non_float(&self) -> Option<usize> {
+        self.kinds.iter().position(|kind| !matches!(kind, FeatureKind::Float(_)))
     }
 }
 
@@ -250,6 +263,8 @@ pub(crate) enum Split {
     OneHot { feature: FeatureIndex, value: u32 },
     /// A CTR feature compared against a border.
     Ctr { feature: u32, border: Border },
+    /// An estimated text feature compared against a border.
+    Estimated { feature: u32, border: Border },
 }
 
 impl Split {
@@ -266,6 +281,11 @@ impl Split {
     /// A CTR split: the computed value is strictly above `border`.
     pub(crate) const fn ctr(feature: u32, border: Border) -> Self {
         Self::Ctr { feature, border }
+    }
+
+    /// An estimated split: the calcer output is strictly above `border`.
+    pub(crate) const fn estimated(feature: u32, border: Border) -> Self {
+        Self::Estimated { feature, border }
     }
 }
 
@@ -346,8 +366,10 @@ mod tests {
         assert_eq!(map.len(), 2);
         assert!(!map.is_empty());
         assert!(map.has_categories());
-        assert_eq!(map.first_category(), Some(1));
         assert_eq!(map.kinds().len(), 2);
+        let text = FeatureMap::new(vec![FeatureKind::Text]);
+        assert!(text.has_text());
+        assert_eq!(text.first_non_float(), Some(0));
     }
 
     fn fixture(name: &str) -> Vec<u8> {
@@ -425,6 +447,8 @@ mod tests {
             loss: Loss::Logloss,
             ctr_features: Vec::new(),
             ctr_tables: Vec::new(),
+            estimated: Vec::new(),
+            text: None,
         };
         let model = Model::new(parts);
         assert_eq!(model.trees(), 1);

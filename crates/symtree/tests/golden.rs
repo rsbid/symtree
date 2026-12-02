@@ -46,8 +46,15 @@ fn check_case(directory: &Path) {
         .to_owned();
     let manifest = support::read_manifest(directory);
     let cbm = Model::from_path(directory.join("model.cbm")).expect("cbm loads");
-    let json = Model::from_path(directory.join("model.json")).expect("json loads");
-    assert_eq!(cbm.features(), json.features(), "{name}: the two formats disagree on the features");
+    let json =
+        manifest.json.then(|| Model::from_path(directory.join("model.json")).expect("json loads"));
+    if let Some(json) = &json {
+        assert_eq!(
+            cbm.features(),
+            json.features(),
+            "{name}: the two formats disagree on the features"
+        );
+    }
     let rows = read_rows(&directory.join("rows.tsv"), cbm.features().kinds());
     let expected = read_expected(&directory.join("expected.tsv"));
     let leaves = read_leaves(&directory.join("leaves.tsv"));
@@ -57,8 +64,9 @@ fn check_case(directory: &Path) {
     assert_eq!(rows.len(), leaves.len(), "{name}: rows and leaves differ");
     assert!(!rows.is_empty(), "{name}: a case must contain at least one row");
     let case = Case { name, manifest, rows, expected, leaves };
-    for (label, model) in [("json", &json), ("cbm", &cbm)] {
-        check_model(&case, label, model);
+    check_model(&case, "cbm", &cbm);
+    if let Some(json) = &json {
+        check_model(&case, "json", json);
     }
 }
 
@@ -131,7 +139,7 @@ fn predict(
     name: &str,
     label: &str,
 ) -> (symtree::Verdict, f64, Vec<usize>) {
-    if model.features().has_categories() {
+    if model.features().has_categories() || model.features().has_text() {
         let row = features(row);
         let verdict = model
             .verdict_features(&row)
@@ -159,7 +167,7 @@ fn predict(
 }
 
 fn predict_batch(model: &Model, rows: &[Vec<RowValue>]) -> Vec<f64> {
-    if model.features().has_categories() {
+    if model.features().has_categories() || model.features().has_text() {
         let batch: Vec<Features> = rows.iter().map(|row| features(row)).collect();
         model.predict_many_features(&batch).expect("batch rows are valid")
     } else {

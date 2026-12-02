@@ -26,6 +26,9 @@ fn check_case(directory: &Path) {
         .and_then(|value| value.to_str())
         .expect("case directory has a UTF-8 name");
     let manifest = support::read_manifest(directory);
+    if !manifest.json {
+        return;
+    }
     let cbm = Model::from_path(directory.join("model.cbm")).expect("cbm loads");
     let json = Model::from_path(directory.join("model.json")).expect("json loads");
     let rows = read_rows(&directory.join("rows.tsv"), cbm.features().kinds());
@@ -37,48 +40,85 @@ fn check_case(directory: &Path) {
     assert_eq!(cbm.loss(), json.loss(), "{name}: loss differs");
     assert!(!rows.is_empty(), "{name}: a case must contain at least one row");
 
-    let tolerances = &manifest.tolerances;
+    let comparison = Comparison { name, cbm: &cbm, json: &json, tolerances: &manifest.tolerances };
     for (row_index, row) in rows.iter().enumerate() {
-        let from_cbm = cbm
+        comparison.check_row(row, row_index);
+    }
+}
+
+struct Comparison<'models> {
+    name: &'models str,
+    cbm: &'models Model,
+    json: &'models Model,
+    tolerances: &'models support::Tolerances,
+}
+
+impl Comparison<'_> {
+    fn check_row(&self, row: &[support::RowValue], row_index: usize) {
+        let name = self.name;
+        let from_cbm = self
+            .cbm
             .verdict_features(&features(row))
             .unwrap_or_else(|error| panic!("{name} row {row_index}: {error}"));
-        let from_json = json
+        let from_json = self
+            .json
             .verdict_features(&features(row))
             .unwrap_or_else(|error| panic!("{name} row {row_index}: {error}"));
         assert!(
-            close(from_cbm.raw(), from_json.raw(), tolerances.raw_abs, tolerances.raw_rel),
+            close(
+                from_cbm.raw(),
+                from_json.raw(),
+                self.tolerances.raw_abs,
+                self.tolerances.raw_rel
+            ),
             "{name} row {row_index}: cbm raw {}, json raw {}",
             from_cbm.raw(),
             from_json.raw()
         );
-        match (from_cbm.probability(), from_json.probability()) {
-            (None, None) => {}
-            (Some(cbm_probability), Some(json_probability)) => assert!(
-                (cbm_probability - json_probability).abs() <= tolerances.probability_abs,
-                "{name} row {row_index}: cbm probability {cbm_probability}, json probability {json_probability}"
-            ),
-            (cbm_probability, json_probability) => panic!(
-                "{name} row {row_index}: probability shape differs: cbm {cbm_probability:?}, json {json_probability:?}"
-            ),
-        }
-        if !cbm.features().has_categories() {
-            let row = floats(row);
-            let float_cbm =
-                cbm.verdict(&row).unwrap_or_else(|error| panic!("{name} row {row_index}: {error}"));
-            let float_json = json
-                .verdict(&row)
-                .unwrap_or_else(|error| panic!("{name} row {row_index}: {error}"));
-            assert!(
-                close(float_cbm.raw(), float_json.raw(), tolerances.raw_abs, tolerances.raw_rel),
-                "{name} row {row_index}: the float API disagrees between formats"
-            );
-        }
-        let cbm_leaves = cbm
+        self.check_probability(from_cbm.probability(), from_json.probability(), row_index);
+        self.check_float_api(row, row_index);
+        let cbm_leaves = self
+            .cbm
             .leaf_indexes_features(&features(row))
             .unwrap_or_else(|error| panic!("{name} row {row_index}: {error}"));
-        let json_leaves = json
+        let json_leaves = self
+            .json
             .leaf_indexes_features(&features(row))
             .unwrap_or_else(|error| panic!("{name} row {row_index}: {error}"));
         assert_eq!(cbm_leaves, json_leaves, "{name} row {row_index}: leaf indices differ");
+    }
+
+    fn check_probability(&self, cbm: Option<f64>, json: Option<f64>, row_index: usize) {
+        let name = self.name;
+        match (cbm, json) {
+            (None, None) => {}
+            (Some(cbm), Some(json)) => assert!(
+                (cbm - json).abs() <= self.tolerances.probability_abs,
+                "{name} row {row_index}: cbm probability {cbm}, json probability {json}"
+            ),
+            (cbm, json) => panic!(
+                "{name} row {row_index}: probability shape differs: cbm {cbm:?}, json {json:?}"
+            ),
+        }
+    }
+
+    fn check_float_api(&self, row: &[support::RowValue], row_index: usize) {
+        if self.cbm.features().has_categories() || self.cbm.features().has_text() {
+            return;
+        }
+        let name = self.name;
+        let row = floats(row);
+        let cbm = self
+            .cbm
+            .verdict(&row)
+            .unwrap_or_else(|error| panic!("{name} row {row_index}: {error}"));
+        let json = self
+            .json
+            .verdict(&row)
+            .unwrap_or_else(|error| panic!("{name} row {row_index}: {error}"));
+        assert!(
+            close(cbm.raw(), json.raw(), self.tolerances.raw_abs, self.tolerances.raw_rel),
+            "{name} row {row_index}: the float API disagrees between formats"
+        );
     }
 }

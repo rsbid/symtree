@@ -63,6 +63,8 @@ pub enum UnsupportedError {
     CtrType,
     /// A tree structure other than an oblivious tree.
     TreeType,
+    /// A text-processing component this reader does not support.
+    TextProcessing,
     /// A container or core format version this reader does not support.
     ContainerVersion,
 }
@@ -118,6 +120,7 @@ impl fmt::Display for UnsupportedError {
             Self::Loss => formatter.write_str("unsupported loss function"),
             Self::CtrType => formatter.write_str("unsupported CTR feature"),
             Self::TreeType => formatter.write_str("unsupported tree structure"),
+            Self::TextProcessing => formatter.write_str("unsupported text processing"),
             Self::ContainerVersion => formatter.write_str("unsupported model container"),
         }
     }
@@ -216,6 +219,7 @@ mod tests {
             UnsupportedError::Loss,
             UnsupportedError::CtrType,
             UnsupportedError::TreeType,
+            UnsupportedError::TextProcessing,
             UnsupportedError::ContainerVersion,
         ];
         let mut messages = Vec::new();

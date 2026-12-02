@@ -31,6 +31,7 @@ pub(crate) struct Manifest {
     pub(crate) name: String,
     pub(crate) trees: usize,
     pub(crate) rows: usize,
+    pub(crate) json: bool,
     pub(crate) tolerances: Tolerances,
 }
 
@@ -57,6 +58,7 @@ pub(crate) fn read_manifest(case: &Path) -> Manifest {
     let mut name = None;
     let mut trees = None;
     let mut rows = None;
+    let mut formats = None;
     let mut raw_abs = None;
     let mut raw_rel = None;
     let mut probability_abs = None;
@@ -73,6 +75,7 @@ pub(crate) fn read_manifest(case: &Path) -> Manifest {
                 ("case", "name") => name = Some(unquoted(value)),
                 ("case", "trees") => trees = Some(parse_usize(value)),
                 ("case", "rows") => rows = Some(parse_usize(value)),
+                ("case", "formats") => formats = Some(value.to_owned()),
                 ("tolerance", "raw_abs") => raw_abs = Some(parse_float(value)),
                 ("tolerance", "raw_rel") => raw_rel = Some(parse_float(value)),
                 ("tolerance", "probability_abs") => probability_abs = Some(parse_float(value)),
@@ -86,6 +89,7 @@ pub(crate) fn read_manifest(case: &Path) -> Manifest {
         name: name.expect("manifest records the case name"),
         trees: trees.expect("manifest records the tree count"),
         rows: rows.expect("manifest records the row count"),
+        json: formats.is_none_or(|formats| formats.contains("\"json\"")),
         tolerances: Tolerances {
             raw_abs: raw_abs.expect("manifest records raw_abs"),
             raw_rel: raw_rel.expect("manifest records raw_rel"),
@@ -99,13 +103,13 @@ pub(crate) fn read_manifest(case: &Path) -> Manifest {
 pub(crate) enum RowValue {
     Float(f64),
     Category(String),
+    Text(String),
 }
 
 /// Read `rows.tsv` against the model's flat feature kinds.
 pub(crate) fn read_rows(path: &Path, kinds: &[FeatureKind]) -> Vec<Vec<RowValue>> {
     read_text(path)
         .lines()
-        .filter(|line| !line.is_empty())
         .map(|line| {
             let values: Vec<&str> = line.split('\t').collect();
             assert_eq!(values.len(), kinds.len(), "row width differs from the model");
@@ -115,6 +119,7 @@ pub(crate) fn read_rows(path: &Path, kinds: &[FeatureKind]) -> Vec<Vec<RowValue>
                 .map(|(value, kind)| match kind {
                     FeatureKind::Float(_) => RowValue::Float(parse_float(value)),
                     FeatureKind::Category => RowValue::Category((*value).to_owned()),
+                    FeatureKind::Text => RowValue::Text((*value).to_owned()),
                 })
                 .collect()
         })
@@ -128,6 +133,7 @@ pub(crate) fn features(row: &[RowValue]) -> Features {
         features = match value {
             RowValue::Float(value) => features.float(*value),
             RowValue::Category(value) => features.cat(value),
+            RowValue::Text(value) => features.text(value),
         };
     }
     features
@@ -138,7 +144,9 @@ pub(crate) fn floats(row: &[RowValue]) -> Vec<f64> {
     row.iter()
         .map(|value| match value {
             RowValue::Float(value) => *value,
-            RowValue::Category(_) => panic!("a categorical value cannot be a float row"),
+            RowValue::Category(_) | RowValue::Text(_) => {
+                panic!("a non-float value cannot be a float row")
+            }
         })
         .collect()
 }

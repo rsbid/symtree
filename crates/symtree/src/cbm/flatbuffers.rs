@@ -113,6 +113,19 @@ impl<'bytes> Buffer<'bytes> {
         std::str::from_utf8(data).map(Some).map_err(|_utf8_error| FormatError::UnexpectedType)
     }
 
+    /// Read an inline struct field of `size` bytes, without a `uoffset`.
+    pub(crate) fn struct_field(
+        self,
+        table: Table,
+        index: usize,
+        size: usize,
+    ) -> Result<Option<&'bytes [u8]>, FormatError> {
+        let Some(position) = self.field(table, index)? else {
+            return Ok(None);
+        };
+        self.range(position, size).map(Some)
+    }
+
     /// Read a table field.
     pub(crate) fn table_field(
         self,
