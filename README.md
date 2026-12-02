@@ -35,7 +35,7 @@ predictions on the golden corpus; CatBoost cannot export a text model to JSON, s
 | `Logloss`, `CrossEntropy` | yes |
 | `RMSE`, `MAE`, `Quantile`, `MAPE` | yes |
 | `MultiClass`, `MultiClassOneVsAll` | not yet (the scalar API cannot expose the vector) |
-| Text features (`ByDelimiter`, unigram `Word`, `BoW`) | yes, from `.cbm` only |
+| Text features (`ByDelimiter`; unigram/bigram `Word`; `BoW`, `NaiveBayes`, `BM25`) | yes, from `.cbm` only |
 | Embedding features | rejected with a typed error |
 | Training, conversion, serving | out of scope |
 
@@ -85,10 +85,11 @@ let row = Features::new().float(0.5).text("red apple");
 let score: f64 = model.predict_features(&row)?;
 ```
 
-Text support is deliberately narrow: `ByDelimiter` tokenization, a unigram `Word` dictionary and
-the `BoW` calcer. A model that needs `BySense`, lemmatization, a multigram/BPE dictionary,
-`NaiveBayes` or `BM25` is rejected at load with `UnsupportedError::TextProcessing`. CatBoost writes
-text models only to `.cbm`; there is no JSON export to cross-check.
+Text support is deliberately narrow: `ByDelimiter` tokenization, unigram or bigram `Word`
+dictionaries and the `BoW`, `NaiveBayes` or `BM25` calcers. A model that needs `BySense`,
+lemmatization, an `n`-gram order above two, or a letter/BPE dictionary is rejected at load with
+`UnsupportedError::TextProcessing`. CatBoost writes text models only to `.cbm`; there is no JSON
+export to cross-check.
 
 ## Pure Rust, on purpose
 

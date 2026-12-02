@@ -59,12 +59,12 @@ let score: f64 = model.predict_features(&row)?;
   `FloatTargetMeanValue`, `Counter`, `FeatureFreq`), including combinations and float splits in a
   projection;
 - `Logloss`, `CrossEntropy`, `RMSE`, `MAE`, `Quantile`, `MAPE`;
-- text features from `.cbm`: `ByDelimiter` tokenization, a unigram `Word` dictionary and the `BoW`
-  calcer;
+- text features from `.cbm`: `ByDelimiter` tokenization, unigram/bigram `Word` dictionaries and
+  the `BoW`, `NaiveBayes` or `BM25` calcers;
 - `scale`/`bias` post-processing.
 
-Not yet: `MultiClass`; embedding features; text models that need `BySense`, lemmatization, a
-multigram/BPE dictionary, `NaiveBayes` or `BM25`. These are rejected with a typed error at load,
+Not yet: `MultiClass`; embedding features; text models that need `BySense`, lemmatization, an
+`n`-gram order above two, or a letter/BPE dictionary. These are rejected with a typed error at load,
 not silently ignored. CatBoost writes text models only to `.cbm`, so there is no JSON cross-check
 for them.
 

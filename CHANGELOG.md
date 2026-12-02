@@ -32,11 +32,12 @@ existing model is a minor release before 1.0, with a `BREAKING CHANGE:` note.
   reference values from the Python package;
 - golden cases for one-hot, CTR, CTR combinations, a model with no float features, a model that
   mixes one-hot and CTR, and CTR over a regression target;
-- text features from the `.cbm` `text_process_v2` part: `ByDelimiter` tokenization, a unigram
-  `Word` dictionary, `MurmurHash2` lookup and the `BoW` calcer;
+- text features from the `.cbm` `text_process_v2` part: `ByDelimiter` tokenization, unigram and
+  bigram `Word` dictionaries, `MurmurHash2` lookup and the `BoW`, `NaiveBayes` and `BM25` calcers;
 - `Features::text`, `FeatureKind::Text` and `UnsupportedError::TextProcessing`;
-- golden text cases (`text-bow`, `text-only-bow`, `text-lower-bow`, `text-mixed-bow`), recorded as
-  `.cbm`-only because CatBoost cannot export a model with text features to JSON.
+- golden text cases (`text-bow`, `text-only-bow`, `text-lower-bow`, `text-mixed-bow`,
+  `text-bigram-nb`, `text-bm25`), recorded as `.cbm`-only because CatBoost cannot export a model
+  with text features to JSON.
 
 ### Changed
 

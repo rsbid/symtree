@@ -27,9 +27,9 @@ fn main() -> Result<(), symtree::Error> {
   with `model.features().len()`.
 - Both the canonical `.cbm` container and the JSON export (`catboost export-model --format json`)
   are read into the same model. Float, categorical (one-hot and CTR) features are supported; text
-  features are read from `.cbm` with a `ByDelimiter` tokenizer, a unigram `Word` dictionary and the
-  `BoW` calcer. CatBoost cannot export a text model to JSON. Embedding features are rejected with a
-  typed error.
+  features are read from `.cbm` with a `ByDelimiter` tokenizer, unigram/bigram `Word` dictionaries
+  and the `BoW`, `NaiveBayes` or `BM25` calcers. CatBoost cannot export a text model to JSON.
+  Embedding features are rejected with a typed error.
 - A model that cannot be scored correctly is rejected at load with a typed error. Do not catch it
   and fall back to another runtime: a wrong number is worse than a clear failure.
 - Do not `unwrap()` the loader in a service; propagate `symtree::Error` and log the variant.
@@ -49,9 +49,9 @@ fn main() -> Result<(), symtree::Error> {
 
 - Training a model → CatBoost itself.
 - A generic multi-framework runtime → `tract` / `ort`.
-- Embedding features, or text processing other than `ByDelimiter` + unigram `Word` + `BoW` →
-  `symtree` rejects the model with `UnsupportedError::TextProcessing`; there is no silent
-  fallback.
+- Embedding features, or text processing outside `ByDelimiter` + unigram/bigram `Word` +
+  `BoW`/`NaiveBayes`/`BM25` → `symtree` rejects the model with
+  `UnsupportedError::TextProcessing`; there is no silent fallback.
 - A multiclass model (`MultiClass`, `MultiClassOneVsAll`) → the scalar API cannot expose the
   vector; `symtree` rejects it.
 - A model server → this is a library.
