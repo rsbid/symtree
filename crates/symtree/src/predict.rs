@@ -7,7 +7,7 @@
 use crate::error::{Error, FormatError, ShapeError};
 use crate::features::{FeatureValue, Features};
 use crate::float_kernel::STACK_BINS;
-use crate::model::{Model, ObliviousTree, Split, Verdict};
+use crate::model::{Model, Split, TreeLayout, Verdict};
 use crate::row::{FeatureRow, FloatRow, Row};
 use crate::types::{FeatureKind, float_goes_right};
 
@@ -76,7 +76,7 @@ impl Model {
         let mut scores = Vec::with_capacity(rows.len());
         for row in rows {
             self.check_float_row(row)?;
-            let raw = kernel.sum(row, self.tree_slices(), &mut bins)?;
+            let raw = kernel.sum(row, self.leaves(), &mut bins)?;
             scores.push(self.scale_and_bias().apply(raw));
         }
         Ok(Some(scores))
@@ -172,7 +172,7 @@ impl Model {
             return Ok(None);
         }
         let mut bins = [0_u32; STACK_BINS];
-        Ok(Some(kernel.sum(values, self.tree_slices(), &mut bins)?))
+        Ok(Some(kernel.sum(values, self.leaves(), &mut bins)?))
     }
 
     fn feature_row<'values>(
@@ -211,10 +211,12 @@ impl Model {
     }
 
     fn sum_trees(&self, row: &impl Row, estimated: &[f32]) -> Result<f64, Error> {
+        let leaves = self.leaves();
         let mut raw = 0.0_f64;
-        for tree in self.tree_slices() {
+        for (tree_index, tree) in self.tree_slices().iter().enumerate() {
             let index = self.leaf_index(tree, row, estimated)?;
-            let leaf = tree.leaf_values().get(index).copied().ok_or(FormatError::TreeShape)?;
+            let tree_leaves = leaves.tree(tree_index).ok_or(FormatError::TreeShape)?;
+            let leaf = tree_leaves.get(index).copied().ok_or(FormatError::TreeShape)?;
             raw += leaf;
         }
         Ok(raw)
@@ -233,7 +235,7 @@ impl Model {
     /// it is still a typed error rather than a silent branch.
     fn leaf_index(
         &self,
-        tree: &ObliviousTree,
+        tree: &TreeLayout,
         row: &impl Row,
         estimated: &[f32],
     ) -> Result<usize, Error> {

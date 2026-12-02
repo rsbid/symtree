@@ -13,7 +13,8 @@
 //! [`NanMode`], not once per split.
 
 use crate::error::{Error, FormatError, ShapeError};
-use crate::model::{FeatureMap, ObliviousTree, Split};
+use crate::limits::MAX_DEPTH;
+use crate::model::{FeatureMap, Leaves, Split, TreeLayout};
 use crate::types::{FeatureKind, NanMode, narrow_to_f32};
 
 /// Used float features a single-row call may binarize without allocating.
@@ -26,8 +27,19 @@ pub(crate) const STACK_BINS: usize = 64;
 /// One split after binarization: a slot into the row bins and a threshold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FastSplit {
-    slot: u32,
+    slot: u8,
     threshold: u32,
+}
+
+impl FastSplit {
+    const ZERO: Self = Self { slot: 0, threshold: 0 };
+}
+
+/// One tree's pre-binarized splits in a fixed-size array.
+#[derive(Debug, Clone, Copy)]
+struct FastTree {
+    splits: [FastSplit; MAX_DEPTH],
+    depth: u8,
 }
 
 /// Pre-binarized trees for a float-only model.
@@ -39,10 +51,8 @@ pub(crate) struct FloatKernel {
     borders: Vec<Vec<f32>>,
     /// NaN treatment for each slot.
     nan_modes: Vec<NanMode>,
-    /// All trees' splits in one flat allocation.
-    splits: Vec<FastSplit>,
-    /// `offsets[t]..offsets[t + 1]` is tree `t` in `splits`.
-    offsets: Vec<usize>,
+    /// One entry per tree, in model order.
+    trees: Vec<FastTree>,
 }
 
 /// Collects the borders each float feature is split on, then flattens the trees.
@@ -97,47 +107,53 @@ impl<'features> Builder<'features> {
         Some(slot)
     }
 
-    fn finish(mut self, trees: &[ObliviousTree]) -> Option<FloatKernel> {
+    fn finish(mut self, trees: &[TreeLayout]) -> Option<FloatKernel> {
+        if self.slots.len() > STACK_BINS {
+            return None;
+        }
         for list in &mut self.borders {
             list.sort_by(f32::total_cmp);
             list.dedup_by(|left, right| left.to_bits() == right.to_bits());
         }
 
-        let mut splits = Vec::new();
-        let mut offsets = Vec::with_capacity(trees.len().saturating_add(1));
-        offsets.push(0);
+        let mut fast_trees = Vec::with_capacity(trees.len());
         for tree in trees {
-            self.append_tree(tree, &mut splits)?;
-            offsets.push(splits.len());
+            fast_trees.push(self.append_tree(tree)?);
         }
 
         Some(FloatKernel {
             slots: self.slots,
             borders: self.borders,
             nan_modes: self.nan_modes,
-            splits,
-            offsets,
+            trees: fast_trees,
         })
     }
 
-    fn append_tree(&self, tree: &ObliviousTree, splits: &mut Vec<FastSplit>) -> Option<()> {
-        for split in tree.splits() {
+    fn append_tree(&self, tree: &TreeLayout) -> Option<FastTree> {
+        if tree.splits().len() > MAX_DEPTH {
+            return None;
+        }
+        let mut splits = [FastSplit::ZERO; MAX_DEPTH];
+        for (entry, split) in splits.iter_mut().zip(tree.splits()) {
             let Split::Float { feature, border, .. } = *split else {
                 return None;
             };
             let slot = self.flat_to_slot.get(feature.get()).copied().flatten()?;
             let list = self.borders.get(usize::try_from(slot).ok()?)?;
             let threshold = list.binary_search_by(|probe| probe.total_cmp(&border.get())).ok()?;
-            splits.push(FastSplit { slot, threshold: u32::try_from(threshold).ok()? });
+            *entry = FastSplit {
+                slot: u8::try_from(slot).ok()?,
+                threshold: u32::try_from(threshold).ok()?,
+            };
         }
-        Some(())
+        Some(FastTree { splits, depth: u8::try_from(tree.splits().len()).ok()? })
     }
 }
 
 impl FloatKernel {
     /// Builds the kernel when every feature is a float and every split is a
     /// float split. Any other model keeps the generic kernel.
-    pub(crate) fn new(trees: &[ObliviousTree], features: &FeatureMap) -> Option<Self> {
+    pub(crate) fn new(trees: &[TreeLayout], features: &FeatureMap) -> Option<Self> {
         let mut builder = Builder::new(features)?;
         for tree in trees {
             for split in tree.splits() {
@@ -156,28 +172,23 @@ impl FloatKernel {
     pub(crate) fn sum(
         &self,
         values: &[f64],
-        trees: &[ObliviousTree],
+        leaves: Leaves<'_>,
         bins: &mut [u32],
     ) -> Result<f64, Error> {
-        if self.offsets.len() != trees.len().saturating_add(1) {
+        if self.trees.len() != leaves.tree_count() {
             return Err(FormatError::TreeShape.into());
         }
         self.fill_bins(values, bins)?;
 
         let mut raw = 0.0_f64;
-        for (tree_index, tree) in trees.iter().enumerate() {
-            let start = *self.offsets.get(tree_index).ok_or(FormatError::TreeShape)?;
-            let end =
-                *self.offsets.get(tree_index.saturating_add(1)).ok_or(FormatError::TreeShape)?;
-            let splits = self.splits.get(start..end).ok_or(FormatError::TreeShape)?;
+        for (tree_index, fast) in self.trees.iter().enumerate() {
+            let tree_leaves = leaves.tree(tree_index).ok_or(FormatError::TreeShape)?;
             let mut index = 0_usize;
-            for (position, split) in splits.iter().enumerate() {
-                let slot = usize::try_from(split.slot).map_err(|_error| FormatError::TreeShape)?;
-                let bin = *bins.get(slot).ok_or(FormatError::TreeShape)?;
+            for (position, split) in fast.splits.iter().take(usize::from(fast.depth)).enumerate() {
+                let bin = *bins.get(usize::from(split.slot)).ok_or(FormatError::TreeShape)?;
                 index |= usize::from(bin > split.threshold) << position;
             }
-            let leaf = tree.leaf_values().get(index).copied().ok_or(FormatError::TreeShape)?;
-            raw += leaf;
+            raw += *tree_leaves.get(index).ok_or(FormatError::TreeShape)?;
         }
         Ok(raw)
     }
@@ -276,6 +287,36 @@ mod tests {
         let cat_model =
             Model::from_path(format!("{FIXTURE_DIR}/cat-ctr/model.cbm")).expect("cat model");
         assert!(cat_model.float_kernel.is_none());
+    }
+
+    #[test]
+    fn a_model_with_more_than_the_stack_bins_falls_back() {
+        let mut trees = Vec::new();
+        let mut kinds = Vec::new();
+        for index in 0..65_usize {
+            let feature = FeatureIndex::new(index).expect("feature index");
+            let border = Border::new(0.5).expect("border");
+            trees.push(
+                ObliviousTree::new(
+                    vec![Split::float(feature, border, NanMode::Min)],
+                    vec![0.0, 1.0],
+                )
+                .expect("tree"),
+            );
+            kinds.push(FeatureKind::Float(NanMode::Min));
+        }
+        let model = Model::new(ModelParts {
+            trees,
+            features: FeatureMap::new(kinds),
+            scale_and_bias: ScaleAndBias::new(1.0, 0.0).expect("scale"),
+            loss: Loss::Rmse,
+            ctr_features: Vec::new(),
+            ctr_tables: Vec::new(),
+            estimated: Vec::new(),
+            text: None,
+        });
+        assert!(model.float_kernel.is_none());
+        assert_eq!(model.predict(&[1.0; 65]).expect("score").to_bits(), 65.0_f64.to_bits());
     }
 
     #[test]

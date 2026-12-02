@@ -18,7 +18,9 @@ use crate::types::{Border, FeatureIndex, FeatureKind, NanMode};
 /// A CatBoost model ready to score feature vectors.
 #[derive(Debug, Clone)]
 pub struct Model {
-    trees: Vec<ObliviousTree>,
+    trees: Vec<TreeLayout>,
+    leaf_values: Vec<f64>,
+    tree_leaf_offsets: Vec<usize>,
     features: FeatureMap,
     scale_and_bias: ScaleAndBias,
     loss: Loss,
@@ -104,9 +106,25 @@ impl Model {
     }
 
     pub(crate) fn new(parts: ModelParts) -> Self {
-        let float_kernel = FloatKernel::new(&parts.trees, &parts.features);
+        let total_leaves = parts
+            .trees
+            .iter()
+            .fold(0_usize, |total, tree| total.saturating_add(tree.leaf_values().len()));
+        let mut trees = Vec::with_capacity(parts.trees.len());
+        let mut leaf_values = Vec::with_capacity(total_leaves);
+        let mut tree_leaf_offsets = Vec::with_capacity(parts.trees.len().saturating_add(1));
+        tree_leaf_offsets.push(0);
+        for tree in parts.trees {
+            let (splits, leaves) = tree.into_parts();
+            leaf_values.extend_from_slice(&leaves);
+            tree_leaf_offsets.push(leaf_values.len());
+            trees.push(TreeLayout::new(splits));
+        }
+        let float_kernel = FloatKernel::new(&trees, &parts.features);
         Self {
-            trees: parts.trees,
+            trees,
+            leaf_values,
+            tree_leaf_offsets,
             features: parts.features,
             scale_and_bias: parts.scale_and_bias,
             loss: parts.loss,
@@ -119,8 +137,13 @@ impl Model {
     }
 
     #[must_use]
-    pub(crate) fn tree_slices(&self) -> &[ObliviousTree] {
+    pub(crate) fn tree_slices(&self) -> &[TreeLayout] {
         &self.trees
+    }
+
+    #[must_use]
+    pub(crate) fn leaves(&self) -> Leaves<'_> {
+        Leaves::new(&self.leaf_values, &self.tree_leaf_offsets)
     }
 
     #[must_use]
@@ -224,6 +247,48 @@ impl FeatureMap {
     }
 }
 
+/// The split layout of one tree; leaves live in the model's flat leaf array.
+#[derive(Debug, Clone)]
+pub(crate) struct TreeLayout {
+    splits: Vec<Split>,
+}
+
+impl TreeLayout {
+    const fn new(splits: Vec<Split>) -> Self {
+        Self { splits }
+    }
+
+    #[must_use]
+    pub(crate) fn splits(&self) -> &[Split] {
+        &self.splits
+    }
+}
+
+/// A borrowed view of all leaf values with one offset per tree.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Leaves<'values> {
+    values: &'values [f64],
+    offsets: &'values [usize],
+}
+
+impl<'values> Leaves<'values> {
+    const fn new(values: &'values [f64], offsets: &'values [usize]) -> Self {
+        Self { values, offsets }
+    }
+
+    /// The contiguous leaf slice of one tree.
+    pub(crate) fn tree(&self, index: usize) -> Option<&'values [f64]> {
+        let start = *self.offsets.get(index)?;
+        let end = *self.offsets.get(index.checked_add(1)?)?;
+        self.values.get(start..end)
+    }
+
+    /// Number of trees described by the offsets.
+    pub(crate) const fn tree_count(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+}
+
 /// One symmetric tree: split decisions by level and one leaf per bit pattern.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ObliviousTree {
@@ -247,6 +312,7 @@ impl ObliviousTree {
         Ok(Self { splits, leaf_values })
     }
 
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn splits(&self) -> &[Split] {
         &self.splits
@@ -255,6 +321,10 @@ impl ObliviousTree {
     #[must_use]
     pub(crate) fn leaf_values(&self) -> &[f64] {
         &self.leaf_values
+    }
+
+    pub(crate) fn into_parts(self) -> (Vec<Split>, Vec<f64>) {
+        (self.splits, self.leaf_values)
     }
 }
 
