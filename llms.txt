@@ -1,11 +1,11 @@
 # symtree
 
-> CatBoost model inference in pure Rust: the JSON export in, `f64` out, no C++, no FFI, no unsafe,
+> CatBoost model inference in pure Rust: `.cbm` or JSON in, `f64` out, no C++, no FFI, no unsafe,
 > zero dependencies.
 
-M1 reads the CatBoost JSON export for float features and scalar losses. `.cbm` is the canonical
-production format and is the next milestone; it is recognised and rejected with a typed error until
-then. An unsupported model is never scored approximately.
+M2 reads both the canonical `.cbm` container and the JSON export for float features and scalar
+losses. The two paths agree on the golden corpus. An unsupported model is never scored
+approximately.
 
 ## Install
 
@@ -20,7 +20,7 @@ symtree = "0.1"
 use symtree::Model;
 
 fn main() -> Result<(), symtree::Error> {
-    let model = Model::from_path("model.json")?;
+    let model = Model::from_path("model.cbm")?;
     let score: f64 = model.predict(&[0.5, 1.0, 3.2])?;
     println!("{score}");
     Ok(())
@@ -32,13 +32,14 @@ length. `model.verdict(&features)?.probability()` is `Some` only for classificat
 
 ## Supported now
 
+- CatBoost `.cbm` (`CBM1`);
 - CatBoost JSON export;
 - float features and `nan_mode` (`AsFalse`/`AsIs` as `Min`, `AsTrue` as `Max`);
 - `Logloss`, `CrossEntropy`, `RMSE`, `MAE`, `Quantile`, `MAPE`;
 - `scale`/`bias` post-processing.
 
-Not yet: `.cbm`, `MultiClass`, categorical features, one-hot, CTR, text and embeddings. These are
-rejected with a typed error at load, not silently ignored.
+Not yet: `MultiClass`, categorical features, one-hot, CTR, text and embeddings. These are rejected
+with a typed error at load, not silently ignored.
 
 ## Docs
 

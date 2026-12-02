@@ -101,7 +101,15 @@ fn parse_loss(root: &[(String, Value)]) -> Result<Loss, Error> {
     let Some(params) = optional_field(model_info, "params") else {
         return Ok(Loss::Unknown);
     };
-    let params = params.as_object()?;
+    loss_from_params(params.as_object()?)
+}
+
+/// Read the loss from a CatBoost params object.
+///
+/// The JSON export puts the same object under `model_info.params`; the `.cbm`
+/// container stores it as the `params` metadata string. Keeping one parser
+/// stops the two formats from drifting.
+pub(crate) fn loss_from_params(params: &[(String, Value)]) -> Result<Loss, Error> {
     if let Some(loss_value) = optional_field(params, "loss_function") {
         let loss = loss_value.as_object()?;
         let name = required_field(loss, "type")?.as_str()?;

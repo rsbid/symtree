@@ -22,11 +22,11 @@ pub enum FormatError {
     NonFiniteValue,
     /// A count or a nesting depth exceeds the documented limit.
     LimitExceeded,
-    /// A required JSON key is absent.
+    /// A required field or metadata key is absent.
     MissingField,
-    /// A JSON object contains the same key twice.
+    /// A model repeats a key.
     DuplicateKey,
-    /// A JSON value has the wrong type for its position.
+    /// A value has the wrong type for its position.
     UnexpectedType,
     /// The JSON text is syntactically invalid.
     Json,
@@ -55,7 +55,9 @@ pub enum UnsupportedError {
     Loss,
     /// A CTR feature or table.
     CtrType,
-    /// A container format that is not read yet, such as `CBM1`.
+    /// A tree structure other than an oblivious tree.
+    TreeType,
+    /// A container or core format version this milestone does not read.
     ContainerVersion,
 }
 
@@ -82,8 +84,8 @@ impl fmt::Display for FormatError {
             Self::NonFiniteValue => formatter.write_str("model contains a non-finite value"),
             Self::LimitExceeded => formatter.write_str("model exceeds a documented limit"),
             Self::MissingField => formatter.write_str("model is missing a required field"),
-            Self::DuplicateKey => formatter.write_str("JSON object repeats a key"),
-            Self::UnexpectedType => formatter.write_str("JSON value has an unexpected type"),
+            Self::DuplicateKey => formatter.write_str("model repeats a key"),
+            Self::UnexpectedType => formatter.write_str("model value has an unexpected type"),
             Self::Json => formatter.write_str("model JSON is malformed"),
         }
     }
@@ -106,6 +108,7 @@ impl fmt::Display for UnsupportedError {
             Self::FeatureType => formatter.write_str("unsupported feature or split type"),
             Self::Loss => formatter.write_str("unsupported loss function"),
             Self::CtrType => formatter.write_str("unsupported CTR feature"),
+            Self::TreeType => formatter.write_str("unsupported tree structure"),
             Self::ContainerVersion => formatter.write_str("unsupported model container"),
         }
     }
@@ -198,7 +201,24 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_error_is_displayed() {
+    fn unsupported_errors_have_distinct_messages() {
+        let variants = [
+            UnsupportedError::FeatureType,
+            UnsupportedError::Loss,
+            UnsupportedError::CtrType,
+            UnsupportedError::TreeType,
+            UnsupportedError::ContainerVersion,
+        ];
+        let mut messages = Vec::new();
+        for variant in variants {
+            messages.push(variant.to_string());
+        }
+        for (index, message) in messages.iter().enumerate() {
+            assert!(!message.is_empty(), "variant {index} has an empty message");
+            for other in messages.iter().skip(index + 1) {
+                assert_ne!(message, other, "two unsupported errors share a message");
+            }
+        }
         assert_eq!(UnsupportedError::CtrType.to_string(), "unsupported CTR feature");
     }
 

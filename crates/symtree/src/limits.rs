@@ -18,9 +18,18 @@ pub(crate) const MAX_JSON_DEPTH: usize = 64;
 /// Maximum accepted JSON byte length.
 pub(crate) const MAX_JSON_BYTES: usize = 256 * 1024 * 1024;
 
+/// Maximum accepted `.cbm` `FlatBuffers` core length.
+pub(crate) const MAX_CORE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Maximum number of float-feature borders in one model.
+pub(crate) const MAX_BORDERS: usize = 10_000_000;
+
 #[cfg(test)]
 mod tests {
-    use super::{MAX_DEPTH, MAX_FEATURES, MAX_JSON_BYTES, MAX_JSON_DEPTH, MAX_TREES};
+    use super::{
+        MAX_BORDERS, MAX_CORE_BYTES, MAX_DEPTH, MAX_FEATURES, MAX_JSON_BYTES, MAX_JSON_DEPTH,
+        MAX_TREES,
+    };
 
     #[test]
     fn documented_limits_are_unchanged() {
@@ -30,5 +39,7 @@ mod tests {
         assert_eq!(1_usize << MAX_DEPTH, 65_536);
         assert_eq!(MAX_JSON_DEPTH, 64);
         assert_eq!(MAX_JSON_BYTES, 256 * 1024 * 1024);
+        assert_eq!(MAX_CORE_BYTES, 256 * 1024 * 1024);
+        assert_eq!(MAX_BORDERS, 10_000_000);
     }
 }

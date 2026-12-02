@@ -5,7 +5,8 @@
 
 use std::path::Path;
 
-use crate::error::{Error, FormatError, UnsupportedError};
+use crate::cbm;
+use crate::error::{Error, FormatError};
 use crate::json;
 use crate::limits::MAX_DEPTH;
 use crate::loss::Loss;
@@ -23,8 +24,8 @@ pub struct Model {
 impl Model {
     /// Load a model from a file.
     ///
-    /// The format is detected from the bytes: the CatBoost JSON export is
-    /// supported by this milestone.
+    /// The format is detected from the bytes: the CatBoost `.cbm` container
+    /// and the JSON export are both supported.
     ///
     /// # Errors
     ///
@@ -37,17 +38,18 @@ impl Model {
 
     /// Load a model from its bytes.
     ///
-    /// A JSON object is parsed. A `CBM1` container is recognised but not read
-    /// by this milestone; it returns [`UnsupportedError::ContainerVersion`].
+    /// A `CBM1` container is read from its `FlatBuffers` core; any other input
+    /// is parsed as the CatBoost JSON export.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Format`] for an unknown signature, invalid UTF-8 or a
-    /// malformed JSON model, and [`Error::Unsupported`] when the model is well
-    /// formed but uses a feature type or loss outside this milestone.
+    /// Returns [`Error::Format`] for an unknown signature, invalid UTF-8, a
+    /// truncated or trailing input or a malformed model, and
+    /// [`Error::Unsupported`] when the model is well formed but uses a feature
+    /// type, tree structure, container version or loss outside this milestone.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
         if bytes.starts_with(b"CBM1") {
-            return Err(UnsupportedError::ContainerVersion.into());
+            return cbm::read(bytes);
         }
         let text = std::str::from_utf8(bytes).map_err(|_utf8_error| FormatError::Json)?;
         let trimmed = text.trim_start_matches(char::is_whitespace);

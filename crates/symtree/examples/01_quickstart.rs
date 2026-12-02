@@ -1,4 +1,4 @@
-//! Load a CatBoost JSON model and score one row.
+//! Load a CatBoost `.cbm` model and score one row.
 #![expect(
     clippy::default_numeric_fallback,
     clippy::print_stdout,
@@ -8,7 +8,7 @@
 use symtree::Model;
 
 fn main() -> Result<(), symtree::Error> {
-    let model = Model::from_path("model.json")?;
+    let model = Model::from_path("model.cbm")?;
     let score: f64 = model.predict(&[0.5, 1.0, 3.2])?;
     println!("{score}");
     Ok(())

@@ -2,7 +2,7 @@
 """Generate the golden corpus with the reference Python-CatBoost.
 
 The corpus is the contract for predictions. Every case contains the model in
-two representations (`.cbm` for the future binary reader and `.json` for M1),
+two representations (canonical `.cbm` and equivalent `.json`),
 the feature rows, the reference raw/probability values and the exact leaf index
 selected in each tree.
 
