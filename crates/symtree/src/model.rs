@@ -8,6 +8,7 @@ use std::path::Path;
 use crate::cbm;
 use crate::ctr::{CtrFeature, CtrTable};
 use crate::error::{Error, FormatError};
+use crate::float_kernel::FloatKernel;
 use crate::json;
 use crate::limits::{MAX_DEPTH, MAX_FILE_BYTES};
 use crate::loss::Loss;
@@ -25,6 +26,7 @@ pub struct Model {
     ctr_tables: Vec<CtrTable>,
     pub(crate) estimated: Vec<usize>,
     pub(crate) text: Option<TextModel>,
+    pub(crate) float_kernel: Option<FloatKernel>,
 }
 
 impl Model {
@@ -102,6 +104,7 @@ impl Model {
     }
 
     pub(crate) fn new(parts: ModelParts) -> Self {
+        let float_kernel = FloatKernel::new(&parts.trees, &parts.features);
         Self {
             trees: parts.trees,
             features: parts.features,
@@ -111,6 +114,7 @@ impl Model {
             ctr_tables: parts.ctr_tables,
             estimated: parts.estimated,
             text: parts.text,
+            float_kernel,
         }
     }
 

@@ -1,0 +1,327 @@
+//! A pre-binarized kernel for models whose features and splits are all float.
+//!
+//! The generic kernel evaluates every split as `value > border` on the original
+//! `f64` input, narrowing to `f32` each time. That is the right fallback, but it
+//! repeats the same work for every tree. On load we can collect the borders a
+//! float feature is actually split on, sort them once, and at prediction time
+//! turn the row into one bin index per used feature. A split then becomes an
+//! integer compare against a precomputed threshold.
+//!
+//! The transformation is exact: with borders `b0 < b1 < ...`, the number of
+//! borders strictly below a value is `j + 1` for every border it exceeds, so
+//! `value > bj` is `bin > j`. NaN is resolved once per feature from its
+//! [`NanMode`], not once per split.
+
+use crate::error::{Error, FormatError, ShapeError};
+use crate::model::{FeatureMap, ObliviousTree, Split};
+use crate::types::{FeatureKind, NanMode, narrow_to_f32};
+
+/// Used float features a single-row call may binarize without allocating.
+///
+/// A larger model falls back to the generic kernel rather than allocating in
+/// [`crate::Model::predict`]; `predict_many` is unaffected because it may reuse
+/// one buffer for the batch.
+pub(crate) const STACK_BINS: usize = 64;
+
+/// One split after binarization: a slot into the row bins and a threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FastSplit {
+    slot: u32,
+    threshold: u32,
+}
+
+/// Pre-binarized trees for a float-only model.
+#[derive(Debug, Clone)]
+pub(crate) struct FloatKernel {
+    /// Flat feature position for each bin slot.
+    slots: Vec<usize>,
+    /// Sorted unique borders for each slot; a bin is the count below the value.
+    borders: Vec<Vec<f32>>,
+    /// NaN treatment for each slot.
+    nan_modes: Vec<NanMode>,
+    /// All trees' splits in one flat allocation.
+    splits: Vec<FastSplit>,
+    /// `offsets[t]..offsets[t + 1]` is tree `t` in `splits`.
+    offsets: Vec<usize>,
+}
+
+/// Collects the borders each float feature is split on, then flattens the trees.
+struct Builder<'features> {
+    kinds: &'features [FeatureKind],
+    flat_to_slot: Vec<Option<u32>>,
+    slots: Vec<usize>,
+    borders: Vec<Vec<f32>>,
+    nan_modes: Vec<NanMode>,
+}
+
+impl<'features> Builder<'features> {
+    fn new(features: &'features FeatureMap) -> Option<Self> {
+        let kinds = features.kinds();
+        if !kinds.iter().all(|kind| matches!(kind, FeatureKind::Float(_))) {
+            return None;
+        }
+        Some(Self {
+            kinds,
+            flat_to_slot: vec![None; kinds.len()],
+            slots: Vec::new(),
+            borders: Vec::new(),
+            nan_modes: Vec::new(),
+        })
+    }
+
+    fn add(&mut self, split: Split) -> Option<()> {
+        let Split::Float { feature, border, nan_mode } = split else {
+            return None;
+        };
+        let slot = self.slot(feature.get(), nan_mode)?;
+        self.borders.get_mut(usize::try_from(slot).ok()?)?.push(border.get());
+        Some(())
+    }
+
+    fn slot(&mut self, flat: usize, nan_mode: NanMode) -> Option<u32> {
+        if let Some(slot) = self.flat_to_slot.get(flat).copied().flatten() {
+            let index = usize::try_from(slot).ok()?;
+            return (self.nan_modes.get(index).copied() == Some(nan_mode)).then_some(slot);
+        }
+        let FeatureKind::Float(feature_mode) = self.kinds.get(flat)? else {
+            return None;
+        };
+        if *feature_mode != nan_mode {
+            return None;
+        }
+        let slot = u32::try_from(self.slots.len()).ok()?;
+        *self.flat_to_slot.get_mut(flat)? = Some(slot);
+        self.slots.push(flat);
+        self.borders.push(Vec::new());
+        self.nan_modes.push(nan_mode);
+        Some(slot)
+    }
+
+    fn finish(mut self, trees: &[ObliviousTree]) -> Option<FloatKernel> {
+        for list in &mut self.borders {
+            list.sort_by(f32::total_cmp);
+            list.dedup_by(|left, right| left.to_bits() == right.to_bits());
+        }
+
+        let mut splits = Vec::new();
+        let mut offsets = Vec::with_capacity(trees.len().saturating_add(1));
+        offsets.push(0);
+        for tree in trees {
+            self.append_tree(tree, &mut splits)?;
+            offsets.push(splits.len());
+        }
+
+        Some(FloatKernel {
+            slots: self.slots,
+            borders: self.borders,
+            nan_modes: self.nan_modes,
+            splits,
+            offsets,
+        })
+    }
+
+    fn append_tree(&self, tree: &ObliviousTree, splits: &mut Vec<FastSplit>) -> Option<()> {
+        for split in tree.splits() {
+            let Split::Float { feature, border, .. } = *split else {
+                return None;
+            };
+            let slot = self.flat_to_slot.get(feature.get()).copied().flatten()?;
+            let list = self.borders.get(usize::try_from(slot).ok()?)?;
+            let threshold = list.binary_search_by(|probe| probe.total_cmp(&border.get())).ok()?;
+            splits.push(FastSplit { slot, threshold: u32::try_from(threshold).ok()? });
+        }
+        Some(())
+    }
+}
+
+impl FloatKernel {
+    /// Builds the kernel when every feature is a float and every split is a
+    /// float split. Any other model keeps the generic kernel.
+    pub(crate) fn new(trees: &[ObliviousTree], features: &FeatureMap) -> Option<Self> {
+        let mut builder = Builder::new(features)?;
+        for tree in trees {
+            for split in tree.splits() {
+                builder.add(*split)?;
+            }
+        }
+        builder.finish(trees)
+    }
+
+    /// Number of distinct float features the kernel binarizes per row.
+    pub(crate) fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Binarizes the row into `bins`, selects a leaf in every tree and sums.
+    pub(crate) fn sum(
+        &self,
+        values: &[f64],
+        trees: &[ObliviousTree],
+        bins: &mut [u32],
+    ) -> Result<f64, Error> {
+        if self.offsets.len() != trees.len().saturating_add(1) {
+            return Err(FormatError::TreeShape.into());
+        }
+        self.fill_bins(values, bins)?;
+
+        let mut raw = 0.0_f64;
+        for (tree_index, tree) in trees.iter().enumerate() {
+            let start = *self.offsets.get(tree_index).ok_or(FormatError::TreeShape)?;
+            let end =
+                *self.offsets.get(tree_index.saturating_add(1)).ok_or(FormatError::TreeShape)?;
+            let splits = self.splits.get(start..end).ok_or(FormatError::TreeShape)?;
+            let mut index = 0_usize;
+            for (position, split) in splits.iter().enumerate() {
+                let slot = usize::try_from(split.slot).map_err(|_error| FormatError::TreeShape)?;
+                let bin = *bins.get(slot).ok_or(FormatError::TreeShape)?;
+                index |= usize::from(bin > split.threshold) << position;
+            }
+            let leaf = tree.leaf_values().get(index).copied().ok_or(FormatError::TreeShape)?;
+            raw += leaf;
+        }
+        Ok(raw)
+    }
+
+    fn fill_bins(&self, values: &[f64], bins: &mut [u32]) -> Result<(), Error> {
+        for (slot, flat) in self.slots.iter().enumerate() {
+            let value =
+                values.get(*flat).copied().ok_or(ShapeError::FeatureType { index: *flat })?;
+            let nan_mode = *self.nan_modes.get(slot).ok_or(FormatError::TreeShape)?;
+            let borders = self.borders.get(slot).ok_or(FormatError::TreeShape)?;
+            let bin = if value.is_nan() {
+                nan_bin(nan_mode, borders.len())?
+            } else {
+                let narrowed = narrow_to_f32(value);
+                let below = borders.partition_point(|border| *border < narrowed);
+                u32::try_from(below).map_err(|_error| FormatError::LimitExceeded)?
+            };
+            *bins.get_mut(slot).ok_or(FormatError::TreeShape)? = bin;
+        }
+        Ok(())
+    }
+}
+
+fn nan_bin(mode: NanMode, borders: usize) -> Result<u32, Error> {
+    match mode {
+        NanMode::Min => Ok(0),
+        NanMode::Max => u32::try_from(borders).map_err(|_error| FormatError::LimitExceeded.into()),
+        NanMode::Forbidden => Err(ShapeError::NanForbidden.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(
+        clippy::expect_used,
+        clippy::default_numeric_fallback,
+        reason = "a panic in a test is a failed test"
+    )]
+
+    use std::path::PathBuf;
+
+    use crate::loss::Loss;
+    use crate::model::{FeatureMap, Model, ModelParts, ObliviousTree, ScaleAndBias, Split};
+    use crate::types::{Border, FeatureIndex, FeatureKind, NanMode};
+
+    const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../corpus/v1");
+
+    fn two_border_model(nan_mode: NanMode) -> Model {
+        let feature = FeatureIndex::new(0).expect("feature index");
+        let first = Border::new(1.0).expect("border");
+        let second = Border::new(2.0).expect("border");
+        let tree = ObliviousTree::new(
+            vec![Split::float(feature, first, nan_mode), Split::float(feature, second, nan_mode)],
+            vec![0.0, 1.0, 2.0, 3.0],
+        )
+        .expect("tree");
+        Model::new(ModelParts {
+            trees: vec![tree],
+            features: FeatureMap::new(vec![FeatureKind::Float(nan_mode)]),
+            scale_and_bias: ScaleAndBias::new(1.0, 0.0).expect("scale"),
+            loss: Loss::Rmse,
+            ctr_features: Vec::new(),
+            ctr_tables: Vec::new(),
+            estimated: Vec::new(),
+            text: None,
+        })
+    }
+
+    #[test]
+    fn a_border_is_strict_and_binarization_keeps_the_bit_order() {
+        let model = two_border_model(NanMode::Min);
+        for (value, expected) in
+            [(0.5_f64, 0.0_f64), (1.0, 0.0), (1.5, 1.0), (2.0, 1.0), (2.5, 3.0)]
+        {
+            assert_eq!(
+                model.predict(&[value]).expect("score").to_bits(),
+                expected.to_bits(),
+                "value {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn nan_follows_the_feature_mode_once() {
+        let min = two_border_model(NanMode::Min);
+        assert_eq!(min.predict(&[f64::NAN]).expect("score").to_bits(), 0.0_f64.to_bits());
+        let max = two_border_model(NanMode::Max);
+        assert_eq!(max.predict(&[f64::NAN]).expect("score").to_bits(), 3.0_f64.to_bits());
+    }
+
+    #[test]
+    fn the_kernel_is_only_built_for_float_models() {
+        let float_model =
+            Model::from_path(format!("{FIXTURE_DIR}/float-deep/model.cbm")).expect("float model");
+        assert!(float_model.float_kernel.is_some());
+        let cat_model =
+            Model::from_path(format!("{FIXTURE_DIR}/cat-ctr/model.cbm")).expect("cat model");
+        assert!(cat_model.float_kernel.is_none());
+    }
+
+    #[test]
+    fn the_fast_path_matches_the_generic_kernel_bit_for_bit() {
+        for case in [
+            "float-shallow",
+            "float-deep",
+            "float-regression",
+            "float-nan-min",
+            "float-nan-max",
+            "many-trees",
+        ] {
+            let directory = PathBuf::from(FIXTURE_DIR).join(case);
+            let mut model =
+                Model::from_path(directory.join("model.cbm")).expect("corpus model loads");
+            let rows = read_rows(&directory.join("rows.tsv"));
+            let fast: Vec<u64> =
+                rows.iter().map(|row| model.predict(row).expect("fast score").to_bits()).collect();
+            let batch = model
+                .predict_many(&rows.iter().map(Vec::as_slice).collect::<Vec<_>>())
+                .expect("fast batch");
+            for (row, score) in rows.iter().zip(&batch) {
+                assert_eq!(model.predict(row).expect("fast score").to_bits(), score.to_bits());
+            }
+
+            model.float_kernel = None;
+            for (row, expected) in rows.iter().zip(fast) {
+                assert_eq!(
+                    model.predict(row).expect("generic score").to_bits(),
+                    expected,
+                    "{case} diverged on the fast path"
+                );
+            }
+        }
+    }
+
+    fn read_rows(path: &std::path::Path) -> Vec<Vec<f64>> {
+        std::fs::read_to_string(path)
+            .expect("rows are readable")
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                line.split('\t')
+                    .map(|field| field.parse::<f64>().expect("field is a float"))
+                    .collect()
+            })
+            .collect()
+    }
+}

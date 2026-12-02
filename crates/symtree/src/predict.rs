@@ -6,6 +6,7 @@
 
 use crate::error::{Error, FormatError, ShapeError};
 use crate::features::{FeatureValue, Features};
+use crate::float_kernel::STACK_BINS;
 use crate::model::{Model, ObliviousTree, Split, Verdict};
 use crate::row::{FeatureRow, FloatRow, Row};
 use crate::types::{FeatureKind, float_goes_right};
@@ -25,7 +26,11 @@ impl Model {
     /// [`ShapeError::NanForbidden`] when a `NaN` reaches a feature whose mode
     /// is [`crate::NanMode::Forbidden`].
     pub fn predict(&self, features: &[f64]) -> Result<f64, Error> {
-        Ok(self.verdict(features)?.raw())
+        let row = self.float_row(features)?;
+        if let Some(raw) = self.fast_raw(features)? {
+            return Ok(self.scale_and_bias().apply(raw));
+        }
+        Ok(self.verdict_for(&row, &[])?.raw())
     }
 
     /// Score one float feature vector and expose the probability when the loss
@@ -36,6 +41,10 @@ impl Model {
     /// The same shape errors as [`Model::predict`].
     pub fn verdict(&self, features: &[f64]) -> Result<Verdict, Error> {
         let row = self.float_row(features)?;
+        if let Some(raw) = self.fast_raw(features)? {
+            let approx = self.scale_and_bias().apply(raw);
+            return Ok(Verdict::new(approx, self.loss().probability(approx)));
+        }
         self.verdict_for(&row, &[])
     }
 
@@ -46,11 +55,31 @@ impl Model {
     /// The row that fails is reported with the same shape errors as
     /// [`Model::predict`]; the rows before it have already been computed.
     pub fn predict_many(&self, rows: &[&[f64]]) -> Result<Vec<f64>, Error> {
+        if let Some(scores) = self.predict_many_fast(rows)? {
+            return Ok(scores);
+        }
         let mut scores = Vec::with_capacity(rows.len());
         for row in rows {
             scores.push(self.predict(row)?);
         }
         Ok(scores)
+    }
+
+    fn predict_many_fast(&self, rows: &[&[f64]]) -> Result<Option<Vec<f64>>, Error> {
+        let Some(kernel) = &self.float_kernel else {
+            return Ok(None);
+        };
+        if kernel.slot_count() > STACK_BINS {
+            return Ok(None);
+        }
+        let mut bins = [0_u32; STACK_BINS];
+        let mut scores = Vec::with_capacity(rows.len());
+        for row in rows {
+            self.check_float_row(row)?;
+            let raw = kernel.sum(row, self.tree_slices(), &mut bins)?;
+            scores.push(self.scale_and_bias().apply(raw));
+        }
+        Ok(Some(scores))
     }
 
     /// The leaf index selected in every tree, in model order.
@@ -123,11 +152,27 @@ impl Model {
     }
 
     fn float_row<'values>(&self, values: &'values [f64]) -> Result<FloatRow<'values>, ShapeError> {
+        self.check_float_row(values)?;
+        Ok(FloatRow::new(values))
+    }
+
+    fn check_float_row(&self, values: &[f64]) -> Result<(), ShapeError> {
         check_length(values.len(), self.features().len())?;
         if let Some(index) = self.features().first_non_float() {
             return Err(ShapeError::FeatureType { index });
         }
-        Ok(FloatRow::new(values))
+        Ok(())
+    }
+
+    fn fast_raw(&self, values: &[f64]) -> Result<Option<f64>, Error> {
+        let Some(kernel) = &self.float_kernel else {
+            return Ok(None);
+        };
+        if kernel.slot_count() > STACK_BINS {
+            return Ok(None);
+        }
+        let mut bins = [0_u32; STACK_BINS];
+        Ok(Some(kernel.sum(values, self.tree_slices(), &mut bins)?))
     }
 
     fn feature_row<'values>(
