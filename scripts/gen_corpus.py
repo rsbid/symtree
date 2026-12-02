@@ -39,6 +39,50 @@ ROOT = Path(__file__).resolve().parent.parent
 CORPUS = ROOT / "corpus" / "v1"
 
 
+def word_bow_processing(lowercasing: bool = False, split_by_set: bool = False) -> dict:
+    """The explicit Word + BoW text pipeline used by the M1 text cases."""
+    return {
+        "tokenizers": [
+            {
+                "tokenizer_id": "Space",
+                "separator_type": "ByDelimiter",
+                "delimiter": " ",
+                "lowercasing": "1" if lowercasing else "0",
+                "lemmatizing": "0",
+                "split_by_set": "1" if split_by_set else "0",
+                "skip_empty": "1",
+                "number_process_policy": "LeaveAsIs",
+                "number_token": "🔢",
+                "token_types": ["Word", "Number", "Unknown"],
+                "subtokens_policy": "SingleToken",
+                "languages": [],
+            }
+        ],
+        "dictionaries": [
+            {
+                "dictionary_id": "Word",
+                "token_level_type": "Word",
+                "gram_order": "1",
+                "skip_step": "0",
+                "start_token_id": "0",
+                "end_of_word_token_policy": "Insert",
+                "end_of_sentence_token_policy": "Skip",
+                "occurrence_lower_bound": "1",
+                "max_dictionary_size": "50000",
+            }
+        ],
+        "feature_processing": {
+            "default": [
+                {
+                    "dictionaries_names": ["Word"],
+                    "feature_calcers": ["BoW"],
+                    "tokenizers_names": ["Space"],
+                }
+            ]
+        },
+    }
+
+
 @dataclass(frozen=True)
 class Case:
     name: str
@@ -59,6 +103,9 @@ class Case:
     one_hot_max_size: int | None = None
     max_ctr_complexity: int | None = None
     simple_ctr: tuple[str, ...] = ()
+    text_positions: tuple[int, ...] = ()
+    text_processing: dict | None = None
+    json: bool = True
 
     @property
     def classification(self) -> bool:
@@ -66,7 +113,11 @@ class Case:
 
     @property
     def flat_features(self) -> int:
-        return self.features + len(self.cat_cardinality)
+        return (
+            self.features
+            + len(self.cat_cardinality)
+            + len(self.text_positions)
+        )
 
 
 CASES = (
@@ -248,6 +299,83 @@ CASES = (
         scale=1.5,
         bias=0.5,
     ),
+    Case(
+        "text-bow",
+        "Logloss",
+        depth=3,
+        iterations=30,
+        features=4,
+        train_rows=500,
+        rows=32,
+        text_positions=(1,),
+        text_processing=word_bow_processing(),
+        probe_limit=16,
+        seed=41,
+        json=False,
+    ),
+    Case(
+        "text-only-bow",
+        "Logloss",
+        depth=3,
+        iterations=30,
+        features=0,
+        train_rows=400,
+        rows=24,
+        text_positions=(0,),
+        text_processing=word_bow_processing(),
+        probe_limit=8,
+        seed=43,
+        json=False,
+    ),
+    Case(
+        "text-lower-bow",
+        "Logloss",
+        depth=3,
+        iterations=30,
+        features=2,
+        train_rows=500,
+        rows=24,
+        text_positions=(1,),
+        text_processing=word_bow_processing(lowercasing=True),
+        probe_limit=8,
+        seed=53,
+        json=False,
+    ),
+    Case(
+        "text-mixed-bow",
+        "Logloss",
+        depth=3,
+        iterations=40,
+        features=4,
+        train_rows=800,
+        rows=32,
+        cat_cardinality=(4, 3),
+        cat_positions=(2, 5),
+        one_hot_max_size=4,
+        max_ctr_complexity=1,
+        text_positions=(1,),
+        text_processing=word_bow_processing(),
+        probe_limit=8,
+        seed=47,
+        json=False,
+    ),
+)
+
+
+TEXT_WORDS = (
+    "red",
+    "green",
+    "blue",
+    "apple",
+    "car",
+    "tree",
+    "sea",
+    "sweet",
+    "sour",
+    "fast",
+    "slow",
+    "tall",
+    "deep",
 )
 
 
@@ -256,17 +384,43 @@ def category_vocabulary(case: Case) -> list[list[str]]:
             for index, cardinality in enumerate(case.cat_cardinality)]
 
 
+def build_texts(case: Case, total: int, lowercasing: bool) -> list[np.ndarray]:
+    """Deterministic documents for every text feature."""
+    texts = []
+    for feature_index in range(len(case.text_positions)):
+        shift = 3 + feature_index * 5
+        documents = []
+        for row in range(total):
+            length = 3 + (row % 3)
+            tokens = [
+                TEXT_WORDS[(row * 7 + token * 3 + shift) % len(TEXT_WORDS)]
+                for token in range(length)
+            ]
+            if lowercasing:
+                tokens = [token.upper() for token in tokens]
+            documents.append(" ".join(tokens))
+        texts.append(np.array(documents, dtype=object))
+    return texts
+
+
 def build_columns(
-    case: Case, floats: np.ndarray, cats: list[np.ndarray]
+    case: Case,
+    floats: np.ndarray,
+    cats: list[np.ndarray],
+    texts: list[np.ndarray],
 ) -> np.ndarray:
-    """Assemble feature columns in flat order: cats where the case puts them."""
+    """Assemble feature columns in flat order: cats and texts where the case puts them."""
     columns = []
     float_index = 0
     cat_index = 0
+    text_index = 0
     for flat in range(case.flat_features):
         if flat in case.cat_positions:
             columns.append(cats[cat_index])
             cat_index += 1
+        elif flat in case.text_positions:
+            columns.append(texts[text_index])
+            text_index += 1
         else:
             columns.append(floats[:, float_index])
             float_index += 1
@@ -294,12 +448,24 @@ def build_data(case: Case) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarr
         signal += (cat_codes == 0) * (0.8 * (index + 1))
     if len(codes) >= 2:
         signal += ((codes[0] == 0) & (codes[1] == 1)) * 1.5
+    lowercasing = bool(case.text_processing) and any(
+        tokenizer.get("lowercasing") == "1"
+        for tokenizer in case.text_processing.get("tokenizers", [])
+    )
+    texts = build_texts(case, total, lowercasing=lowercasing)
+    for text_index, documents in enumerate(texts):
+        for row, document in enumerate(documents):
+            lowered = document.lower()
+            if "red" in lowered or "sweet" in lowered:
+                signal[row] += 0.9 + 0.1 * text_index
+            if "blue" in lowered:
+                signal[row] -= 0.4
     signal += rng.normal(scale=0.15, size=total)
     if case.classification:
         target = (signal > np.median(signal)).astype(np.int32)
     else:
         target = signal * 2.0 + rng.normal(scale=0.2, size=total)
-    matrix = build_columns(case, features, cats)
+    matrix = build_columns(case, features, cats, texts)
     train = slice(0, case.train_rows)
     held = slice(case.train_rows, total)
     return matrix[train], target[train], matrix[held], target[held]
@@ -327,11 +493,14 @@ def train(case: Case, x_train: np.ndarray, y_train: np.ndarray):
     if case.simple_ctr:
         common["simple_ctr"] = list(case.simple_ctr)
     cat_features = list(case.cat_positions)
+    text_features = list(case.text_positions)
+    if case.text_processing is not None:
+        common["text_processing"] = case.text_processing
     if case.classification:
         model = catboost.CatBoostClassifier(**common)
     else:
         model = catboost.CatBoostRegressor(**common)
-    model.fit(x_train, y_train, cat_features=cat_features)
+    model.fit(x_train, y_train, cat_features=cat_features, text_features=text_features)
     model.set_scale_and_bias(case.scale, [case.bias])
     return model
 
@@ -364,25 +533,41 @@ def deduplicate(rows: list[list[object]]) -> list[list[object]]:
     return unique
 
 
-def base_row(case: Case, vocabulary: list[list[str]]) -> list[object]:
+def text_base(case: Case, held_features: np.ndarray) -> list[str]:
+    return [str(held_features[0][flat]) for flat in case.text_positions]
+
+
+def base_row(
+    case: Case, vocabulary: list[list[str]], texts: list[str]
+) -> list[object]:
     row: list[object] = []
     cat_index = 0
+    text_index = 0
     for flat in range(case.flat_features):
         if flat in case.cat_positions:
             row.append(vocabulary[cat_index][0])
             cat_index += 1
+        elif flat in case.text_positions:
+            row.append(texts[text_index])
+            text_index += 1
         else:
             row.append(0.0)
     return row
 
 
-def extreme_row(case: Case, vocabulary: list[list[str]], value: float) -> list[object]:
+def extreme_row(
+    case: Case, vocabulary: list[list[str]], texts: list[str], value: float
+) -> list[object]:
     row: list[object] = []
     cat_index = 0
+    text_index = 0
     for flat in range(case.flat_features):
         if flat in case.cat_positions:
             row.append(vocabulary[cat_index][0 if value < 0.0 else -1])
             cat_index += 1
+        elif flat in case.text_positions:
+            row.append(texts[text_index])
+            text_index += 1
         else:
             row.append(value)
     return row
@@ -390,17 +575,28 @@ def extreme_row(case: Case, vocabulary: list[list[str]], value: float) -> list[o
 
 def build_rows(
     case: Case,
-    document: dict,
+    document: dict | None,
     held_features: np.ndarray,
+    borders: dict[int, list[float]],
 ) -> list[list[object]]:
     vocabulary = category_vocabulary(case)
-    base = base_row(case, vocabulary)
+    texts = text_base(case, held_features)
+    base = base_row(case, vocabulary, texts)
     rows: list[list[object]] = []
 
     for row in held_features[: case.rows]:
         rows.append([float(value) if not isinstance(value, str) else value for value in row])
 
-    for flat, border in used_float_splits(document)[: case.probe_limit]:
+    float_probes = (
+        used_float_splits(document)
+        if document is not None
+        else [
+            (flat, float(border))
+            for flat, feature_borders in sorted(borders.items())
+            for border in feature_borders
+        ]
+    )
+    for flat, border in float_probes[: case.probe_limit]:
         as_f32 = np.float32(border)
         equal = list(base)
         equal[flat] = float(as_f32)
@@ -419,16 +615,22 @@ def build_rows(
         unseen[flat] = "unseen"
         rows.append(unseen)
 
+    for text_index, flat in enumerate(case.text_positions):
+        for value in ["", "unseenword", texts[text_index]]:
+            row = list(base)
+            row[flat] = value
+            rows.append(row)
+
     if case.cat_cardinality:
         nan_row = list(base)
         for flat in range(case.flat_features):
-            if flat not in case.cat_positions:
+            if flat not in case.cat_positions and flat not in case.text_positions:
                 nan_row[flat] = math.nan
         rows.append(nan_row)
 
     rows.append(list(base))
-    rows.append(extreme_row(case, vocabulary, 1.0e30))
-    rows.append(extreme_row(case, vocabulary, -1.0e30))
+    rows.append(extreme_row(case, vocabulary, texts, 1.0e30))
+    rows.append(extreme_row(case, vocabulary, texts, -1.0e30))
     return deduplicate(rows)
 
 
@@ -459,8 +661,9 @@ def write_manifest(
     case_dir: Path,
     row_count: int,
     tree_count: int,
-    model_json: Path,
+    model_json: Path | None,
 ) -> None:
+    formats = '["cbm", "json"]' if case.json else '["cbm"]'
     lines = [
         "# Generated by scripts/gen_corpus.py. Do not edit.",
         "[case]",
@@ -478,11 +681,15 @@ def write_manifest(
         f"bias = {case.bias!r}",
         f"cat_features = {len(case.cat_cardinality)}",
         f"cat_positions = {list(case.cat_positions)}",
+        f"text_features = {len(case.text_positions)}",
+        f"text_positions = {list(case.text_positions)}",
+        f"text_processing = {json.dumps(case.text_processing) if case.text_processing else 'none'}",
         f"one_hot_max_size = {case.one_hot_max_size if case.one_hot_max_size is not None else 'none'}",
         f"max_ctr_complexity = {case.max_ctr_complexity if case.max_ctr_complexity is not None else 'none'}",
         f"simple_ctr = {list(case.simple_ctr)}",
         f"rows = {row_count}",
         f"trees = {tree_count}",
+        f"formats = {formats}",
         "",
         "[tolerance]",
         f"raw_abs = {RAW_ABS!r}",
@@ -492,12 +699,12 @@ def write_manifest(
         "",
         "[files]",
         'model_cbm = "model.cbm"',
-        'model_json = "model.json"',
         'rows = "rows.tsv"',
         'expected = "expected.tsv"',
         'leaves = "leaves.tsv"',
-        f"model_json_sha256 = {json.dumps(sha256(model_json))}",
     ]
+    if model_json is not None:
+        lines.extend(['model_json = "model.json"', f"model_json_sha256 = {json.dumps(sha256(model_json))}"])
     (case_dir / "manifest.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -507,10 +714,14 @@ def generate(case: Case) -> None:
     x_train, y_train, held_features, _ = build_data(case)
     model = train(case, x_train, y_train)
     model.save_model(str(case_dir / "model.cbm"))
-    model.save_model(str(case_dir / "model.json"), format="json")
-    document = json.loads((case_dir / "model.json").read_text(encoding="utf-8"))
+    document = None
+    model_json = None
+    if case.json:
+        model_json = case_dir / "model.json"
+        model.save_model(str(model_json), format="json")
+        document = json.loads(model_json.read_text(encoding="utf-8"))
 
-    rows = build_rows(case, document, held_features)
+    rows = build_rows(case, document, held_features, model.get_borders())
     matrix = np.asarray(rows, dtype=object)
     raw = np.asarray(model.predict(matrix, prediction_type="RawFormulaVal"), dtype=np.float64)
     leaves = np.asarray(model.calc_leaf_indexes(matrix), dtype=np.int64)
@@ -536,12 +747,12 @@ def generate(case: Case) -> None:
             stream.write("\t".join(str(int(value)) for value in row))
             stream.write("\n")
 
-    write_manifest(
-        case, case_dir, len(rows), len(document["oblivious_trees"]), case_dir / "model.json"
-    )
+    tree_count = len(document["oblivious_trees"]) if document is not None else int(model.tree_count_)
+    write_manifest(case, case_dir, len(rows), tree_count, model_json)
     print(
-        f"{case.name}: {len(rows)} rows, {len(document['oblivious_trees'])} trees, "
-        f"{case.flat_features} features ({len(case.cat_cardinality)} categorical)"
+        f"{case.name}: {len(rows)} rows, {tree_count} trees, "
+        f"{case.flat_features} features ({len(case.cat_cardinality)} categorical, "
+        f"{len(case.text_positions)} text)"
     )
 
 
