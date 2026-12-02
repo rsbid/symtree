@@ -31,12 +31,21 @@ existing model is a minor release before 1.0, with a `BREAKING CHANGE:` note.
 - CatBoost's `CityHash` version 1 category hash and the `MAGIC_MULT` projection fold, pinned by
   reference values from the Python package;
 - golden cases for one-hot, CTR, CTR combinations, a model with no float features, a model that
-  mixes one-hot and CTR, and CTR over a regression target.
+  mixes one-hot and CTR, and CTR over a regression target;
+- text features from the `.cbm` `text_process_v2` part: `ByDelimiter` tokenization, a unigram
+  `Word` dictionary, `MurmurHash2` lookup and the `BoW` calcer;
+- `Features::text`, `FeatureKind::Text` and `UnsupportedError::TextProcessing`;
+- golden text cases (`text-bow`, `text-only-bow`, `text-lower-bow`, `text-mixed-bow`), recorded as
+  `.cbm`-only because CatBoost cannot export a model with text features to JSON.
 
 ### Changed
 
 - a model with categorical features is scored through `Features`; `predict(&[f64])` rejects it with
   `ShapeError::FeatureType` instead of ignoring the categories;
+- a model with text features is now accepted from `.cbm` and scored through `Features`; unsupported
+  tokenizer, dictionary or calcer variants are rejected with `UnsupportedError::TextProcessing`;
+- `ci/check-corpus.sh` hashes `model.json` only for cases whose manifest declares the JSON format;
+
 - `FeatureMap::nan_modes()` is replaced by `FeatureMap::kinds()`, which reports the kind of every
   flat feature; the model still rejects a `NaN` under a `Forbidden` mode;
 - an unknown `nan_mode` treatment is `UnsupportedError::FeatureType` in both readers: CatBoost

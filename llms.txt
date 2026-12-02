@@ -4,8 +4,9 @@
 > zero dependencies.
 
 The crate reads both the canonical `.cbm` container and the JSON export for float and categorical
-features (one-hot and CTR) and scalar losses. The two paths agree on the golden corpus. An
-unsupported model is never scored approximately.
+features (one-hot and CTR) and scalar losses; text features are read from `.cbm`. The two paths
+agree on the golden corpus where CatBoost can write both. An unsupported model is never scored
+approximately.
 
 ## Install
 
@@ -41,6 +42,14 @@ let row = Features::new().float(0.5).cat("Moscow");
 let score: f64 = model.predict_features(&row)?;
 ```
 
+A text feature takes the raw string; the model applies the tokenizer and the bag-of-words calcer
+stored in the `.cbm`:
+
+```rust
+let row = Features::new().float(0.5).text("red apple");
+let score: f64 = model.predict_features(&row)?;
+```
+
 ## Supported now
 
 - CatBoost `.cbm` (`CBM1`);
@@ -50,10 +59,14 @@ let score: f64 = model.predict_features(&row)?;
   `FloatTargetMeanValue`, `Counter`, `FeatureFreq`), including combinations and float splits in a
   projection;
 - `Logloss`, `CrossEntropy`, `RMSE`, `MAE`, `Quantile`, `MAPE`;
+- text features from `.cbm`: `ByDelimiter` tokenization, a unigram `Word` dictionary and the `BoW`
+  calcer;
 - `scale`/`bias` post-processing.
 
-Not yet: `MultiClass`, text and embedding features. These are rejected with a typed error at load,
-not silently ignored.
+Not yet: `MultiClass`; embedding features; text models that need `BySense`, lemmatization, a
+multigram/BPE dictionary, `NaiveBayes` or `BM25`. These are rejected with a typed error at load,
+not silently ignored. CatBoost writes text models only to `.cbm`, so there is no JSON cross-check
+for them.
 
 ## Docs
 
