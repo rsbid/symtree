@@ -213,6 +213,15 @@ mod tests {
     }
 
     #[test]
+    fn shape_error_reports_the_offending_feature() {
+        assert_eq!(ShapeError::NanForbidden.to_string(), "NaN is forbidden for this feature");
+        assert_eq!(
+            ShapeError::FeatureType { index: 2 }.to_string(),
+            "feature 2 has the wrong kind of value"
+        );
+    }
+
+    #[test]
     fn unsupported_errors_have_distinct_messages() {
         let variants = [
             UnsupportedError::FeatureType,
@@ -240,5 +249,18 @@ mod tests {
         let error = Error::from(FormatError::TreeShape);
         assert_eq!(error.to_string(), "cannot parse model: tree splits and leaves do not match");
         assert!(std::error::Error::source(&error).is_some());
+    }
+
+    #[test]
+    fn every_error_layer_is_wrapped_and_exposes_a_source() {
+        let io = Error::from(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"));
+        assert_eq!(io.to_string(), "cannot read model: missing");
+        let shape = Error::from(ShapeError::NanForbidden);
+        assert_eq!(shape.to_string(), "cannot score row: NaN is forbidden for this feature");
+        let unsupported = Error::from(UnsupportedError::Loss);
+        assert_eq!(unsupported.to_string(), "unsupported model: unsupported loss function");
+        for error in [io, shape, unsupported] {
+            assert!(std::error::Error::source(&error).is_some(), "{error} has no source");
+        }
     }
 }

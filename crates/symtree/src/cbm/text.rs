@@ -570,3 +570,115 @@ fn read_u64(bytes: &[u8]) -> Result<u64, FormatError> {
     let array: [u8; 8] = bytes.try_into().map_err(|_error| FormatError::Truncated)?;
     Ok(u64::from_le_bytes(array))
 }
+
+#[cfg(test)]
+mod tests {
+    #![expect(clippy::expect_used, reason = "in tests a panic is a failed test")]
+
+    use super::{Cursor, PART_ID, read, read_tokenizer};
+    use crate::error::{Error, FormatError, UnsupportedError};
+    use crate::text::Guid;
+
+    /// One `TokenizerV1` component: magic, zero guid, options, no token types.
+    #[derive(Clone, Copy)]
+    struct Options {
+        lowercasing: u8,
+        lemmatizing: u8,
+        policy: u32,
+        separator: u32,
+        delimiter: &'static str,
+    }
+
+    const DEFAULT: Options =
+        Options { lowercasing: 0, lemmatizing: 0, policy: 0, separator: 0, delimiter: "," };
+
+    fn tokenizer(options: Options) -> Vec<u8> {
+        let mut bytes = b"TokenizerV1\0\0\0\0\0".to_vec();
+        bytes.extend_from_slice(&[0_u8; 16]);
+        bytes.push(options.lowercasing);
+        bytes.push(options.lemmatizing);
+        bytes.extend_from_slice(&options.policy.to_le_bytes());
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        bytes.extend_from_slice(&options.separator.to_le_bytes());
+        let length = u32::try_from(options.delimiter.len()).expect("delimiter fits u32");
+        bytes.extend_from_slice(&length.to_le_bytes());
+        bytes.extend_from_slice(options.delimiter.as_bytes());
+        bytes.push(0);
+        bytes.push(0);
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn a_part_with_the_wrong_identifier_is_unsupported() {
+        assert!(matches!(
+            read(&[0_u8; 16]),
+            Err(Error::Unsupported(UnsupportedError::TextProcessing))
+        ));
+    }
+
+    #[test]
+    fn a_part_that_ends_before_its_header_is_a_format_error() {
+        assert!(matches!(read(&[]), Err(Error::Format(FormatError::Truncated))));
+        let mut bytes = PART_ID.to_vec();
+        bytes.extend_from_slice(&1_u64.to_le_bytes());
+        assert!(matches!(read(&bytes), Err(Error::Format(FormatError::Truncated))));
+    }
+
+    #[test]
+    fn a_header_length_beyond_the_part_is_rejected() {
+        let mut bytes = PART_ID.to_vec();
+        bytes.extend_from_slice(&1_000_u64.to_le_bytes());
+        assert!(matches!(read(&bytes), Err(Error::Format(FormatError::LimitExceeded))));
+    }
+
+    #[test]
+    fn a_tokenizer_with_the_wrong_magic_is_rejected() {
+        assert!(matches!(
+            read_tokenizer(&mut Cursor::new(b"NotATokenizer!!!")),
+            Err(Error::Format(FormatError::UnexpectedType))
+        ));
+        assert!(matches!(
+            read_tokenizer(&mut Cursor::new(b"TokenizerV1\0\0\0\0\x01")),
+            Err(Error::Format(FormatError::UnexpectedType))
+        ));
+    }
+
+    #[test]
+    fn unsupported_tokenizer_variants_are_typed_errors() {
+        let lemmatizing = tokenizer(Options { lemmatizing: 1, ..DEFAULT });
+        assert!(matches!(
+            read_tokenizer(&mut Cursor::new(&lemmatizing)),
+            Err(Error::Unsupported(UnsupportedError::TextProcessing))
+        ));
+        let policy = tokenizer(Options { policy: 9, ..DEFAULT });
+        assert!(matches!(
+            read_tokenizer(&mut Cursor::new(&policy)),
+            Err(Error::Unsupported(UnsupportedError::TextProcessing))
+        ));
+        let separator = tokenizer(Options { separator: 1, ..DEFAULT });
+        assert!(matches!(
+            read_tokenizer(&mut Cursor::new(&separator)),
+            Err(Error::Unsupported(UnsupportedError::TextProcessing))
+        ));
+        let empty = tokenizer(Options { delimiter: "", ..DEFAULT });
+        assert!(matches!(
+            read_tokenizer(&mut Cursor::new(&empty)),
+            Err(Error::Unsupported(UnsupportedError::TextProcessing))
+        ));
+    }
+
+    #[test]
+    fn a_tokenizer_round_trips_its_options() {
+        let bytes = tokenizer(Options { lowercasing: 1, ..DEFAULT });
+        let (guid, tokenizer) =
+            read_tokenizer(&mut Cursor::new(&bytes)).expect("the tokenizer is valid");
+        assert_eq!(guid, Guid::from_bytes(&[0_u8; 16]).expect("the guid is valid"));
+        let mut tokens = Vec::new();
+        tokenizer.tokenize("A,b", &mut tokens);
+        let tokens: Vec<&str> = tokens.iter().map(AsRef::as_ref).collect();
+        assert_eq!(tokens, ["a", "b"]);
+    }
+}

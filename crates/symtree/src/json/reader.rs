@@ -529,8 +529,10 @@ mod tests {
         reason = "test literals are inferred from the API and a panic is a failed test"
     )]
 
-    use super::read;
+    use super::{parse_blob, parse_ctr_data, parse_projection, read};
+    use crate::ctr::{CtrMean, CtrType, CtrValues};
     use crate::error::{Error, FormatError, UnsupportedError};
+    use crate::json::value::parse;
     use crate::loss::Loss;
     use crate::types::FeatureKind;
 
@@ -811,5 +813,176 @@ mod tests {
         let text = MINIMAL
             .replace(r#""model_info": {"params": {"loss_function": {"type": "Logloss"}}},"#, "");
         assert_eq!(model(&text).loss(), Loss::Unknown);
+    }
+
+    #[test]
+    fn model_info_without_params_has_an_unknown_loss() {
+        let text = MINIMAL.replace(
+            r#""model_info": {"params": {"loss_function": {"type": "Logloss"}}}"#,
+            r#""model_info": {}"#,
+        );
+        assert_eq!(model(&text).loss(), Loss::Unknown);
+    }
+
+    #[test]
+    fn the_loss_is_read_from_flat_params() {
+        let text = MINIMAL.replace(
+            r#"{"params": {"loss_function": {"type": "Logloss"}}}"#,
+            r#"{"params": {"flat_params": {"loss_function": "Logloss"}}}"#,
+        );
+        assert_eq!(model(&text).loss(), Loss::Logloss);
+        let unnamed = MINIMAL.replace(
+            r#"{"params": {"loss_function": {"type": "Logloss"}}}"#,
+            r#"{"params": {"flat_params": {}}}"#,
+        );
+        assert_eq!(model(&unnamed).loss(), Loss::Unknown);
+    }
+
+    #[test]
+    fn a_bias_is_a_scalar_or_a_single_element_vector() {
+        let scalar = MINIMAL.replace("[1, [0]]", "[1, 0]");
+        let model = model(&scalar);
+        assert_eq!(model.predict(&[1.0]).expect("row is valid"), 1.0);
+        let broken = MINIMAL.replace("[1, [0]]", r#"[1, "zero"]"#);
+        assert!(matches!(read(&broken), Err(Error::Format(FormatError::UnexpectedType))));
+    }
+
+    #[test]
+    fn a_one_hot_split_must_be_declared_as_one_hot() {
+        let text = CAT.replace("\"OneHotFeature\"", "\"FloatFeature\"");
+        assert!(matches!(read(&text), Err(Error::Unsupported(UnsupportedError::FeatureType))));
+    }
+
+    #[test]
+    fn a_one_hot_split_must_match_the_declared_value() {
+        let text = CAT.replace("\"value\": 605890862", "\"value\": 7");
+        assert!(matches!(read(&text), Err(Error::Format(FormatError::TreeShape))));
+    }
+
+    #[test]
+    fn a_ctr_split_must_be_declared_as_online_ctr() {
+        let text = CTR.replace("\"OnlineCtr\"", "\"FloatFeature\"");
+        assert!(matches!(read(&text), Err(Error::Unsupported(UnsupportedError::FeatureType))));
+    }
+
+    #[test]
+    fn a_ctr_split_must_match_the_table_border() {
+        let text = CTR.replace(
+            r#""border": 0.5, "ctr_target_border_idx": 0"#,
+            r#""border": 0.25, "ctr_target_border_idx": 0"#,
+        );
+        assert!(matches!(read(&text), Err(Error::Format(FormatError::TreeShape))));
+    }
+
+    #[test]
+    fn a_non_finite_leaf_is_rejected() {
+        let text = MINIMAL.replace("[-1.0, 1.0]", "[-1.0, 1e400]");
+        assert!(matches!(read(&text), Err(Error::Format(FormatError::NonFiniteValue))));
+    }
+
+    #[test]
+    fn a_ctr_table_needs_at_least_two_columns() {
+        let text = CTR.replace("\"hash_stride\": 2", "\"hash_stride\": 1");
+        assert!(matches!(read(&text), Err(Error::Format(FormatError::UnexpectedType))));
+    }
+
+    #[test]
+    fn a_counter_blob_needs_two_columns() {
+        let document = parse("[1, 2, 3]").expect("test JSON is valid");
+        let hashes = document.as_array().expect("the value is an array");
+        assert!(matches!(
+            parse_blob(hashes, 3, CtrType::Counter),
+            Err(Error::Format(FormatError::UnexpectedType))
+        ));
+    }
+
+    #[test]
+    fn mean_and_history_blobs_are_decoded() {
+        let mean_document = parse("[0, 4, 2]").expect("test JSON is valid");
+        let mean_hashes = mean_document.as_array().expect("the value is an array");
+        let mean = parse_blob(mean_hashes, 3, CtrType::BinarizedTargetMeanValue)
+            .expect("mean blob is valid");
+        assert_eq!(mean, CtrValues::Mean(vec![CtrMean { sum: 4.0, count: 2 }]));
+
+        let history_document = parse("[1, 2, 3, 4, 5, 6]").expect("test JSON is valid");
+        let history_hashes = history_document.as_array().expect("the value is an array");
+        let history =
+            parse_blob(history_hashes, 3, CtrType::Borders).expect("history blob is valid");
+        assert_eq!(history, CtrValues::History { counts: vec![2, 3, 5, 6], classes: 2 });
+    }
+
+    #[test]
+    fn a_blob_that_does_not_fit_its_stride_is_rejected() {
+        let short_mean = parse("[1, 2]").expect("test JSON is valid");
+        let short_mean = short_mean.as_array().expect("the value is an array");
+        assert!(matches!(
+            parse_blob(short_mean, 3, CtrType::BinarizedTargetMeanValue),
+            Err(Error::Format(FormatError::Truncated))
+        ));
+
+        let narrow_mean = parse("[1, 2, 3, 4]").expect("test JSON is valid");
+        let narrow_mean = narrow_mean.as_array().expect("the value is an array");
+        assert!(matches!(
+            parse_blob(narrow_mean, 2, CtrType::BinarizedTargetMeanValue),
+            Err(Error::Format(FormatError::UnexpectedType))
+        ));
+
+        let short_history = parse("[1, 2]").expect("test JSON is valid");
+        let short_history = short_history.as_array().expect("the value is an array");
+        assert!(matches!(
+            parse_blob(short_history, 3, CtrType::Borders),
+            Err(Error::Format(FormatError::Truncated))
+        ));
+
+        let one_class = parse("[1, 2]").expect("test JSON is valid");
+        let one_class = one_class.as_array().expect("the value is an array");
+        assert!(matches!(
+            parse_blob(one_class, 2, CtrType::Borders),
+            Err(Error::Format(FormatError::UnexpectedType))
+        ));
+    }
+
+    #[test]
+    fn a_projection_reads_one_hot_values_and_rejects_unknown_kinds() {
+        let document = parse(
+            r#"[{"combination_element": "cat_feature_exact_value", "cat_feature_index": 2, "value": 7}]"#,
+        )
+        .expect("test JSON is valid");
+        let elements = document.as_array().expect("the value is an array");
+        let projection = parse_projection(elements, "combination_element").expect("projection");
+        assert_eq!(projection.one_hots, vec![(2, 7)]);
+        assert!(projection.cats.is_empty() && projection.floats.is_empty());
+
+        let unknown =
+            parse(r#"[{"combination_element": "not_a_projection"}]"#).expect("test JSON is valid");
+        let unknown = unknown.as_array().expect("the value is an array");
+        assert!(matches!(
+            parse_projection(unknown, "combination_element"),
+            Err(Error::Format(FormatError::UnexpectedType))
+        ));
+    }
+
+    #[test]
+    fn duplicate_ctr_tables_are_rejected() {
+        let text = r#"{"ctr_data": {
+            "{\"identifier\":[{\"cat_feature_index\":0,\"combination_element\":\"cat_feature_value\"}],\"type\":\"Counter\"}": {"hash_stride": 2, "counter_denominator": 2, "hash_map": ["1", 2]},
+            "{ \"identifier\": [ {\"cat_feature_index\": 0, \"combination_element\": \"cat_feature_value\"} ], \"type\": \"Counter\" }": {"hash_stride": 2, "counter_denominator": 2, "hash_map": ["1", 2]}
+        }}"#;
+        let document = parse(text).expect("test JSON is valid");
+        let root = document.as_object().expect("the value is an object");
+        assert!(matches!(parse_ctr_data(root), Err(Error::Format(FormatError::DuplicateKey))));
+    }
+
+    #[test]
+    fn reads_a_mean_ctr_model() {
+        let text = CTR
+            .replace("Counter", "BinarizedTargetMeanValue")
+            .replace("\"hash_stride\": 2", "\"hash_stride\": 3")
+            .replace("[\"16670418538649264618\", 2]", "[\"16670418538649264618\", 4, 2]");
+        let model = model(&text);
+        let hit = crate::Features::new().cat("a");
+        let miss = crate::Features::new().cat("zzz");
+        assert_eq!(model.predict_features(&hit).expect("row is valid"), 1.0);
+        assert_eq!(model.predict_features(&miss).expect("row is valid"), -1.0);
     }
 }
