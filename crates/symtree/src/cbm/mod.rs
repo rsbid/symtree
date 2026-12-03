@@ -416,7 +416,8 @@ fn read_text_features(buffer: Buffer<'_>, table: Table) -> Result<Vec<TextSpec>,
         if index >= MAX_FEATURES || flat >= MAX_FEATURES {
             return Err(FormatError::LimitExceeded.into());
         }
-        features.push(TextSpec { index, flat });
+        let name = feature_name(buffer, feature, 2_usize)?;
+        features.push(TextSpec { index, flat, name });
     }
     Ok(features)
 }
@@ -448,6 +449,16 @@ fn read_estimated_features(buffer: Buffer<'_>, table: Table) -> Result<Vec<Estim
     Ok(features)
 }
 
+/// Read a feature's `FeatureId` field. CatBoost writes an empty string for an
+/// unnamed feature, which the public map reports as `None`.
+fn feature_name(
+    buffer: Buffer<'_>,
+    table: Table,
+    field: usize,
+) -> Result<Option<String>, FormatError> {
+    Ok(buffer.string(table, field)?.filter(|name| !name.is_empty()).map(str::to_owned))
+}
+
 fn read_float_features(buffer: Buffer<'_>, table: Table) -> Result<Vec<FloatSpec>, Error> {
     let Some(vector) = buffer.vector(table, 5_usize, 4_usize)? else {
         return Ok(Vec::new());
@@ -468,8 +479,9 @@ fn read_float_features(buffer: Buffer<'_>, table: Table) -> Result<Vec<FloatSpec
         }
         let treatment = buffer.u8_field(feature, 5_usize)?.unwrap_or(0_u8);
         let nan_mode = nan_mode(treatment)?;
+        let name = feature_name(buffer, feature, 4_usize)?;
         let borders = read_borders(buffer, feature, 3_usize, &mut total_borders)?;
-        features.push(FloatSpec { index: position, flat, nan_mode, borders });
+        features.push(FloatSpec { index: position, flat, nan_mode, name, borders });
     }
     Ok(features)
 }
@@ -491,7 +503,8 @@ fn read_cat_features(buffer: Buffer<'_>, table: Table) -> Result<Vec<CatSpec>, E
         if position >= MAX_FEATURES || flat >= MAX_FEATURES {
             return Err(FormatError::LimitExceeded.into());
         }
-        features.push(CatSpec { index: position, flat });
+        let name = feature_name(buffer, feature, 2_usize)?;
+        features.push(CatSpec { index: position, flat, name });
     }
     Ok(features)
 }
@@ -788,7 +801,7 @@ mod tests {
 
     use super::flatbuffers::Buffer;
     use super::{
-        check_bias_length, derive_offsets, insert_param, nan_mode, read, read_tables,
+        check_bias_length, derive_offsets, feature_name, insert_param, nan_mode, read, read_tables,
         reject_unsupported_tables,
     };
     use crate::error::{Error, FormatError, UnsupportedError};
@@ -881,6 +894,27 @@ mod tests {
         assert_eq!(model.trees(), 20, "fixture has twenty trees");
         assert_eq!(model.features().len(), 5, "fixture has five features");
         assert_eq!(model.loss(), Loss::Logloss, "fixture loss is Logloss");
+        assert_eq!(model.features().name(0), None, "the fixture has no feature names");
+    }
+
+    #[test]
+    fn reads_a_feature_id_from_a_flatbuffer_table() {
+        // A root table with field 4 holding a `uoffset` to the string "hi".
+        let bytes = [
+            20, 0, 0, 0, // root table at 20
+            14, 0, 8, 0, // vtable: size 14, object size 8
+            0, 0, 0, 0, 0, 0, 0, 0, // fields 0..3 absent
+            4, 0, // field 4 at table + 4
+            0, 0, // padding
+            16, 0, 0, 0, // table soffset: 20 - 16 = 4
+            4, 0, 0, 0, // field 4: string at 24 + 4 = 28
+            2, 0, 0, 0, // string length
+            b'h', b'i', 0, // string and terminator
+        ];
+        let buffer = Buffer::new(&bytes);
+        let root = buffer.root().expect("root is valid");
+        assert_eq!(feature_name(buffer, root, 4).expect("name is readable").as_deref(), Some("hi"));
+        assert_eq!(feature_name(buffer, root, 0).expect("field is absent"), None);
     }
 
     #[test]

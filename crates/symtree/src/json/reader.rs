@@ -87,6 +87,7 @@ fn parse_float_features(entries: &[Value]) -> Result<Vec<FloatSpec>, Error> {
         }
         let treatment = required_field(object, "nan_value_treatment")?.as_str()?;
         let mode = parse_nan_mode(treatment)?;
+        let name = parse_feature_name(object)?;
         let borders = required_field(object, "borders")?.as_array()?;
         total_borders =
             total_borders.checked_add(borders.len()).ok_or(FormatError::LimitExceeded)?;
@@ -97,9 +98,17 @@ fn parse_float_features(entries: &[Value]) -> Result<Vec<FloatSpec>, Error> {
         for border in borders {
             parsed.push(Border::new(border.as_f64()?)?);
         }
-        features.push(FloatSpec { index, flat, nan_mode: mode, borders: parsed });
+        features.push(FloatSpec { index, flat, nan_mode: mode, name, borders: parsed });
     }
     Ok(features)
+}
+
+fn parse_feature_name(object: &[(String, Value)]) -> Result<Option<String>, FormatError> {
+    let Some(value) = optional_field(object, "feature_id") else {
+        return Ok(None);
+    };
+    let name = value.as_str()?;
+    if name.is_empty() { Ok(None) } else { Ok(Some(name.to_owned())) }
 }
 
 fn parse_cat_features(entries: &[Value]) -> Result<(Vec<CatSpec>, Vec<OneHotSpec>), Error> {
@@ -116,7 +125,7 @@ fn parse_cat_features(entries: &[Value]) -> Result<(Vec<CatSpec>, Vec<OneHotSpec
         if index >= MAX_FEATURES || flat >= MAX_FEATURES {
             return Err(FormatError::LimitExceeded.into());
         }
-        cats.push(CatSpec { index, flat });
+        cats.push(CatSpec { index, flat, name: parse_feature_name(object)? });
         if let Some(values) = optional_field(object, "values") {
             let values = values.as_array()?;
             total_values =
@@ -575,6 +584,42 @@ mod tests {
         assert_eq!(model.predict(&[0.0]).expect("row is valid"), -1.0);
         assert_eq!(model.predict(&[1.0]).expect("row is valid"), 1.0);
         assert!(model.verdict(&[1.0]).expect("row is valid").probability().is_some());
+    }
+
+    #[test]
+    fn reads_feature_names_from_the_export() {
+        let named = MINIMAL.replace(
+            r#""nan_value_treatment": "AsIs""#,
+            r#""feature_id": "age", "nan_value_treatment": "AsIs""#,
+        );
+        let named_model = model(&named);
+        assert_eq!(named_model.features().name(0), Some("age"));
+        assert_eq!(named_model.features().index_of("age"), Some(0));
+
+        let unnamed = MINIMAL.replace(
+            r#""nan_value_treatment": "AsIs""#,
+            r#""feature_id": "", "nan_value_treatment": "AsIs""#,
+        );
+        assert_eq!(model(&unnamed).features().name(0), None);
+    }
+
+    #[test]
+    fn reads_a_categorical_feature_name() {
+        let named = CAT.replace(
+            r#""feature_index": 0, "flat_feature_index": 0, "values""#,
+            r#""feature_id": "city", "feature_index": 0, "flat_feature_index": 0, "values""#,
+        );
+        let model = model(&named);
+        assert_eq!(model.features().name(0), Some("city"));
+    }
+
+    #[test]
+    fn a_non_string_feature_name_is_rejected() {
+        let broken = MINIMAL.replace(
+            r#""nan_value_treatment": "AsIs""#,
+            r#""feature_id": 7, "nan_value_treatment": "AsIs""#,
+        );
+        assert!(matches!(read(&broken), Err(Error::Format(FormatError::UnexpectedType))));
     }
 
     #[test]

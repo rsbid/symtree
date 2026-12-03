@@ -24,17 +24,21 @@ pub(crate) struct FloatSpec {
     /// Position in the flat input vector.
     pub(crate) flat: usize,
     pub(crate) nan_mode: NanMode,
+    /// The `feature_id` recorded in the model, if it is not empty.
+    pub(crate) name: Option<String>,
     /// Every border of the feature, in model order.
     pub(crate) borders: Vec<Border>,
 }
 
 /// One categorical feature as the reader decoded it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct CatSpec {
     /// Position among categorical features.
     pub(crate) index: usize,
     /// Position in the flat input vector.
     pub(crate) flat: usize,
+    /// The `feature_id` recorded in the model, if it is not empty.
+    pub(crate) name: Option<String>,
 }
 
 /// One one-hot feature: the category hashes that make the value `1`.
@@ -46,12 +50,14 @@ pub(crate) struct OneHotSpec {
 }
 
 /// One text feature as the reader decoded it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct TextSpec {
     /// Position among text features; estimated features reference this.
     pub(crate) index: usize,
     /// Position in the flat input vector.
     pub(crate) flat: usize,
+    /// The `feature_id` recorded in the model, if it is not empty.
+    pub(crate) name: Option<String>,
 }
 
 /// One estimated feature: a text calcer output with its split borders.
@@ -255,14 +261,23 @@ fn build_map(
 ) -> Result<FeatureMap, FormatError> {
     let length = float_flats.len().saturating_add(cat_flats.len()).saturating_add(text_flats.len());
     let mut kinds = vec![FeatureKind::Category; length];
+    let mut names: Vec<Option<String>> = vec![None; length];
     for feature in &features.floats {
         let kind = FeatureKind::Float(feature.nan_mode);
         let slot = kinds.get_mut(feature.flat).ok_or(FormatError::MissingField)?;
         *slot = kind;
+        let name = names.get_mut(feature.flat).ok_or(FormatError::MissingField)?;
+        name.clone_from(&feature.name);
+    }
+    for feature in &features.cats {
+        let name = names.get_mut(feature.flat).ok_or(FormatError::MissingField)?;
+        name.clone_from(&feature.name);
     }
     for feature in &features.texts {
         let slot = kinds.get_mut(feature.flat).ok_or(FormatError::MissingField)?;
         *slot = FeatureKind::Text;
+        let name = names.get_mut(feature.flat).ok_or(FormatError::MissingField)?;
+        name.clone_from(&feature.name);
     }
     if float_flats.len() != features.floats.len()
         || cat_flats.len() != features.cats.len()
@@ -270,7 +285,7 @@ fn build_map(
     {
         return Err(FormatError::MissingField);
     }
-    Ok(FeatureMap::new(kinds))
+    FeatureMap::new(kinds, names)
 }
 
 /// CatBoost's `BinFeatures` order: float borders, one-hot values, CTR borders.
@@ -416,13 +431,13 @@ mod tests {
     }
 
     fn float(index: usize, flat: usize) -> FloatSpec {
-        FloatSpec { index, flat, nan_mode: NanMode::Min, borders: vec![border(0.5)] }
+        FloatSpec { index, flat, nan_mode: NanMode::Min, name: None, borders: vec![border(0.5)] }
     }
 
     fn features() -> FeatureSpec {
         FeatureSpec {
             floats: vec![float(0, 0)],
-            cats: vec![CatSpec { index: 0, flat: 1 }],
+            cats: vec![CatSpec { index: 0, flat: 1, name: None }],
             one_hots: vec![OneHotSpec { cat_index: 0, values: vec![7] }],
             ctrs: Vec::new(),
             texts: Vec::new(),

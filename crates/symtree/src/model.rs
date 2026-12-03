@@ -199,15 +199,22 @@ impl Verdict {
     }
 }
 
-/// The flat feature order and the kind of every feature.
+/// The flat feature order, the kind and the name of every feature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeatureMap {
     kinds: Vec<FeatureKind>,
+    names: Vec<Option<String>>,
 }
 
 impl FeatureMap {
-    pub(crate) const fn new(kinds: Vec<FeatureKind>) -> Self {
-        Self { kinds }
+    pub(crate) fn new(
+        kinds: Vec<FeatureKind>,
+        names: Vec<Option<String>>,
+    ) -> Result<Self, FormatError> {
+        if kinds.len() != names.len() {
+            return Err(FormatError::TreeShape);
+        }
+        Ok(Self { kinds, names })
     }
 
     /// Number of features the model expects in a row.
@@ -228,6 +235,51 @@ impl FeatureMap {
         &self.kinds
     }
 
+    /// The name CatBoost recorded for the feature at `index`.
+    ///
+    /// Returns `None` when the model has no name for the feature (CatBoost
+    /// writes an empty `feature_id` when training data had no column names)
+    /// or when `index` is outside the flat feature map.
+    #[must_use]
+    pub fn name(&self, index: usize) -> Option<&str> {
+        self.names.get(index)?.as_deref()
+    }
+
+    /// Per-feature names in flat feature order.
+    ///
+    /// An item is `None` where the model records no name.
+    pub fn names(&self) -> impl Iterator<Item = Option<&str>> + '_ {
+        self.names.iter().map(Option::as_deref)
+    }
+
+    /// The flat index of the first feature named `name`, or `None`.
+    ///
+    /// CatBoost does not require feature names to be unique; when a name is
+    /// repeated, the first feature in flat order wins. An empty name never
+    /// matches, because an empty `feature_id` means "unnamed".
+    #[must_use]
+    pub fn index_of(&self, name: &str) -> Option<usize> {
+        if name.is_empty() {
+            return None;
+        }
+        self.names.iter().position(|candidate| candidate.as_deref() == Some(name))
+    }
+
+    /// Flat indices of every float feature, in flat order.
+    pub fn float_features(&self) -> impl Iterator<Item = usize> + '_ {
+        self.indices_where(|kind| matches!(kind, FeatureKind::Float(_)))
+    }
+
+    /// Flat indices of every categorical feature, in flat order.
+    pub fn categorical_features(&self) -> impl Iterator<Item = usize> + '_ {
+        self.indices_where(|kind| matches!(kind, FeatureKind::Category))
+    }
+
+    /// Flat indices of every text feature, in flat order.
+    pub fn text_features(&self) -> impl Iterator<Item = usize> + '_ {
+        self.indices_where(|kind| matches!(kind, FeatureKind::Text))
+    }
+
     /// Whether the model has at least one categorical feature.
     #[must_use]
     pub fn has_categories(&self) -> bool {
@@ -244,6 +296,17 @@ impl FeatureMap {
     #[must_use]
     pub(crate) fn first_non_float(&self) -> Option<usize> {
         self.kinds.iter().position(|kind| !matches!(kind, FeatureKind::Float(_)))
+    }
+
+    fn indices_where<'map>(
+        &'map self,
+        predicate: impl Fn(FeatureKind) -> bool + 'map,
+    ) -> impl Iterator<Item = usize> + 'map {
+        self.kinds
+            .iter()
+            .enumerate()
+            .filter(move |&(_, kind)| predicate(*kind))
+            .map(|(index, _)| index)
     }
 }
 
@@ -436,14 +499,46 @@ mod tests {
 
     #[test]
     fn feature_map_reports_its_kinds() {
-        let map = FeatureMap::new(vec![FeatureKind::Float(NanMode::Min), FeatureKind::Category]);
+        let map = FeatureMap::new(
+            vec![FeatureKind::Float(NanMode::Min), FeatureKind::Category],
+            vec![None, None],
+        )
+        .expect("the map is consistent");
         assert_eq!(map.len(), 2);
         assert!(!map.is_empty());
         assert!(map.has_categories());
         assert_eq!(map.kinds().len(), 2);
-        let text = FeatureMap::new(vec![FeatureKind::Text]);
+        assert_eq!(map.float_features().collect::<Vec<_>>(), vec![0]);
+        assert_eq!(map.categorical_features().collect::<Vec<_>>(), vec![1]);
+        assert_eq!(map.text_features().collect::<Vec<_>>(), Vec::<usize>::new());
+        let text =
+            FeatureMap::new(vec![FeatureKind::Text], vec![None]).expect("the map is consistent");
         assert!(text.has_text());
         assert_eq!(text.first_non_float(), Some(0));
+    }
+
+    #[test]
+    fn feature_map_reads_names_by_index_and_by_name() {
+        let map = FeatureMap::new(
+            vec![FeatureKind::Float(NanMode::Min), FeatureKind::Category],
+            vec![Some("age".to_owned()), Some("city".to_owned())],
+        )
+        .expect("the map is consistent");
+        assert_eq!(map.name(0), Some("age"));
+        assert_eq!(map.name(1), Some("city"));
+        assert_eq!(map.name(2), None);
+        assert_eq!(map.names().collect::<Vec<_>>(), vec![Some("age"), Some("city")]);
+        assert_eq!(map.index_of("city"), Some(1));
+        assert_eq!(map.index_of("missing"), None);
+        assert_eq!(map.index_of(""), None);
+    }
+
+    #[test]
+    fn feature_map_rejects_mismatched_names() {
+        assert!(matches!(
+            FeatureMap::new(vec![FeatureKind::Category], Vec::new()),
+            Err(FormatError::TreeShape)
+        ));
     }
 
     fn fixture(name: &str) -> Vec<u8> {
@@ -516,7 +611,8 @@ mod tests {
         let tree = ObliviousTree::new(vec![split()], vec![1.0, 2.0]).expect("tree is valid");
         let parts = ModelParts {
             trees: vec![tree],
-            features: FeatureMap::new(vec![FeatureKind::Float(NanMode::Min)]),
+            features: FeatureMap::new(vec![FeatureKind::Float(NanMode::Min)], vec![None])
+                .expect("the map is consistent"),
             scale_and_bias: ScaleAndBias::new(1.0, 0.0).expect("scale is finite"),
             loss: Loss::Logloss,
             ctr_features: Vec::new(),

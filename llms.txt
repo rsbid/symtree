@@ -29,7 +29,9 @@ fn main() -> Result<(), symtree::Error> {
 ```
 
 Features are in the model's flat feature order. `model.features().len()` is the expected row
-length. `model.verdict(&features)?.probability()` is `Some` only for classification losses.
+length. `model.features()` also exposes the names CatBoost recorded (`name`, `names`, `index_of`)
+and the flat indices of each kind (`float_features`, `categorical_features`, `text_features`).
+`model.verdict(&features)?.probability()` is `Some` only for classification losses.
 
 For a model with categorical features, build a `Features` row instead; the category is hashed once
 when it is pushed:

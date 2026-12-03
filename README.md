@@ -56,6 +56,8 @@ possible": a wrong number is worse than a clear refusal.
 | Load from memory | `Model::from_bytes(&bytes)?` |
 | Load JSON text you already hold | `Model::from_json(&text)?` |
 | Check the expected feature count | `model.features().len()` |
+| Read feature names or find a feature by name | `model.features().name(index)`, `.index_of("name")` |
+| List float, categorical or text feature indices | `.float_features()`, `.categorical_features()`, `.text_features()` |
 | Score a model with categorical or text features | `model.predict_features(&row)?` |
 | Score many mixed rows | `model.predict_many_features(&rows)?` |
 

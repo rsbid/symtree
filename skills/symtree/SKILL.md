@@ -24,7 +24,10 @@ fn main() -> Result<(), symtree::Error> {
 ## Rules
 
 - Pass features in the **model's flat feature order**, not the training frame's order. Check once
-  with `model.features().len()`.
+  with `model.features().len()`. `model.features()` also reports names (`name(index)`,
+  `index_of("col")`) and flat indices by kind (`float_features`, `categorical_features`,
+  `text_features`). Names are optional: CatBoost stores them only when training data had named
+  columns, so an empty `feature_id` is `None`.
 - Both the canonical `.cbm` container and the JSON export (`catboost export-model --format json`)
   are read into the same model. Float, categorical (one-hot and CTR) features are supported; text
   features are read from `.cbm` with a `ByDelimiter` tokenizer, unigram/bigram `Word` dictionaries

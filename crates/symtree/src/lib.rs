@@ -29,7 +29,9 @@
 //! ```
 //!
 //! Features are passed in the model's flat feature order, not the training
-//! frame's column order. `Model::features()` reports the expected length.
+//! frame's column order. `Model::features()` reports the expected length, the
+//! kind of every feature and the names CatBoost recorded; an empty
+//! `feature_id` is reported as no name.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
