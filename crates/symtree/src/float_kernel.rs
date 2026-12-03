@@ -247,8 +247,7 @@ mod tests {
         .expect("tree");
         Model::new(ModelParts {
             trees: vec![tree],
-            features: FeatureMap::new(vec![FeatureKind::Float(nan_mode)], vec![None])
-                .expect("the feature map is consistent"),
+            features: FeatureMap::new(vec![(FeatureKind::Float(nan_mode), None)]),
             scale_and_bias: ScaleAndBias::new(1.0, 0.0).expect("scale"),
             loss: Loss::Rmse,
             ctr_features: Vec::new(),
@@ -306,10 +305,10 @@ mod tests {
             );
             kinds.push(FeatureKind::Float(NanMode::Min));
         }
-        let names = vec![None; kinds.len()];
+        let slots = kinds.into_iter().map(|kind| (kind, None)).collect();
         let model = Model::new(ModelParts {
             trees,
-            features: FeatureMap::new(kinds, names).expect("the feature map is consistent"),
+            features: FeatureMap::new(slots),
             scale_and_bias: ScaleAndBias::new(1.0, 0.0).expect("scale"),
             loss: Loss::Rmse,
             ctr_features: Vec::new(),

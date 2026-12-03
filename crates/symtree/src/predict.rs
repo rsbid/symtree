@@ -333,11 +333,7 @@ mod tests {
         loss: Loss,
     ) -> Model {
         let tree = ObliviousTree::new(splits, leaves).expect("test tree is valid");
-        let features = FeatureMap::new(
-            vec![FeatureKind::Float(mode); feature_count],
-            vec![None; feature_count],
-        )
-        .expect("the feature map is consistent");
+        let features = FeatureMap::new(vec![(FeatureKind::Float(mode), None); feature_count]);
         let scale_and_bias = ScaleAndBias::new(scale, bias).expect("test scale is finite");
         Model::new(ModelParts {
             trees: vec![tree],
@@ -358,10 +354,9 @@ mod tests {
 
     fn categorical(features: Vec<FeatureKind>) -> Model {
         let tree = ObliviousTree::new(vec![], vec![1.0]).expect("tree is valid");
-        let names = vec![None; features.len()];
         Model::new(ModelParts {
             trees: vec![tree],
-            features: FeatureMap::new(features, names).expect("the feature map is consistent"),
+            features: FeatureMap::new(features.into_iter().map(|kind| (kind, None)).collect()),
             scale_and_bias: ScaleAndBias::new(1.0, 0.0).expect("scale is finite"),
             loss: Loss::Logloss,
             ctr_features: Vec::new(),
@@ -459,8 +454,7 @@ mod tests {
         let tree = ObliviousTree::new(vec![], vec![1.0]).expect("tree is valid");
         let model = Model::new(ModelParts {
             trees: vec![tree],
-            features: FeatureMap::new(Vec::new(), Vec::new())
-                .expect("the feature map is consistent"),
+            features: FeatureMap::new(Vec::new()),
             scale_and_bias: ScaleAndBias::new(1.0, 0.0).expect("scale is finite"),
             loss: Loss::Rmse,
             ctr_features: Vec::new(),
@@ -482,8 +476,7 @@ mod tests {
             .expect("empty text model is valid");
         let model = Model::new(ModelParts {
             trees: vec![tree],
-            features: FeatureMap::new(vec![FeatureKind::Text], vec![None])
-                .expect("the feature map is consistent"),
+            features: FeatureMap::new(vec![(FeatureKind::Text, None)]),
             scale_and_bias: ScaleAndBias::new(1.0, 0.0).expect("scale is finite"),
             loss: Loss::Logloss,
             ctr_features: Vec::new(),
@@ -550,8 +543,7 @@ mod tests {
             .expect("tree is valid");
         Model::new(ModelParts {
             trees: vec![tree],
-            features: FeatureMap::new(vec![FeatureKind::Category], vec![None])
-                .expect("the feature map is consistent"),
+            features: FeatureMap::new(vec![(FeatureKind::Category, None)]),
             scale_and_bias: ScaleAndBias::new(1.0, 0.0).expect("scale is finite"),
             loss: Loss::Rmse,
             ctr_features: vec![ctr],

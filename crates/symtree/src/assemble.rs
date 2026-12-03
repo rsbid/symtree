@@ -260,24 +260,18 @@ fn build_map(
     text_flats: &[usize],
 ) -> Result<FeatureMap, FormatError> {
     let length = float_flats.len().saturating_add(cat_flats.len()).saturating_add(text_flats.len());
-    let mut kinds = vec![FeatureKind::Category; length];
-    let mut names: Vec<Option<String>> = vec![None; length];
+    let mut slots: Vec<(FeatureKind, Option<String>)> = vec![(FeatureKind::Category, None); length];
     for feature in &features.floats {
-        let kind = FeatureKind::Float(feature.nan_mode);
-        let slot = kinds.get_mut(feature.flat).ok_or(FormatError::MissingField)?;
-        *slot = kind;
-        let name = names.get_mut(feature.flat).ok_or(FormatError::MissingField)?;
-        name.clone_from(&feature.name);
+        let slot = slots.get_mut(feature.flat).ok_or(FormatError::MissingField)?;
+        *slot = (FeatureKind::Float(feature.nan_mode), feature.name.clone());
     }
     for feature in &features.cats {
-        let name = names.get_mut(feature.flat).ok_or(FormatError::MissingField)?;
-        name.clone_from(&feature.name);
+        let slot = slots.get_mut(feature.flat).ok_or(FormatError::MissingField)?;
+        slot.1.clone_from(&feature.name);
     }
     for feature in &features.texts {
-        let slot = kinds.get_mut(feature.flat).ok_or(FormatError::MissingField)?;
-        *slot = FeatureKind::Text;
-        let name = names.get_mut(feature.flat).ok_or(FormatError::MissingField)?;
-        name.clone_from(&feature.name);
+        let slot = slots.get_mut(feature.flat).ok_or(FormatError::MissingField)?;
+        *slot = (FeatureKind::Text, feature.name.clone());
     }
     if float_flats.len() != features.floats.len()
         || cat_flats.len() != features.cats.len()
@@ -285,7 +279,7 @@ fn build_map(
     {
         return Err(FormatError::MissingField);
     }
-    FeatureMap::new(kinds, names)
+    Ok(FeatureMap::new(slots))
 }
 
 /// CatBoost's `BinFeatures` order: float borders, one-hot values, CTR borders.

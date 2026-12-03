@@ -207,14 +207,11 @@ pub struct FeatureMap {
 }
 
 impl FeatureMap {
-    pub(crate) fn new(
-        kinds: Vec<FeatureKind>,
-        names: Vec<Option<String>>,
-    ) -> Result<Self, FormatError> {
-        if kinds.len() != names.len() {
-            return Err(FormatError::TreeShape);
-        }
-        Ok(Self { kinds, names })
+    /// Build the map from one slot per feature, so the kind list and the name
+    /// list cannot disagree in length.
+    pub(crate) fn new(slots: Vec<(FeatureKind, Option<String>)>) -> Self {
+        let (kinds, names) = slots.into_iter().unzip();
+        Self { kinds, names }
     }
 
     /// Number of features the model expects in a row.
@@ -499,11 +496,10 @@ mod tests {
 
     #[test]
     fn feature_map_reports_its_kinds() {
-        let map = FeatureMap::new(
-            vec![FeatureKind::Float(NanMode::Min), FeatureKind::Category],
-            vec![None, None],
-        )
-        .expect("the map is consistent");
+        let map = FeatureMap::new(vec![
+            (FeatureKind::Float(NanMode::Min), None),
+            (FeatureKind::Category, None),
+        ]);
         assert_eq!(map.len(), 2);
         assert!(!map.is_empty());
         assert!(map.has_categories());
@@ -511,19 +507,17 @@ mod tests {
         assert_eq!(map.float_features().collect::<Vec<_>>(), vec![0]);
         assert_eq!(map.categorical_features().collect::<Vec<_>>(), vec![1]);
         assert_eq!(map.text_features().collect::<Vec<_>>(), Vec::<usize>::new());
-        let text =
-            FeatureMap::new(vec![FeatureKind::Text], vec![None]).expect("the map is consistent");
+        let text = FeatureMap::new(vec![(FeatureKind::Text, None)]);
         assert!(text.has_text());
         assert_eq!(text.first_non_float(), Some(0));
     }
 
     #[test]
     fn feature_map_reads_names_by_index_and_by_name() {
-        let map = FeatureMap::new(
-            vec![FeatureKind::Float(NanMode::Min), FeatureKind::Category],
-            vec![Some("age".to_owned()), Some("city".to_owned())],
-        )
-        .expect("the map is consistent");
+        let map = FeatureMap::new(vec![
+            (FeatureKind::Float(NanMode::Min), Some("age".to_owned())),
+            (FeatureKind::Category, Some("city".to_owned())),
+        ]);
         assert_eq!(map.name(0), Some("age"));
         assert_eq!(map.name(1), Some("city"));
         assert_eq!(map.name(2), None);
@@ -531,14 +525,6 @@ mod tests {
         assert_eq!(map.index_of("city"), Some(1));
         assert_eq!(map.index_of("missing"), None);
         assert_eq!(map.index_of(""), None);
-    }
-
-    #[test]
-    fn feature_map_rejects_mismatched_names() {
-        assert!(matches!(
-            FeatureMap::new(vec![FeatureKind::Category], Vec::new()),
-            Err(FormatError::TreeShape)
-        ));
     }
 
     fn fixture(name: &str) -> Vec<u8> {
@@ -611,8 +597,7 @@ mod tests {
         let tree = ObliviousTree::new(vec![split()], vec![1.0, 2.0]).expect("tree is valid");
         let parts = ModelParts {
             trees: vec![tree],
-            features: FeatureMap::new(vec![FeatureKind::Float(NanMode::Min)], vec![None])
-                .expect("the map is consistent"),
+            features: FeatureMap::new(vec![(FeatureKind::Float(NanMode::Min), None)]),
             scale_and_bias: ScaleAndBias::new(1.0, 0.0).expect("scale is finite"),
             loss: Loss::Logloss,
             ctr_features: Vec::new(),
