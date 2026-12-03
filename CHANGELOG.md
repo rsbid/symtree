@@ -9,6 +9,14 @@ existing model is a minor release before 1.0, with a `BREAKING CHANGE:` note.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-03
+
+First publish: the library only. The `sym` CLI, the published comparison table and
+`MultiClass`/`MultiClassOneVsAll` ship in `0.2.0`; a multiclass model is rejected with a typed
+error rather than scored as binary. Text models are `.cbm`-only because CatBoost cannot export
+them to JSON. The core has no dependencies, the MSRV is 1.85, and the golden corpus stays in the
+repository instead of the published package.
+
 ### Added
 
 - the CatBoost JSON export reader for float features, `nan_mode`, scalar losses
@@ -50,7 +58,6 @@ existing model is a minor release before 1.0, with a `BREAKING CHANGE:` note.
 - a model with text features is now accepted from `.cbm` and scored through `Features`; unsupported
   tokenizer, dictionary or calcer variants are rejected with `UnsupportedError::TextProcessing`;
 - `ci/check-corpus.sh` hashes `model.json` only for cases whose manifest declares the JSON format;
-
 - `FeatureMap::nan_modes()` is replaced by `FeatureMap::kinds()`, which reports the kind of every
   flat feature; the model still rejects a `NaN` under a `Forbidden` mode;
 - an unknown `nan_mode` treatment is `UnsupportedError::FeatureType` in both readers: CatBoost
