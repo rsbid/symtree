@@ -120,7 +120,9 @@ The corpus exercises `Logloss` and `RMSE`, float-only models, one-hot models, CT
 (`Borders`, `Counter`, `Buckets`, `BinarizedTargetMeanValue`), a model with no float features, a
 model that mixes one-hot and CTR, CTR combinations over two categories and over a category and a
 float split, text models (text-only, text with floats, text with categories, lowercase tokenization)
-and `scale`/`bias`. `CrossEntropy` shares the sigmoid path and the other regression
+and `scale`/`bias`. One case, `named-features`, carries named float, categorical and text features
+so the `.cbm` `FeatureId` field is pinned against a real model. `CrossEntropy` shares the sigmoid
+path and the other regression
 losses share the identity path; each link is covered by a unit test, and a new loss ships with a
 corpus case when the corpus is regenerated.
 

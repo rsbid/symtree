@@ -145,6 +145,7 @@ class Case:
     simple_ctr: tuple[str, ...] = ()
     text_positions: tuple[int, ...] = ()
     text_processing: dict | None = None
+    feature_names: tuple[str, ...] | None = None
     json: bool = True
 
     @property
@@ -338,6 +339,25 @@ CASES = (
         probe_limit=16,
         scale=1.5,
         bias=0.5,
+    ),
+    Case(
+        "named-features",
+        "Logloss",
+        depth=3,
+        iterations=30,
+        features=3,
+        train_rows=800,
+        rows=32,
+        cat_cardinality=(4,),
+        cat_positions=(2,),
+        one_hot_max_size=6,
+        max_ctr_complexity=1,
+        text_positions=(3,),
+        text_processing=word_bow_processing(),
+        feature_names=("age", "income", "city", "review", "score"),
+        probe_limit=8,
+        seed=71,
+        json=False,
     ),
     Case(
         "text-bow",
@@ -568,7 +588,21 @@ def train(case: Case, x_train: np.ndarray, y_train: np.ndarray):
         model = catboost.CatBoostClassifier(**common)
     else:
         model = catboost.CatBoostRegressor(**common)
-    model.fit(x_train, y_train, cat_features=cat_features, text_features=text_features)
+    if case.feature_names is None:
+        model.fit(x_train, y_train, cat_features=cat_features, text_features=text_features)
+    else:
+        assert len(case.feature_names) == case.flat_features, (
+            f"{case.name}: {len(case.feature_names)} names for "
+            f"{case.flat_features} flat features"
+        )
+        train_pool = catboost.Pool(
+            x_train,
+            y_train,
+            cat_features=cat_features,
+            text_features=text_features,
+            feature_names=list(case.feature_names),
+        )
+        model.fit(train_pool)
     model.set_scale_and_bias(case.scale, [case.bias])
     return model
 

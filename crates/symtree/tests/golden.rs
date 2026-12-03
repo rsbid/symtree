@@ -38,6 +38,31 @@ fn golden_corpus_matches_the_reference() {
     }
 }
 
+/// The `named-features` case is the only model whose features carry a
+/// `FeatureId`, so it pins the `.cbm` name field against a real CatBoost file.
+/// JSON names are covered by the reader's unit tests; CatBoost writes a text
+/// model only to `.cbm`, so this case has no JSON export.
+#[test]
+fn feature_names_are_read_from_a_real_container() {
+    let directory = Path::new(support::CORPUS).join("named-features");
+    let model = Model::from_path(directory.join("model.cbm")).expect("named model loads");
+    let expected = ["age", "income", "city", "review", "score"];
+    assert_eq!(model.features().len(), expected.len(), "feature count");
+    for (index, name) in expected.iter().enumerate() {
+        assert_eq!(model.features().name(index), Some(*name), "feature {index}");
+        assert_eq!(model.features().index_of(name), Some(index), "index of {name}");
+    }
+    assert_eq!(model.features().name(expected.len()), None, "past the end");
+    assert_eq!(model.features().index_of("missing"), None);
+    assert_eq!(
+        model.features().float_features().collect::<Vec<_>>(),
+        vec![0, 1, 4],
+        "float features in flat order"
+    );
+    assert_eq!(model.features().categorical_features().collect::<Vec<_>>(), vec![2]);
+    assert_eq!(model.features().text_features().collect::<Vec<_>>(), vec![3]);
+}
+
 fn check_case(directory: &Path) {
     let name = directory
         .file_name()
