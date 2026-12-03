@@ -6,8 +6,9 @@ argument marshalling. It is measured in batch mode only: a per-row Python loop
 measures the interpreter, not the model, and the C API harness already covers
 the per-row native cost.
 
-The output is the same TSV header as `symtree-bench --format tsv`, so the files
-can be concatenated and compared without post-processing.
+Float rows go through a plain numpy array; a model with categorical or text
+features is packed into a `Pool` before the timed region. The output is the same
+TSV header as `symtree-bench --format tsv`, so the files can be concatenated.
 
 Requires `catboost` and `numpy` in the active Python environment.
 """
@@ -35,6 +36,41 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
+def read_text_rows(path: str) -> list[list[str]]:
+    rows: list[list[str]] = []
+    with open(path, encoding="utf-8") as source:
+        for line in source:
+            line = line.rstrip("\n").rstrip("\r")
+            if line:
+                rows.append(line.split("\t"))
+    if not rows:
+        raise SystemExit(f"{path}: no rows")
+    return rows
+
+
+def mixed_matrix(
+    path: str,
+    features: int,
+    cat_indices: list[int],
+    text_indices: list[int],
+) -> np.ndarray:
+    rows = read_text_rows(path)
+    kinds = ["float"] * features
+    for index in cat_indices:
+        kinds[index] = "cat"
+    for index in text_indices:
+        kinds[index] = "text"
+    source = np.empty((len(rows), features), dtype=object)
+    for row_index, fields in enumerate(rows):
+        if len(fields) != features:
+            raise SystemExit(
+                f"{path}:{row_index + 1}: expected {features} features, got {len(fields)}"
+            )
+        for column, (kind, value) in enumerate(zip(kinds, fields)):
+            source[row_index, column] = float(value) if kind == "float" else value
+    return source
+
+
 def percentile(values: list[float], percent: int) -> float:
     ordered = sorted(values)
     rank = max(1, (len(ordered) * percent + 99) // 100)
@@ -44,40 +80,57 @@ def percentile(values: list[float], percent: int) -> float:
 def main() -> int:
     args = parse_args()
     try:
-        from catboost import CatBoost
+        from catboost import CatBoost, Pool
     except ImportError:
         raise SystemExit("catboost is not installed; run `pip install catboost`")
-
-    source = np.loadtxt(args.rows_file, delimiter="\t", dtype=np.float64, ndmin=2)
 
     loads: list[float] = []
     for _ in range(args.reps):
         start = time.perf_counter_ns()
-        model = CatBoost()
-        model.load_model(args.model)
+        loaded = CatBoost()
+        loaded.load_model(args.model)
         loads.append((time.perf_counter_ns() - start) / 1e6)
 
     model = CatBoost()
     model.load_model(args.model)
     features = len(model.feature_names_)
-    if source.shape[1] != features:
-        raise SystemExit(f"{args.rows_file}: expected {features} features, got {source.shape[1]}")
+    cat_indices = list(model.get_cat_feature_indices())
+    text_indices = list(model.get_text_feature_indices())
     trees = int(model.tree_count_)
 
-    rows = source[np.arange(args.rows) % source.shape[0]]
+    if cat_indices or text_indices:
+        source = mixed_matrix(args.rows_file, features, cat_indices, text_indices)
+        data: object = source[np.arange(args.rows) % source.shape[0]]
+        pool = Pool(
+            data,
+            cat_features=cat_indices or None,
+            text_features=text_indices or None,
+        )
+        inputs: object = pool
+    else:
+        source = np.loadtxt(args.rows_file, delimiter="\t", dtype=np.float64, ndmin=2)
+        if source.shape[1] != features:
+            raise SystemExit(f"{args.rows_file}: expected {features} features, got {source.shape[1]}")
+        inputs = source[np.arange(args.rows) % source.shape[0]]
+
     warm_rows = max(1, args.rows * args.warmup // 100)
-    pred = model.predict(rows[:warm_rows], prediction_type="RawFormulaVal", thread_count=1)
+    warm_pool = Pool(
+        data[:warm_rows],
+        cat_features=cat_indices or None,
+        text_features=text_indices or None,
+    ) if cat_indices or text_indices else inputs[:warm_rows]
+
+    pred = model.predict(warm_pool, prediction_type="RawFormulaVal", thread_count=1)
     checksum = float(np.sum(pred, dtype=np.float64))
 
     samples: list[float] = []
     for _ in range(args.reps):
         start = time.perf_counter_ns()
-        pred = model.predict(rows, prediction_type="RawFormulaVal", thread_count=1)
+        pred = model.predict(inputs, prediction_type="RawFormulaVal", thread_count=1)
         samples.append((time.perf_counter_ns() - start) / args.rows)
         checksum += float(np.sum(pred, dtype=np.float64))
 
     per_row_ns = statistics.median(samples)
-    speedup = "nan"
     print(
         "\t".join(
             [
@@ -92,7 +145,7 @@ def main() -> int:
                 "nan",
                 f"{per_row_ns:.1f}",
                 f"{percentile(samples, 99):.1f}",
-                speedup,
+                "nan",
                 f"{1e9 / per_row_ns:.0f}" if per_row_ns > 0 else "nan",
                 "-",
                 "-",

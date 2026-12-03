@@ -1,7 +1,7 @@
 # symtree benchmark
 
-A standalone workspace that measures the core crate on the checked-in float
-corpus. It is not a member of the product graph: the core never depends on the
+A standalone workspace that measures the core crate on the checked-in corpus.
+It is not a member of the product graph: the core never depends on the
 benchmark, and `cargo test --workspace` from the repository root never builds
 it.
 
@@ -33,15 +33,18 @@ Options:
 | `--case NAME` | run only this case; repeatable |
 | `--format table\|tsv` | human table (default) or the comparison format |
 
-Only float-feature cases are benchmarked. Categorical and text cases are
-skipped because the measured entry point is `Model::predict(&[f64])` and the
-flat C API comparison accepts float rows only.
+Float, categorical and text cases are benchmarked. A float-only model is
+scored through `Model::predict(&[f64])`; a model with categorical or text
+features is scored through `Model::predict_features(&Features)`, with the
+category hash and text values prepared before the timed region.
 
 ## What is measured
 
 - **model load**: `Model::from_path` in milliseconds, separate from prediction;
-- **per-row**: a loop of `Model::predict` over the whole batch;
-- **batch**: one `Model::predict_many` over the whole batch;
+- **per-row**: a loop of `Model::predict` or `Model::predict_features` over the
+  whole batch;
+- **batch**: one `Model::predict_many` or `Model::predict_many_features` over
+  the whole batch;
 - **allocation**: allocation events and requested bytes for one single-row call
   and for one batch call;
 - **p99**: computed over the repeated runs, not over individual calls, so the
@@ -49,9 +52,8 @@ flat C API comparison accepts float rows only.
 - **checksum**: the sum of all predictions, printed so the work cannot be
   optimized away.
 
-`speedup = per_row / batch`; a value near 1.0 is expected because
-`predict_many` reuses the same allocation-free kernel per row and allocates
-only the result vector.
+`speedup = per_row / batch`; a value near 1.0 is expected because the batch
+call reuses the same kernel per row and allocates only the result vector.
 
 ## Comparing with CatBoost and FFI
 
@@ -70,7 +72,9 @@ and `CalcModelPredictionFlat` directly. This is the native path that every Rust
 FFI crate wraps: `catboost-sys` exposes these symbols through bindgen, and
 `catboost-rs` / `catboost-rust` / `catboost-portable` add a layer on top.
 Measuring the C API gives the latency floor and separates the cost of the trees
-from the cost of crossing the FFI boundary.
+from the cost of crossing the FFI boundary. The adapter reads flat rows and
+splits them into float, categorical and text arrays using the indices reported
+by the model, so the same corpus covers all cases.
 
 ```bash
 g++ -O3 -std=c++17 -I"$CATBOOST_INCLUDE" ci/bench/reference/capi_bench.cpp \
@@ -99,6 +103,11 @@ It is measured in batch mode with `thread_count=1`; a per-row Python loop would
 measure the interpreter, not the model. Per-row columns are `nan` and
 allocation columns are `-` because neither is measured on that path.
 
+Float rows go through a plain numpy array. Categorical and text rows are packed
+into a `Pool` before the timed region, which excludes `Pool` construction from
+the Python number; `symtree`'s text tokenization is inside `predict_features`.
+The text comparison therefore favours Python, not `symtree`.
+
 ### Fair comparison
 
 - one model file and one row file per case;
@@ -106,6 +115,11 @@ allocation columns are `-` because neither is measured on that path.
 - `thread_count=1` for CatBoost, matching the single-threaded symtree kernel;
 - model load is reported separately and excluded from prediction latency;
 - Python import, process start and model download are outside the timed region;
+- `symtree` hashes a category when `Features::cat` is built, before timing; the
+  C++ adapter passes category strings and CatBoost hashes them inside the timed
+  call. The C++ category per-row number is therefore an upper bound;
+- Python `Pool` is built before the timed region and pre-hashes categories and
+  pre-tokenizes text; its text batch number is a prepared-input lower bound;
 - versions and hardware are recorded with the published numbers.
 
 An implementation that cannot be built on the machine is reported as `-` with

@@ -131,8 +131,9 @@ pub fn help() -> &'static str {
        --format MODE   `table` (default) or `tsv`\n\
        -h, --help      print this help\n\
      \n\
-     Only float-feature models are benchmarked: the flat input path is what a\n\
-     caller passes to `predict`, and it is what the C API comparison accepts.\n"
+     Float, categorical and text rows are read in the model's flat feature\n\
+     order. The timed call is `predict` for float-only models and\n\
+     `predict_features` when a model has categorical or text features.\n"
 }
 
 #[cfg(test)]

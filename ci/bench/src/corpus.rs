@@ -4,14 +4,27 @@
 //! `manifest.toml` that records the training depth. A run repeats the rows to
 //! reach the requested batch size, so a small checked-in fixture can drive a
 //! long measurement.
+//!
+//! Float rows become `&[f64]`; a row with categorical or text features becomes
+//! [`Features`] in the model's flat order. The hash and text parsing happen
+//! before the timed region, exactly as a caller would prepare them.
 
 use std::path::{Path, PathBuf};
 
-use symtree::{FeatureKind, Model};
+use symtree::{FeatureKind, Features, Model};
 
 use crate::cli::Args;
 
-/// One float-only corpus case ready to benchmark.
+/// Rows in the shape the model's prediction call expects.
+#[derive(Debug)]
+pub enum SourceRows {
+    /// A float-only model: each row is `&[f64]`.
+    Float(Vec<Vec<f64>>),
+    /// A model with categorical or text features: each row is [`Features`].
+    Mixed(Vec<Features>),
+}
+
+/// One corpus case ready to benchmark.
 #[derive(Debug)]
 pub struct Case {
     /// Directory name.
@@ -25,15 +38,15 @@ pub struct Case {
     /// Flat feature count reported by the loaded model.
     pub features: usize,
     /// Original rows; repeated by [`materialize`].
-    pub source_rows: Vec<Vec<f64>>,
+    pub source: SourceRows,
 }
 
-/// Finds the float cases under the corpus directory.
+/// Finds every case under the corpus directory.
 ///
 /// # Errors
 ///
 /// Returns an error when the directory cannot be read, a requested case is
-/// missing or non-float, or a model or row file is malformed.
+/// missing, or a model or row file is malformed.
 pub fn discover(args: &Args) -> Result<Vec<Case>, Box<dyn std::error::Error>> {
     let mut model_paths = Vec::new();
     for entry in std::fs::read_dir(&args.corpus)? {
@@ -52,29 +65,18 @@ pub fn discover(args: &Args) -> Result<Vec<Case>, Box<dyn std::error::Error>> {
             continue;
         }
         let model = Model::from_path(&model_path)?;
-        let float_only =
-            model.features().kinds().iter().all(|kind| matches!(kind, FeatureKind::Float(_)));
-        if !float_only {
-            if args.cases.iter().any(|wanted| wanted == &name) {
-                return Err(format!(
-                    "case `{name}` has non-float features; the flat benchmark accepts float rows only"
-                )
-                .into());
-            }
-            eprintln!("skip {name}: non-float features");
-            continue;
-        }
         let directory = model_path
             .parent()
             .ok_or_else(|| format!("{} has no parent directory", model_path.display()))?;
         let rows_path = directory.join("rows.tsv");
+        let kinds = model.features().kinds().to_vec();
         cases.push(Case {
             name,
             model_path: model_path.clone(),
             depth: read_depth(&directory.join("manifest.toml")),
             trees: model.trees(),
-            features: model.features().len(),
-            source_rows: read_rows(&rows_path, model.features().len())?,
+            features: kinds.len(),
+            source: read_rows(&rows_path, &kinds)?,
         });
     }
 
@@ -86,13 +88,13 @@ pub fn discover(args: &Args) -> Result<Vec<Case>, Box<dyn std::error::Error>> {
         }
     }
     if cases.is_empty() {
-        return Err(format!("no float cases under {}", args.corpus.display()).into());
+        return Err(format!("no cases under {}", args.corpus.display()).into());
     }
     Ok(cases)
 }
 
 /// Repeats the source rows until the requested length is reached.
-pub fn materialize(source: &[Vec<f64>], rows: usize) -> Vec<Vec<f64>> {
+pub fn materialize<T: Clone>(source: &[T], rows: usize) -> Vec<T> {
     let mut materialized = Vec::with_capacity(rows);
     for index in 0..rows {
         let source_index = index % source.len();
@@ -123,58 +125,86 @@ fn read_depth(manifest: &Path) -> Option<usize> {
     })
 }
 
-/// Reads a tab-separated float matrix.
+/// Reads a tab-separated matrix in the model's flat feature order.
 ///
 /// # Errors
 ///
-/// Returns an error on an unreadable file, an unparsable field, a row of the
+/// Returns an error on an unreadable file, an unparsable float, a row of the
 /// wrong width or an empty file.
 pub fn read_rows(
     path: &Path,
-    features: usize,
-) -> Result<Vec<Vec<f64>>, Box<dyn std::error::Error>> {
+    kinds: &[FeatureKind],
+) -> Result<SourceRows, Box<dyn std::error::Error>> {
     let text = std::fs::read_to_string(path)?;
-    let mut rows = Vec::new();
+    let float_only = kinds.iter().all(|kind| matches!(kind, FeatureKind::Float(_)));
+    let mut float_rows = Vec::new();
+    let mut mixed_rows = Vec::new();
     for (line_number, line) in text.lines().enumerate() {
-        let line = line.trim();
+        let line = line.strip_suffix('\r').unwrap_or(line);
         if line.is_empty() {
             continue;
         }
-        let row = parse_row(line)
+        let parsed = parse_line(line, kinds)
             .map_err(|error| format!("{}:{}: {error}", path.display(), line_number + 1))?;
-        if row.len() != features {
-            return Err(format!(
-                "{}:{}: expected {features} features, got {}",
-                path.display(),
-                line_number + 1,
-                row.len()
-            )
-            .into());
+        match parsed {
+            ParsedRow::Float(row) => float_rows.push(row),
+            ParsedRow::Mixed(row) => mixed_rows.push(row),
         }
-        rows.push(row);
     }
-    if rows.is_empty() {
+    if float_rows.is_empty() && mixed_rows.is_empty() {
         return Err(format!("{} contains no rows", path.display()).into());
     }
-    Ok(rows)
+    if float_only { Ok(SourceRows::Float(float_rows)) } else { Ok(SourceRows::Mixed(mixed_rows)) }
 }
 
-fn parse_row(line: &str) -> Result<Vec<f64>, String> {
-    line.split('\t')
-        .map(|field| {
-            let field = field.trim();
-            field.parse::<f64>().map_err(|_error| format!("not a float: `{field}`"))
-        })
-        .collect()
+#[derive(Debug)]
+enum ParsedRow {
+    Float(Vec<f64>),
+    Mixed(Features),
+}
+
+fn parse_line(line: &str, kinds: &[FeatureKind]) -> Result<ParsedRow, String> {
+    let fields: Vec<&str> = line.split('\t').collect();
+    if fields.len() != kinds.len() {
+        return Err(format!("expected {} features, got {}", kinds.len(), fields.len()));
+    }
+    if kinds.iter().all(|kind| matches!(kind, FeatureKind::Float(_))) {
+        let row =
+            fields.iter().map(|field| parse_float(field)).collect::<Result<Vec<f64>, String>>()?;
+        return Ok(ParsedRow::Float(row));
+    }
+
+    let mut row = Features::new();
+    for (field, kind) in fields.iter().zip(kinds) {
+        row = match kind {
+            FeatureKind::Float(_) => row.float(parse_float(field)?),
+            FeatureKind::Category => row.cat(field),
+            FeatureKind::Text => row.text(field),
+        };
+    }
+    Ok(ParsedRow::Mixed(row))
+}
+
+fn parse_float(field: &str) -> Result<f64, String> {
+    let field = field.trim();
+    field.parse::<f64>().map_err(|_error| format!("not a float: `{field}`"))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{materialize, parse_row};
+    use super::{ParsedRow, materialize, parse_float, parse_line};
+    use symtree::{FeatureKind, NanMode};
 
     #[test]
     fn a_row_is_tab_separated_floats() {
-        let row = parse_row("1\t-2.5\tNaN").expect("row parses");
+        let kinds = [
+            FeatureKind::Float(NanMode::Min),
+            FeatureKind::Float(NanMode::Min),
+            FeatureKind::Float(NanMode::Min),
+        ];
+        let ParsedRow::Float(row) = parse_line("1\t-2.5\tNaN", &kinds).expect("row parses") else {
+            panic!("a float model must produce a float row");
+        };
         assert_eq!(row.len(), 3);
         assert_eq!(row.first().copied(), Some(1.0));
         assert!(row.get(2).is_some_and(|value| value.is_nan()));
@@ -182,16 +212,34 @@ mod tests {
 
     #[test]
     fn a_bad_field_is_an_error() {
-        let error = parse_row("1\tx").expect_err("not a float");
-        assert!(error.contains('x'));
+        let error = parse_float("1\tx").expect_err("not a float");
+        assert!(error.contains("1\tx"));
+    }
+
+    #[test]
+    fn a_mixed_row_is_built_in_flat_order() {
+        let kinds = [FeatureKind::Float(NanMode::Min), FeatureKind::Category, FeatureKind::Text];
+        let ParsedRow::Mixed(row) =
+            parse_line("1.5\tMoscow\tred apple", &kinds).expect("row parses")
+        else {
+            panic!("a mixed model must produce a Features row");
+        };
+        assert_eq!(row.len(), 3);
+    }
+
+    #[test]
+    fn a_wrong_width_is_an_error() {
+        let kinds = [FeatureKind::Float(NanMode::Min), FeatureKind::Category];
+        let error = parse_line("1.5", &kinds).expect_err("width mismatch");
+        assert!(error.contains("expected 2 features"));
     }
 
     #[test]
     fn materialized_rows_cycle() {
-        let source = vec![vec![1.0], vec![2.0]];
+        let source = vec![1_i32, 2_i32];
         let rows = materialize(&source, 5);
         assert_eq!(rows.len(), 5);
-        assert_eq!(rows.first().and_then(|row| row.first().copied()), Some(1.0));
-        assert_eq!(rows.get(4).and_then(|row| row.first().copied()), Some(1.0));
+        assert_eq!(rows.first().copied(), Some(1));
+        assert_eq!(rows.get(4).copied(), Some(1));
     }
 }

@@ -5,14 +5,18 @@
 // thin layer on top. Measuring the C API directly gives the latency floor and
 // isolates the cost of crossing the FFI boundary from the cost of the trees.
 //
+// The adapter reads flat rows and splits them into float, categorical and text
+// arrays using the indices reported by the model, so the same corpus drives
+// float-only and mixed cases.
+//
 // Build (CATBOOST_INCLUDE must contain c_api.h, CATBOOST_LIB libcatboostmodel):
-//   g++ -O3 -std=c++17 -I"$CATBOOST_INCLUDE" capi_bench.cpp \
+//   g++ -O3 -std=c++17 -I"$CATBOOST_INCLUDE" capi_bench.cpp
 //       -L"$CATBOOST_LIB" -lcatboostmodel -o capi_bench
 //
 // Run:
-//   LD_LIBRARY_PATH="$CATBOOST_LIB" ./capi_bench \
-//       --model ../../corpus/v1/many-trees/model.cbm \
-//       --rows-file ../../corpus/v1/many-trees/rows.tsv \
+//   LD_LIBRARY_PATH="$CATBOOST_LIB" ./capi_bench
+//       --model ../../corpus/v1/many-trees/model.cbm
+//       --rows-file ../../corpus/v1/many-trees/rows.tsv
 //       --case many-trees --rows 100000 --reps 5 --depth 6
 
 #include <algorithm>
@@ -22,6 +26,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <numeric>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -38,6 +43,26 @@ struct Args {
     std::size_t rows = 100000;
     std::size_t reps = 5;
     std::size_t warmup_percent = 10;
+};
+
+struct Indices {
+    std::vector<std::size_t> floats;
+    std::vector<std::size_t> cats;
+    std::vector<std::size_t> texts;
+};
+
+struct Data {
+    std::vector<std::vector<float>> floats;
+    std::vector<std::vector<std::string>> cats;
+    std::vector<std::vector<std::string>> texts;
+};
+
+struct Pointers {
+    std::vector<const float*> floats;
+    std::vector<std::vector<const char*>> cat_storage;
+    std::vector<std::vector<const char*>> text_storage;
+    std::vector<const char**> cats;
+    std::vector<const char**> texts;
 };
 
 [[noreturn]] void fail(const std::string& message) {
@@ -89,32 +114,194 @@ Args parse_args(int argc, char** argv) {
     return args;
 }
 
-std::vector<std::vector<float>> read_rows(const std::string& path, std::size_t features) {
+std::vector<std::vector<std::string>> read_rows(const std::string& path) {
     std::ifstream input(path);
     if (!input) {
         fail("cannot open " + path);
     }
-    std::vector<std::vector<float>> rows;
+    std::vector<std::vector<std::string>> rows;
     std::string line;
     while (std::getline(input, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
         if (line.empty()) {
             continue;
         }
-        std::vector<float> row;
-        std::istringstream fields(line);
+        std::vector<std::string> fields;
+        std::istringstream input_line(line);
         std::string field;
-        while (std::getline(fields, field, '\t')) {
-            row.push_back(std::stof(field));
+        while (std::getline(input_line, field, '\t')) {
+            fields.push_back(field);
         }
-        if (row.size() != features) {
-            fail("row width does not match the model feature count");
-        }
-        rows.push_back(std::move(row));
+        rows.push_back(std::move(fields));
     }
     if (rows.empty()) {
         fail("row file is empty");
     }
+    const std::size_t width = rows.front().size();
+    if (std::any_of(rows.begin(), rows.end(), [width](const auto& row) {
+            return row.size() != width;
+        })) {
+        fail("row widths are not uniform");
+    }
     return rows;
+}
+
+std::vector<std::vector<std::string>> materialize(
+    const std::vector<std::vector<std::string>>& source,
+    std::size_t rows) {
+    std::vector<std::vector<std::string>> repeated;
+    repeated.reserve(rows);
+    for (std::size_t index = 0; index < rows; ++index) {
+        repeated.push_back(source[index % source.size()]);
+    }
+    return repeated;
+}
+
+std::vector<std::size_t> take_indices(std::size_t* raw, std::size_t count) {
+    std::vector<std::size_t> indices;
+    if (count > 0 && raw != nullptr) {
+        indices.assign(raw, raw + count);
+    }
+    std::free(raw);
+    return indices;
+}
+
+void check(bool ok, const char* operation) {
+    if (!ok) {
+        const char* message = GetErrorString();
+        fail(std::string(operation) + " failed: " + (message == nullptr ? "unknown" : message));
+    }
+}
+
+Indices read_indices(ModelCalcerHandle* model) {
+    Indices indices;
+    std::size_t* raw = nullptr;
+    std::size_t count = 0;
+    check(GetFloatFeatureIndices(model, &raw, &count), "GetFloatFeatureIndices");
+    indices.floats = take_indices(raw, count);
+    raw = nullptr;
+    count = 0;
+    check(GetCatFeatureIndices(model, &raw, &count), "GetCatFeatureIndices");
+    indices.cats = take_indices(raw, count);
+    raw = nullptr;
+    count = 0;
+    check(GetTextFeatureIndices(model, &raw, &count), "GetTextFeatureIndices");
+    indices.texts = take_indices(raw, count);
+    return indices;
+}
+
+void check_index(std::size_t index, std::size_t width) {
+    if (index >= width) {
+        fail("model feature index is outside the row width");
+    }
+}
+
+Data split_rows(
+    const std::vector<std::vector<std::string>>& rows,
+    const Indices& indices) {
+    const std::size_t width = rows.front().size();
+    for (const std::size_t index : indices.floats) {
+        check_index(index, width);
+    }
+    for (const std::size_t index : indices.cats) {
+        check_index(index, width);
+    }
+    for (const std::size_t index : indices.texts) {
+        check_index(index, width);
+    }
+
+    Data data;
+    data.floats.reserve(rows.size());
+    data.cats.reserve(rows.size());
+    data.texts.reserve(rows.size());
+    for (const auto& row : rows) {
+        std::vector<float> floats;
+        floats.reserve(indices.floats.size());
+        for (const std::size_t index : indices.floats) {
+            floats.push_back(std::stof(row[index]));
+        }
+        std::vector<std::string> cats;
+        cats.reserve(indices.cats.size());
+        for (const std::size_t index : indices.cats) {
+            cats.push_back(row[index]);
+        }
+        std::vector<std::string> texts;
+        texts.reserve(indices.texts.size());
+        for (const std::size_t index : indices.texts) {
+            texts.push_back(row[index]);
+        }
+        data.floats.push_back(std::move(floats));
+        data.cats.push_back(std::move(cats));
+        data.texts.push_back(std::move(texts));
+    }
+    return data;
+}
+
+Pointers make_pointers(const Data& data) {
+    Pointers pointers;
+    pointers.floats.reserve(data.floats.size());
+    for (const auto& row : data.floats) {
+        pointers.floats.push_back(row.data());
+    }
+    pointers.cat_storage.reserve(data.cats.size());
+    for (const auto& row : data.cats) {
+        std::vector<const char*> values;
+        values.reserve(row.size());
+        for (const auto& value : row) {
+            values.push_back(value.c_str());
+        }
+        pointers.cat_storage.push_back(std::move(values));
+    }
+    pointers.text_storage.reserve(data.texts.size());
+    for (const auto& row : data.texts) {
+        std::vector<const char*> values;
+        values.reserve(row.size());
+        for (const auto& value : row) {
+            values.push_back(value.c_str());
+        }
+        pointers.text_storage.push_back(std::move(values));
+    }
+    pointers.cats.reserve(pointers.cat_storage.size());
+    for (auto& row : pointers.cat_storage) {
+        pointers.cats.push_back(row.data());
+    }
+    pointers.texts.reserve(pointers.text_storage.size());
+    for (auto& row : pointers.text_storage) {
+        pointers.texts.push_back(row.data());
+    }
+    return pointers;
+}
+
+bool call_predict(
+    ModelCalcerHandle* model,
+    std::size_t doc_count,
+    const float** floats,
+    std::size_t float_count,
+    const char*** cats,
+    std::size_t cat_count,
+    const char*** texts,
+    std::size_t text_count,
+    double* result) {
+    if (text_count > 0) {
+        return CalcModelPredictionText(
+            model,
+            doc_count,
+            floats,
+            float_count,
+            cats,
+            cat_count,
+            texts,
+            text_count,
+            result,
+            doc_count);
+    }
+    if (cat_count > 0) {
+        return CalcModelPrediction(
+            model, doc_count, floats, float_count, cats, cat_count, result, doc_count);
+    }
+    return CalcModelPredictionFlat(model, doc_count, floats, float_count, result, doc_count);
 }
 
 double milliseconds(std::chrono::steady_clock::duration duration) {
@@ -137,13 +324,6 @@ double median(const std::vector<double>& values) {
     return percentile(values, 50);
 }
 
-void check(bool ok, const char* operation) {
-    if (!ok) {
-        const char* message = GetErrorString();
-        fail(std::string(operation) + " failed: " + (message == nullptr ? "unknown" : message));
-    }
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -151,7 +331,6 @@ int main(int argc, char** argv) {
 
     std::vector<double> loads;
     std::size_t trees = 0;
-    std::size_t features = 0;
     for (std::size_t repetition = 0; repetition < args.reps; ++repetition) {
         const auto start = std::chrono::steady_clock::now();
         ModelCalcerHandle* handle = ModelCalcerCreate();
@@ -159,21 +338,7 @@ int main(int argc, char** argv) {
         check(LoadFullModelFromFile(handle, args.model.c_str()), "LoadFullModelFromFile");
         loads.push_back(milliseconds(std::chrono::steady_clock::now() - start));
         trees = GetTreeCount(handle);
-        features = GetFloatFeaturesCount(handle);
         ModelCalcerDelete(handle);
-    }
-
-    auto rows = read_rows(args.rows_file, features);
-    if (rows.size() > args.rows) {
-        rows.resize(args.rows);
-    }
-    if (rows.size() < args.rows) {
-        std::vector<std::vector<float>> repeated;
-        repeated.reserve(args.rows);
-        for (std::size_t index = 0; index < args.rows; ++index) {
-            repeated.push_back(rows[index % rows.size()]);
-        }
-        rows = std::move(repeated);
     }
 
     ModelCalcerHandle* model = ModelCalcerCreate();
@@ -181,18 +346,38 @@ int main(int argc, char** argv) {
     check(LoadFullModelFromFile(model, args.model.c_str()), "LoadFullModelFromFile");
     check(SetPredictionType(model, APT_RAW_FORMULA_VAL), "SetPredictionType");
 
-    std::vector<const float*> pointers;
-    pointers.reserve(rows.size());
-    for (const auto& row : rows) {
-        pointers.push_back(row.data());
+    const Indices indices = read_indices(model);
+    if (indices.floats.size() != GetFloatFeaturesCount(model)
+        || indices.cats.size() != GetCatFeaturesCount(model)
+        || indices.texts.size() != GetTextFeaturesCount(model)) {
+        fail("feature index lists do not match the model feature counts");
     }
+
+    const auto source = read_rows(args.rows_file);
+    const auto rows = materialize(source, args.rows);
+    const std::size_t width = rows.front().size();
+    const auto data = split_rows(rows, indices);
+    auto pointers = make_pointers(data);
+    const std::size_t float_count = indices.floats.size();
+    const std::size_t cat_count = indices.cats.size();
+    const std::size_t text_count = indices.texts.size();
+
     double checksum = 0.0;
     const std::size_t warm_rows = std::max<std::size_t>(1, rows.size() * args.warmup_percent / 100);
     std::vector<double> output(rows.size());
     for (int pass = 0; pass < 2; ++pass) {
-        check(CalcModelPredictionFlat(model, warm_rows, pointers.data(), features, output.data(),
-                                      warm_rows),
-              "CalcModelPredictionFlat warmup");
+        check(
+            call_predict(
+                model,
+                warm_rows,
+                pointers.floats.data(),
+                float_count,
+                cat_count > 0 ? pointers.cats.data() : nullptr,
+                cat_count,
+                text_count > 0 ? pointers.texts.data() : nullptr,
+                text_count,
+                output.data()),
+            "CalcModelPrediction warmup");
         checksum += output[0];
     }
 
@@ -201,11 +386,20 @@ int main(int argc, char** argv) {
     for (std::size_t repetition = 0; repetition < args.reps; ++repetition) {
         const auto start = std::chrono::steady_clock::now();
         double local = 0.0;
-        for (const auto& row : rows) {
-            const float* single[1] = {row.data()};
+        for (std::size_t row = 0; row < rows.size(); ++row) {
             double score = 0.0;
-            check(CalcModelPredictionFlat(model, 1, single, features, &score, 1),
-                  "CalcModelPredictionFlat single");
+            check(
+                call_predict(
+                    model,
+                    1,
+                    &pointers.floats[row],
+                    float_count,
+                    cat_count > 0 ? &pointers.cats[row] : nullptr,
+                    cat_count,
+                    text_count > 0 ? &pointers.texts[row] : nullptr,
+                    text_count,
+                    &score),
+                "CalcModelPrediction single");
             local += score;
         }
         per_row.push_back(
@@ -217,9 +411,18 @@ int main(int argc, char** argv) {
     batch.reserve(args.reps);
     for (std::size_t repetition = 0; repetition < args.reps; ++repetition) {
         const auto start = std::chrono::steady_clock::now();
-        check(CalcModelPredictionFlat(model, rows.size(), pointers.data(), features, output.data(),
-                                      output.size()),
-              "CalcModelPredictionFlat batch");
+        check(
+            call_predict(
+                model,
+                rows.size(),
+                pointers.floats.data(),
+                float_count,
+                cat_count > 0 ? pointers.cats.data() : nullptr,
+                cat_count,
+                text_count > 0 ? pointers.texts.data() : nullptr,
+                text_count,
+                output.data()),
+            "CalcModelPrediction batch");
         batch.push_back(
             nanoseconds_per_row(std::chrono::steady_clock::now() - start, rows.size()));
         double local = 0.0;
@@ -238,7 +441,7 @@ int main(int argc, char** argv) {
 
     std::cout << std::fixed << std::setprecision(3)
               << "catboost-cpp\t" << args.case_name << '\t' << args.depth << '\t' << trees << '\t'
-              << features << '\t' << rows.size() << '\t' << median(loads) << '\t' << per_row_ns
+              << width << '\t' << rows.size() << '\t' << median(loads) << '\t' << per_row_ns
               << '\t' << percentile(per_row, 99) << '\t' << batch_ns << '\t'
               << percentile(batch, 99) << '\t' << speedup << '\t' << rows_per_s
               << "\t-\t-\t-\t-\t" << checksum << '\n';
