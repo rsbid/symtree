@@ -7,9 +7,9 @@
 //!
 //! Both the canonical `.cbm` container and the JSON export are read into the
 //! same model. Float, categorical, one-hot and CTR features are supported, and
-//! text features are read from `.cbm` with a `ByDelimiter` tokenizer, a unigram
-//! `Word` dictionary and the `BoW` calcer. CatBoost cannot export a text model
-//! to JSON. Embedding features and multiclass losses are not supported, and a
+//! text features are read from `.cbm` with a `ByDelimiter` tokenizer, `Word`
+//! dictionaries up to five-gram or `Letter` n-gram dictionaries, and the `BoW`,
+//! `NaiveBayes` or `BM25` calcers. CatBoost cannot export a text model to JSON. Embedding features and multiclass losses are not supported, and a
 //! model that is not supported is rejected at load with a typed error rather
 //! than scored approximately. A model with categorical or text features is
 //! scored through [`Features`], which carries the category strings and text

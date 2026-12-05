@@ -157,7 +157,14 @@ pub(crate) fn layout(
     }) {
         return Err(FormatError::DuplicateKey.into());
     }
-    if features.texts.is_empty() != text.is_none() {
+    // CatBoost keeps a declared text feature in the core even when no tree uses
+    // it, and then omits the `text_process_v2` part. That is a valid model: the
+    // feature is still an input slot, it just has no estimator. A part without a
+    // declared feature, or estimated features without a part, is malformed.
+    if features.texts.is_empty() && text.is_some() {
+        return Err(FormatError::MissingField.into());
+    }
+    if text.is_none() && !features.estimated.is_empty() {
         return Err(FormatError::MissingField.into());
     }
     let (float_flats, cat_flats, text_flats) = validate_indices(features)?;
@@ -412,12 +419,13 @@ mod tests {
     )]
 
     use super::{
-        CatSpec, CtrSpec, FeatureSpec, FloatSpec, Layout, OneHotSpec, RawProjection, RawTree,
-        build_trees, layout,
+        CatSpec, CtrSpec, EstimatedSpec, FeatureSpec, FloatSpec, Layout, OneHotSpec, RawProjection,
+        RawTree, TextSpec, build_trees, layout,
     };
     use crate::ctr::{CtrBaseKey, CtrTable, CtrType, CtrValues};
     use crate::error::{FormatError, UnsupportedError};
     use crate::model::{FeatureMap, Split};
+    use crate::text::Guid;
     use crate::types::{Border, FeatureKind, NanMode};
 
     fn border(value: f64) -> Border {
@@ -600,5 +608,31 @@ mod tests {
         assert!(matches!(layout.float_flats.first(), Some(0_usize)));
         assert!(matches!(layout.cat_flats.first(), Some(1_usize)));
         assert!(UnsupportedError::CtrType.to_string().contains("CTR"));
+    }
+
+    #[test]
+    fn an_unused_text_feature_without_a_part_is_a_valid_model() {
+        let mut spec = features();
+        spec.texts.push(TextSpec { index: 0, flat: 2, name: None });
+        let layout: Layout = layout(&spec, Vec::new(), None)
+            .expect("CatBoost omits the part when no tree uses text");
+        assert!(layout.text.is_none());
+        assert!(matches!(layout.features.kinds().get(2), Some(FeatureKind::Text)));
+    }
+
+    #[test]
+    fn an_estimated_text_feature_without_a_part_is_rejected() {
+        let mut spec = features();
+        spec.texts.push(TextSpec { index: 0, flat: 2, name: None });
+        spec.estimated.push(EstimatedSpec {
+            text_index: 0,
+            calcer: Guid::new([0, 0, 0, 0]),
+            local_id: 0,
+            borders: vec![border(0.5)],
+        });
+        assert!(matches!(
+            layout(&spec, Vec::new(), None),
+            Err(crate::Error::Format(FormatError::MissingField))
+        ));
     }
 }

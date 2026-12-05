@@ -39,88 +39,158 @@ ROOT = Path(__file__).resolve().parent.parent
 CORPUS = ROOT / "corpus" / "v1"
 
 
-def word_bow_processing(lowercasing: bool = False, split_by_set: bool = False) -> dict:
-    """The explicit Word + BoW text pipeline used by the M1 text cases."""
+def tokenizer_options(lowercasing: bool = False, split_by_set: bool = False) -> dict:
+    """The explicit `ByDelimiter` tokenizer every text case uses."""
     return {
-        "tokenizers": [
-            {
-                "tokenizer_id": "Space",
-                "separator_type": "ByDelimiter",
-                "delimiter": " ",
-                "lowercasing": "1" if lowercasing else "0",
-                "lemmatizing": "0",
-                "split_by_set": "1" if split_by_set else "0",
-                "skip_empty": "1",
-                "number_process_policy": "LeaveAsIs",
-                "number_token": "🔢",
-                "token_types": ["Word", "Number", "Unknown"],
-                "subtokens_policy": "SingleToken",
-                "languages": [],
-            }
-        ],
-        "dictionaries": [
-            {
-                "dictionary_id": "Word",
-                "token_level_type": "Word",
-                "gram_order": "1",
-                "skip_step": "0",
-                "start_token_id": "0",
-                "end_of_word_token_policy": "Insert",
-                "end_of_sentence_token_policy": "Skip",
-                "occurrence_lower_bound": "1",
-                "max_dictionary_size": "50000",
-            }
-        ],
-        "feature_processing": {
-            "default": [
-                {
-                    "dictionaries_names": ["Word"],
-                    "feature_calcers": ["BoW"],
-                    "tokenizers_names": ["Space"],
-                }
-            ]
-        },
+        "tokenizer_id": "Space",
+        "separator_type": "ByDelimiter",
+        "delimiter": " ",
+        "lowercasing": "1" if lowercasing else "0",
+        "lemmatizing": "0",
+        "split_by_set": "1" if split_by_set else "0",
+        "skip_empty": "1",
+        "number_process_policy": "LeaveAsIs",
+        "number_token": "🔢",
+        "token_types": ["Word", "Number", "Unknown"],
+        "subtokens_policy": "SingleToken",
+        "languages": [],
     }
 
 
-def bigram_nb_processing() -> dict:
+def dictionary_options(
+    dictionary_id: str,
+    token_level_type: str = "Word",
+    gram_order: int = 1,
+    skip_step: int = 0,
+    end_of_word_token_policy: str = "Insert",
+    end_of_sentence_token_policy: str = "Skip",
+) -> dict:
+    """One mmap dictionary configuration, parameterized by gram order and policies."""
+    return {
+        "dictionary_id": dictionary_id,
+        "token_level_type": token_level_type,
+        "gram_order": str(gram_order),
+        "skip_step": str(skip_step),
+        "start_token_id": "0",
+        "end_of_word_token_policy": end_of_word_token_policy,
+        "end_of_sentence_token_policy": end_of_sentence_token_policy,
+        "occurrence_lower_bound": "1",
+        "max_dictionary_size": "50000",
+    }
+
+
+def processing_entry(dictionaries: list[str], calcers: list[str]) -> dict:
+    return {
+        "dictionaries_names": dictionaries,
+        "feature_calcers": calcers,
+        "tokenizers_names": ["Space"],
+    }
+
+
+def text_processing(
+    tokenizer: dict, dictionaries: list[dict], default: list[dict]
+) -> dict:
+    return {
+        "tokenizers": [tokenizer],
+        "dictionaries": dictionaries,
+        "feature_processing": {"default": default},
+    }
+
+
+def dictionary_id_for(token_level_type: str) -> str:
+    return "Letter" if token_level_type == "Letter" else "Word"
+
+
+def word_bow_processing(
+    lowercasing: bool = False,
+    split_by_set: bool = False,
+    *,
+    token_level_type: str = "Word",
+    gram_order: int = 1,
+    skip_step: int = 0,
+    end_of_word_token_policy: str = "Insert",
+    end_of_sentence_token_policy: str = "Skip",
+) -> dict:
+    """A single-dictionary text pipeline with the BoW calcer."""
+    dictionary_id = dictionary_id_for(token_level_type)
+    dictionary = dictionary_options(
+        dictionary_id,
+        token_level_type=token_level_type,
+        gram_order=gram_order,
+        skip_step=skip_step,
+        end_of_word_token_policy=end_of_word_token_policy,
+        end_of_sentence_token_policy=end_of_sentence_token_policy,
+    )
+    return text_processing(
+        tokenizer_options(lowercasing, split_by_set),
+        [dictionary],
+        [processing_entry([dictionary_id], ["BoW"])],
+    )
+
+
+def bigram_nb_processing(
+    *,
+    token_level_type: str = "Word",
+    gram_order: int = 2,
+    skip_step: int = 0,
+    end_of_word_token_policy: str = "Insert",
+    end_of_sentence_token_policy: str = "Skip",
+) -> dict:
     """The BiGram + Word, BoW + NaiveBayes pipeline CatBoost uses by default."""
-    processing = word_bow_processing()
-    word = processing["dictionaries"][0]
-    bigram = dict(word)
-    bigram["dictionary_id"] = "BiGram"
-    bigram["gram_order"] = "2"
-    processing["dictionaries"] = [bigram, word]
-    processing["feature_processing"] = {
-        "default": [
-            {
-                "dictionaries_names": ["BiGram", "Word"],
-                "feature_calcers": ["BoW"],
-                "tokenizers_names": ["Space"],
-            },
-            {
-                "dictionaries_names": ["Word"],
-                "feature_calcers": ["NaiveBayes"],
-                "tokenizers_names": ["Space"],
-            },
-        ]
-    }
-    return processing
+    word = dictionary_options("Word")
+    gram = dictionary_options(
+        "BiGram",
+        token_level_type=token_level_type,
+        gram_order=gram_order,
+        skip_step=skip_step,
+        end_of_word_token_policy=end_of_word_token_policy,
+        end_of_sentence_token_policy=end_of_sentence_token_policy,
+    )
+    return text_processing(
+        tokenizer_options(),
+        [gram, word],
+        [
+            processing_entry(["BiGram", "Word"], ["BoW"]),
+            processing_entry(["Word"], ["NaiveBayes"]),
+        ],
+    )
+
+
+def dictionary_nb_processing(
+    *,
+    token_level_type: str = "Word",
+    gram_order: int = 1,
+    skip_step: int = 0,
+    end_of_word_token_policy: str = "Insert",
+    end_of_sentence_token_policy: str = "Skip",
+) -> dict:
+    """A single-dictionary BoW + NaiveBayes pipeline, for classification cases."""
+    dictionary_id = dictionary_id_for(token_level_type)
+    dictionary = dictionary_options(
+        dictionary_id,
+        token_level_type=token_level_type,
+        gram_order=gram_order,
+        skip_step=skip_step,
+        end_of_word_token_policy=end_of_word_token_policy,
+        end_of_sentence_token_policy=end_of_sentence_token_policy,
+    )
+    return text_processing(
+        tokenizer_options(),
+        [dictionary],
+        [
+            processing_entry([dictionary_id], ["BoW"]),
+            processing_entry([dictionary_id], ["NaiveBayes"]),
+        ],
+    )
 
 
 def bm25_processing() -> dict:
     """A Word + BM25 pipeline."""
-    processing = word_bow_processing()
-    processing["feature_processing"] = {
-        "default": [
-            {
-                "dictionaries_names": ["Word"],
-                "feature_calcers": ["BM25"],
-                "tokenizers_names": ["Space"],
-            }
-        ]
-    }
-    return processing
+    return text_processing(
+        tokenizer_options(),
+        [dictionary_options("Word")],
+        [processing_entry(["Word"], ["BM25"])],
+    )
 
 
 @dataclass(frozen=True)
@@ -145,6 +215,7 @@ class Case:
     simple_ctr: tuple[str, ...] = ()
     text_positions: tuple[int, ...] = ()
     text_processing: dict | None = None
+    text_lengths: tuple[int, ...] = (3, 4, 5)
     feature_names: tuple[str, ...] | None = None
     json: bool = True
 
@@ -447,6 +518,115 @@ CASES = (
         seed=67,
         json=False,
     ),
+    Case(
+        "text-word3-bow",
+        "Logloss",
+        depth=3,
+        iterations=40,
+        features=3,
+        train_rows=600,
+        rows=24,
+        text_positions=(1,),
+        text_processing=word_bow_processing(gram_order=3),
+        probe_limit=8,
+        seed=73,
+        json=False,
+    ),
+    Case(
+        "text-word5-skip-bow",
+        "Logloss",
+        depth=3,
+        iterations=40,
+        features=3,
+        train_rows=800,
+        rows=24,
+        text_positions=(1,),
+        text_processing=word_bow_processing(gram_order=5, skip_step=1),
+        text_lengths=(9, 10, 11),
+        probe_limit=8,
+        seed=79,
+        json=False,
+    ),
+    Case(
+        "text-word2-eos-insert",
+        "Logloss",
+        depth=3,
+        iterations=40,
+        features=3,
+        train_rows=600,
+        rows=24,
+        text_positions=(1,),
+        text_processing=word_bow_processing(
+            gram_order=2, end_of_sentence_token_policy="Insert"
+        ),
+        probe_limit=8,
+        seed=83,
+        json=False,
+    ),
+    Case(
+        "text-letter2-bow",
+        "Logloss",
+        depth=3,
+        iterations=40,
+        features=3,
+        train_rows=600,
+        rows=24,
+        text_positions=(1,),
+        text_processing=word_bow_processing(token_level_type="Letter", gram_order=2),
+        probe_limit=8,
+        seed=89,
+        json=False,
+    ),
+    Case(
+        "text-letter3-eow-bow",
+        "Logloss",
+        depth=3,
+        iterations=40,
+        features=3,
+        train_rows=600,
+        rows=24,
+        text_positions=(1,),
+        text_processing=word_bow_processing(
+            token_level_type="Letter",
+            gram_order=3,
+            end_of_word_token_policy="Insert",
+        ),
+        probe_limit=8,
+        seed=97,
+        json=False,
+    ),
+    Case(
+        "text-letter2-eow-skip",
+        "Logloss",
+        depth=3,
+        iterations=40,
+        features=3,
+        train_rows=600,
+        rows=24,
+        text_positions=(1,),
+        text_processing=word_bow_processing(
+            token_level_type="Letter",
+            gram_order=2,
+            end_of_word_token_policy="Skip",
+        ),
+        probe_limit=8,
+        seed=101,
+        json=False,
+    ),
+    Case(
+        "text-letter2-nb",
+        "Logloss",
+        depth=3,
+        iterations=70,
+        features=3,
+        train_rows=800,
+        rows=24,
+        text_positions=(1,),
+        text_processing=dictionary_nb_processing(token_level_type="Letter", gram_order=2),
+        probe_limit=8,
+        seed=103,
+        json=False,
+    ),
 )
 
 
@@ -479,7 +659,7 @@ def build_texts(case: Case, total: int, lowercasing: bool) -> list[np.ndarray]:
         shift = 3 + feature_index * 5
         documents = []
         for row in range(total):
-            length = 3 + (row % 3)
+            length = case.text_lengths[row % len(case.text_lengths)]
             tokens = [
                 TEXT_WORDS[(row * 7 + token * 3 + shift) % len(TEXT_WORDS)]
                 for token in range(length)

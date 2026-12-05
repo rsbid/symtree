@@ -9,6 +9,21 @@ existing model is a minor release before 1.0, with a `BREAKING CHANGE:` note.
 
 ## [Unreleased]
 
+### Added
+
+- `Word` text dictionaries of order 1 to 5, including the `skip_step` and end-of-sentence
+  policies;
+- `Letter` n-gram dictionaries, including the end-of-word policy;
+- golden text cases `text-word3-bow`, `text-word5-skip-bow`, `text-word2-eos-insert`,
+  `text-letter2-bow`, `text-letter3-eow-bow`, `text-letter2-eow-skip` and `text-letter2-nb`.
+
+### Fixed
+
+- lowercasing now matches CatBoost's per-character Unicode mapping, so `İ`, `Σ` and `ẞ` tokenize
+  like the reference implementation instead of expanding or picking a context-dependent form;
+- a model that declares a text feature but never uses it in a tree now loads even though CatBoost
+  omits the `text_process_v2` part.
+
 ## [0.1.0] - 2026-12-03
 
 First publish: the library only. The `sym` CLI, the published comparison table and

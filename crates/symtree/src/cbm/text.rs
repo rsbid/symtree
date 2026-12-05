@@ -11,8 +11,9 @@ use crate::limits::{
     MAX_CALCER_OUTPUTS, MAX_DICTIONARY_BUCKETS, MAX_TEXT_CALCERS, MAX_TEXT_FEATURES,
 };
 use crate::text::{
-    Bm25, Calcer, DelimiterMode, Dictionary, EmptyTokens, Guid, Lowercasing, NaiveBayes,
-    NumberPolicy, TextModel, Tokenizer, TokenizerOptions,
+    Bm25, Calcer, DelimiterMode, Dictionary, DictionaryPolicies, EmptyTokens, Guid, Lowercasing,
+    MAX_WORD_GRAM_ORDER, MultigramTables, NaiveBayes, NumberPolicy, TextModel, Tokenizer,
+    TokenizerOptions,
 };
 
 const PART_ID: &[u8; 16] = b"text_process_v2\0";
@@ -269,6 +270,47 @@ fn skip_values(cursor: &mut Cursor<'_>, count: u32, limit: usize) -> Result<(), 
     Ok(())
 }
 
+/// How a dictionary is tokenized: whole words or letter n-grams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenLevel {
+    Word,
+    Letter,
+}
+
+/// Whether an end-of-word or end-of-sentence token is appended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Policy {
+    Skip,
+    Insert,
+}
+
+impl Policy {
+    const fn is_insert(self) -> bool {
+        matches!(self, Self::Insert)
+    }
+}
+
+/// The validated metadata of one mmap dictionary.
+#[derive(Debug, Clone, Copy)]
+struct DictionaryOptions {
+    dictionary_size: usize,
+    token_level: TokenLevel,
+    gram_order: usize,
+    skip_step: usize,
+    end_of_sentence: u32,
+    end_of_sentence_policy: Policy,
+    end_of_word_policy: Policy,
+}
+
+impl DictionaryOptions {
+    const fn policies(self) -> DictionaryPolicies {
+        DictionaryPolicies {
+            end_of_sentence: self.end_of_sentence,
+            insert_end_of_sentence: self.end_of_sentence_policy.is_insert(),
+        }
+    }
+}
+
 fn read_dictionary(cursor: &mut Cursor<'_>) -> Result<(Guid, Dictionary), Error> {
     check_magic(cursor.take(16)?, DICTIONARY_MAGIC)?;
     let guid = Guid::from_bytes(cursor.take(16)?)?;
@@ -277,37 +319,41 @@ fn read_dictionary(cursor: &mut Cursor<'_>) -> Result<(Guid, Dictionary), Error>
     let meta_length = cursor.u64()?;
     let meta =
         cursor.take(usize::try_from(meta_length).map_err(|_error| FormatError::LimitExceeded)?)?;
-    let (dictionary_size, gram_order, skip_step, end_of_sentence, insert_end_of_sentence) =
-        read_dictionary_options(meta)?;
+    let options = read_dictionary_options(meta)?;
     let (first, first_seed, first_length) = read_bucket_table(cursor)?;
     let mut expected = 16_u64
         .checked_add(meta_length)
         .and_then(|value| value.checked_add(16))
         .and_then(|value| value.checked_add(first_length))
         .ok_or(FormatError::LimitExceeded)?;
-    let dictionary = match gram_order {
-        1_i32 => {
-            validate_token_ids(&first, dictionary_size)?;
-            Dictionary::new_unigram(first, first_seed, end_of_sentence, insert_end_of_sentence)?
+    let dictionary = match options.token_level {
+        TokenLevel::Letter => {
+            validate_token_ids(&first, options.dictionary_size)?;
+            Dictionary::new_letter(
+                first,
+                first_seed,
+                options.gram_order,
+                options.end_of_word_policy.is_insert(),
+            )?
         }
-        2_i32 => {
+        TokenLevel::Word if options.gram_order == 1 => {
+            validate_token_ids(&first, options.dictionary_size)?;
+            Dictionary::new_unigram(first, first_seed, options.policies())?
+        }
+        TokenLevel::Word => {
             let (grams, gram_seed, gram_length) = read_bucket_table(cursor)?;
             expected = expected
                 .checked_add(16)
                 .and_then(|value| value.checked_add(gram_length))
                 .ok_or(FormatError::LimitExceeded)?;
-            validate_token_ids(&grams, dictionary_size)?;
-            Dictionary::new_bigram(
-                first,
-                first_seed,
-                grams,
-                gram_seed,
-                skip_step,
-                end_of_sentence,
-                insert_end_of_sentence,
+            validate_token_ids(&grams, options.dictionary_size)?;
+            Dictionary::new_multigram(
+                MultigramTables { tokens: first, token_seed: first_seed, grams, gram_seed },
+                options.gram_order,
+                options.skip_step,
+                options.policies(),
             )?
         }
-        _ => return Err(UnsupportedError::TextProcessing.into()),
     };
     if total_length != expected {
         return Err(FormatError::UnexpectedType.into());
@@ -315,34 +361,74 @@ fn read_dictionary(cursor: &mut Cursor<'_>) -> Result<(Guid, Dictionary), Error>
     Ok((guid, dictionary))
 }
 
-fn read_dictionary_options(meta: &[u8]) -> Result<(usize, i32, usize, u32, bool), Error> {
+fn read_dictionary_options(meta: &[u8]) -> Result<DictionaryOptions, Error> {
     let buffer = Buffer::new(meta);
     let root = buffer.root()?;
     let dictionary_size = buffer.i32_field(root, 0)?.unwrap_or(0_i32);
     let dictionary_size =
         usize::try_from(dictionary_size).map_err(|_error| FormatError::UnexpectedType)?;
     let options = buffer.table_field(root, 1)?.ok_or(FormatError::MissingField)?;
-    let token_level = buffer.u8_field(options, 0)?.unwrap_or(0_u8);
+    let token_level = match buffer.u8_field(options, 0)?.unwrap_or(0_u8) {
+        0 => TokenLevel::Word,
+        1 => TokenLevel::Letter,
+        _ => return Err(FormatError::UnexpectedType.into()),
+    };
     let gram_order = buffer.i32_field(options, 1)?.unwrap_or(1_i32);
+    let gram_order = usize::try_from(gram_order).map_err(|_error| FormatError::UnexpectedType)?;
     let skip_step = buffer.i32_field(options, 2)?.unwrap_or(0_i32);
-    if token_level != 0 || !matches!(gram_order, 1_i32 | 2_i32) || skip_step < 0_i32 {
-        return Err(UnsupportedError::TextProcessing.into());
-    }
+    let skip_step = usize::try_from(skip_step).map_err(|_error| FormatError::UnexpectedType)?;
+    validate_dictionary_options(token_level, gram_order, skip_step)?;
+    // The mmap tables store 0-based table indices regardless of `StartTokenId`;
+    // only `UnknownTokenId` and `EndOfSentenceTokenId` carry the shift, and they
+    // are read from the root below. Read the field so a malformed value is still
+    // bounds-checked, but do not apply it.
+    let _start_token_id = buffer.i32_field(options, 3)?.unwrap_or(0_i32);
+    let end_of_word_policy = match buffer.u8_field(options, 4)?.unwrap_or(1_u8) {
+        0 => Policy::Skip,
+        1 => Policy::Insert,
+        _ => return Err(FormatError::UnexpectedType.into()),
+    };
+    let end_of_sentence_policy = match buffer.u8_field(options, 5)?.unwrap_or(0_u8) {
+        0 => Policy::Skip,
+        1 => Policy::Insert,
+        _ => return Err(FormatError::UnexpectedType.into()),
+    };
     let _unknown = buffer.i32_field(root, 2)?.unwrap_or(0_i32);
     let end_of_sentence = buffer.i32_field(root, 3)?.unwrap_or(0_i32);
     let end_of_sentence =
         u32::try_from(end_of_sentence).map_err(|_error| FormatError::UnexpectedType)?;
-    let end_policy = buffer.u8_field(options, 5)?.unwrap_or(0_u8);
-    if end_policy > 1 {
+    Ok(DictionaryOptions {
+        dictionary_size,
+        token_level,
+        gram_order,
+        skip_step,
+        end_of_sentence,
+        end_of_sentence_policy,
+        end_of_word_policy,
+    })
+}
+
+fn validate_dictionary_options(
+    token_level: TokenLevel,
+    gram_order: usize,
+    skip_step: usize,
+) -> Result<(), Error> {
+    if gram_order == 0 {
         return Err(FormatError::UnexpectedType.into());
     }
-    Ok((
-        dictionary_size,
-        gram_order,
-        usize::try_from(skip_step).map_err(|_error| FormatError::UnexpectedType)?,
-        end_of_sentence,
-        end_policy == 1,
-    ))
+    match token_level {
+        TokenLevel::Word => {
+            if gram_order > MAX_WORD_GRAM_ORDER {
+                return Err(UnsupportedError::TextProcessing.into());
+            }
+        }
+        TokenLevel::Letter => {
+            if skip_step != 0 {
+                return Err(FormatError::UnexpectedType.into());
+            }
+        }
+    }
+    Ok(())
 }
 
 type BucketData = (Vec<(u64, u32)>, u64, u64);
@@ -575,9 +661,9 @@ fn read_u64(bytes: &[u8]) -> Result<u64, FormatError> {
 mod tests {
     #![expect(clippy::expect_used, reason = "in tests a panic is a failed test")]
 
-    use super::{Cursor, PART_ID, read, read_tokenizer};
+    use super::{Cursor, PART_ID, TokenLevel, read, read_tokenizer, validate_dictionary_options};
     use crate::error::{Error, FormatError, UnsupportedError};
-    use crate::text::Guid;
+    use crate::text::{Guid, MAX_WORD_GRAM_ORDER};
 
     /// One `TokenizerV1` component: magic, zero guid, options, no token types.
     #[derive(Clone, Copy)]
@@ -667,6 +753,33 @@ mod tests {
         assert!(matches!(
             read_tokenizer(&mut Cursor::new(&empty)),
             Err(Error::Unsupported(UnsupportedError::TextProcessing))
+        ));
+    }
+
+    #[test]
+    fn dictionary_options_accept_word_one_to_five_and_any_letter_order() {
+        assert_eq!(MAX_WORD_GRAM_ORDER, 5);
+        for order in 1..=MAX_WORD_GRAM_ORDER {
+            assert!(
+                matches!(validate_dictionary_options(TokenLevel::Word, order, 0), Ok(())),
+                "word gram order {order} must be accepted"
+            );
+        }
+        assert!(matches!(
+            validate_dictionary_options(TokenLevel::Word, MAX_WORD_GRAM_ORDER + 1, 0),
+            Err(Error::Unsupported(UnsupportedError::TextProcessing))
+        ));
+        assert!(matches!(
+            validate_dictionary_options(TokenLevel::Word, 0, 0),
+            Err(Error::Format(FormatError::UnexpectedType))
+        ));
+        assert!(
+            matches!(validate_dictionary_options(TokenLevel::Letter, 7, 0), Ok(())),
+            "a letter dictionary has no gram-order cap"
+        );
+        assert!(matches!(
+            validate_dictionary_options(TokenLevel::Letter, 2, 1),
+            Err(Error::Format(FormatError::UnexpectedType))
         ));
     }
 

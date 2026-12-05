@@ -35,7 +35,7 @@ predictions on the golden corpus; CatBoost cannot export a text model to JSON, s
 | `Logloss`, `CrossEntropy` | yes |
 | `RMSE`, `MAE`, `Quantile`, `MAPE` | yes |
 | `MultiClass`, `MultiClassOneVsAll` | not yet (the scalar API cannot expose the vector) |
-| Text features (`ByDelimiter`; unigram/bigram `Word`; `BoW`, `NaiveBayes`, `BM25`) | yes, from `.cbm` only |
+| Text features (`ByDelimiter`; `Word` order 1–5, `Letter` n-grams; `BoW`, `NaiveBayes`, `BM25`) | yes, from `.cbm` only |
 | Embedding features | rejected with a typed error |
 | Training, conversion, serving | out of scope |
 
@@ -87,11 +87,11 @@ let row = Features::new().float(0.5).text("red apple");
 let score: f64 = model.predict_features(&row)?;
 ```
 
-Text support is deliberately narrow: `ByDelimiter` tokenization, unigram or bigram `Word`
-dictionaries and the `BoW`, `NaiveBayes` or `BM25` calcers. A model that needs `BySense`,
-lemmatization, an `n`-gram order above two, or a letter/BPE dictionary is rejected at load with
-`UnsupportedError::TextProcessing`. CatBoost writes text models only to `.cbm`; there is no JSON
-export to cross-check.
+Text support covers `ByDelimiter` tokenization; `Word` dictionaries of order 1 to 5, including
+`skip_step` and the end-of-sentence policy; `Letter` n-gram dictionaries with the end-of-word
+policy; and the `BoW`, `NaiveBayes` or `BM25` calcers. A model that needs `BySense`,
+lemmatization or a BPE dictionary is rejected at load with `UnsupportedError::TextProcessing`.
+CatBoost writes text models only to `.cbm`; there is no JSON export to cross-check.
 
 ## Pure Rust, on purpose
 
@@ -119,8 +119,10 @@ changelog, never a test fix: the number a call returns for an existing model is 
 The corpus exercises `Logloss` and `RMSE`, float-only models, one-hot models, CTR models
 (`Borders`, `Counter`, `Buckets`, `BinarizedTargetMeanValue`), a model with no float features, a
 model that mixes one-hot and CTR, CTR combinations over two categories and over a category and a
-float split, text models (text-only, text with floats, text with categories, lowercase tokenization)
-and `scale`/`bias`. One case, `named-features`, carries named float, categorical and text features
+float split, text models (text-only, text with floats, text with categories, lowercase
+tokenization, word n-grams up to order 5 with a skip step, letter n-grams with both end-of-word
+policies, and end-of-sentence insertion) and `scale`/`bias`. One case, `named-features`, carries
+named float, categorical and text features
 so the `.cbm` `FeatureId` field is pinned against a real model. `CrossEntropy` shares the sigmoid
 path and the other regression
 losses share the identity path; each link is covered by a unit test, and a new loss ships with a

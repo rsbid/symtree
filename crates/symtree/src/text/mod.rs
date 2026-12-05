@@ -20,6 +20,12 @@ use crate::limits::{
 use crate::row::Row;
 use crate::types::{FeatureIndex, narrow_to_f32};
 
+/// The largest word n-gram order CatBoost can serialize.
+///
+/// `TMMapDictionary::Load` handles a `Word` dictionary with gram order 1 to 5
+/// and rejects anything above; `Letter` dictionaries have no such cap.
+pub(crate) const MAX_WORD_GRAM_ORDER: usize = 5;
+
 /// One CatBoost GUID: four little-endian words stored inline in `FlatBuffers`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Guid([u32; 4]);
@@ -157,7 +163,7 @@ impl Tokenizer {
         }
         let mut token = Cow::Borrowed(token);
         if self.lowercasing == Lowercasing::On {
-            token = Cow::Owned(token.to_lowercase());
+            token = Cow::Owned(simple_lowercase(token.as_ref()));
         }
         if is_number(&token) {
             match self.number_policy {
@@ -173,6 +179,23 @@ impl Tokenizer {
 /// CatBoost's `IsNumber`: a non-empty string of ASCII digits.
 fn is_number(token: &str) -> bool {
     !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Lowercase one token the way CatBoost does: map every character to the first
+/// character of its Unicode lowercase mapping.
+///
+/// `str::to_lowercase` applies the full mapping, so it expands `İ` into two
+/// characters and picks the final sigma `ς` for a word-final `Σ`. CatBoost
+/// lowercases one `wchar16` at a time, which yields `i` and `σ`; matching it is
+/// part of the dictionary parity contract.
+fn simple_lowercase(token: &str) -> String {
+    let mut lowered = String::with_capacity(token.len());
+    for character in token.chars() {
+        if let Some(lowered_character) = character.to_lowercase().next() {
+            lowered.push(lowered_character);
+        }
+    }
+    lowered
 }
 
 /// One bucket of the CatBoost mmap dictionary.
@@ -205,126 +228,7 @@ impl BucketTable {
     fn lookup(&self, token: &str) -> Option<u32> {
         self.probe(murmur_hash64(token.as_bytes(), self.seed))
     }
-}
 
-/// A unigram or bigram word dictionary.
-#[derive(Debug, Clone)]
-enum DictionaryKind {
-    Unigram(BucketTable),
-    Bigram { tokens: BucketTable, grams: BucketTable, skip_step: usize },
-}
-
-/// A dictionary serialized as one or more open-addressing hash tables.
-#[derive(Debug, Clone)]
-pub(crate) struct Dictionary {
-    kind: DictionaryKind,
-    end_of_sentence: u32,
-    insert_end_of_sentence: bool,
-}
-
-impl Dictionary {
-    pub(crate) fn new_unigram(
-        buckets: Vec<(u64, u32)>,
-        seed: u64,
-        end_of_sentence: u32,
-        insert_end_of_sentence: bool,
-    ) -> Result<Self, Error> {
-        Ok(Self {
-            kind: DictionaryKind::Unigram(BucketTable::new(buckets, seed)?),
-            end_of_sentence,
-            insert_end_of_sentence,
-        })
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "a bigram dictionary needs the two tables, their seeds and the policies"
-    )]
-    pub(crate) fn new_bigram(
-        token_buckets: Vec<(u64, u32)>,
-        token_seed: u64,
-        gram_buckets: Vec<(u64, u32)>,
-        gram_seed: u64,
-        skip_step: usize,
-        end_of_sentence: u32,
-        insert_end_of_sentence: bool,
-    ) -> Result<Self, Error> {
-        Ok(Self {
-            kind: DictionaryKind::Bigram {
-                tokens: BucketTable::new(token_buckets, token_seed)?,
-                grams: BucketTable::new(gram_buckets, gram_seed)?,
-                skip_step,
-            },
-            end_of_sentence,
-            insert_end_of_sentence,
-        })
-    }
-
-    /// Map tokens to token ids. Unknown tokens are skipped, matching
-    /// `TDictionaryProxy::Apply`'s default policy.
-    pub(crate) fn apply(&self, tokens: &[Cow<'_, str>], ids: &mut Vec<u32>) {
-        ids.clear();
-        match &self.kind {
-            DictionaryKind::Unigram(table) => self.apply_unigram(table, tokens, ids),
-            DictionaryKind::Bigram { tokens: token_table, grams, skip_step } => {
-                self.apply_bigram(token_table, grams, *skip_step, tokens, ids);
-            }
-        }
-    }
-
-    fn apply_unigram(&self, table: &BucketTable, tokens: &[Cow<'_, str>], ids: &mut Vec<u32>) {
-        ids.extend(tokens.iter().filter_map(|token| table.lookup(token)));
-        if self.insert_end_of_sentence {
-            ids.push(self.end_of_sentence);
-        }
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the helper keeps the two hash tables and the token buffers explicit"
-    )]
-    fn apply_bigram(
-        &self,
-        token_table: &BucketTable,
-        grams: &BucketTable,
-        skip_step: usize,
-        tokens: &[Cow<'_, str>],
-        ids: &mut Vec<u32>,
-    ) {
-        let mut internal: Vec<u32> =
-            tokens.iter().map(|token| token_table.lookup(token).unwrap_or(u32::MAX)).collect();
-        if self.insert_end_of_sentence {
-            internal.push(token_table.lookup("").unwrap_or(u32::MAX));
-        }
-        let step = skip_step.saturating_add(1);
-        let end = internal.len().saturating_sub(step);
-        for index in 0..end {
-            let Some(first) = internal.get(index).copied() else {
-                return;
-            };
-            let Some(second) = internal.get(index.saturating_add(step)).copied() else {
-                return;
-            };
-            if first == u32::MAX || second == u32::MAX {
-                continue;
-            }
-            let hash = bigram_hash(first, second, grams.seed);
-            if let Some(token_id) = grams.probe(hash) {
-                ids.push(token_id);
-            }
-        }
-    }
-}
-
-fn bigram_hash(first: u32, second: u32, seed: u64) -> u64 {
-    let mut bytes = [0_u8; 8];
-    for (slot, word) in bytes.chunks_exact_mut(4).zip([first, second]) {
-        slot.copy_from_slice(&word.to_le_bytes());
-    }
-    murmur_hash64(&bytes, seed)
-}
-
-impl BucketTable {
     fn probe(&self, hash: u64) -> Option<u32> {
         let mask = self.buckets.len().wrapping_sub(1);
         let mut index = usize::try_from(hash & u64::try_from(mask).ok()?).ok()?;
@@ -340,6 +244,306 @@ impl BucketTable {
         }
         None
     }
+}
+
+/// The end-of-sentence policy of a `Word` dictionary.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DictionaryPolicies {
+    pub(crate) end_of_sentence: u32,
+    pub(crate) insert_end_of_sentence: bool,
+}
+
+/// The two hash tables of a `Word` dictionary with gram order `N >= 2`.
+#[derive(Debug, Clone)]
+pub(crate) struct MultigramTables {
+    pub(crate) tokens: Vec<(u64, u32)>,
+    pub(crate) token_seed: u64,
+    pub(crate) grams: Vec<(u64, u32)>,
+    pub(crate) gram_seed: u64,
+}
+
+/// Buffers reused across the dictionary applications of one row.
+#[derive(Debug, Default)]
+pub(crate) struct DictionaryScratch {
+    internal: Vec<u32>,
+    starts: Vec<usize>,
+    suffix: String,
+}
+
+/// Buffers reused across the digitizers of one row.
+#[derive(Debug, Default)]
+struct RowBuffers<'text> {
+    text: &'text str,
+    tokens: Vec<Cow<'text, str>>,
+    ids: Vec<u32>,
+    scratch: DictionaryScratch,
+}
+
+/// A unigram `Word` dictionary: one table from token to token id.
+#[derive(Debug, Clone)]
+struct Unigram {
+    table: BucketTable,
+    end_of_sentence: u32,
+    insert_end_of_sentence: bool,
+}
+
+impl Unigram {
+    fn apply(&self, tokens: &[Cow<'_, str>], ids: &mut Vec<u32>) {
+        ids.extend(tokens.iter().filter_map(|token| self.table.lookup(token)));
+        if self.insert_end_of_sentence {
+            ids.push(self.end_of_sentence);
+        }
+    }
+}
+
+/// A `Word` dictionary with gram order `N >= 2`: a token table and a gram table.
+#[derive(Debug, Clone)]
+struct Multigram {
+    tokens: BucketTable,
+    grams: BucketTable,
+    gram_order: usize,
+    skip_step: usize,
+    insert_end_of_sentence: bool,
+}
+
+impl Multigram {
+    fn apply(&self, tokens: &[Cow<'_, str>], ids: &mut Vec<u32>, scratch: &mut DictionaryScratch) {
+        scratch.internal.clear();
+        scratch
+            .internal
+            .extend(tokens.iter().map(|token| self.tokens.lookup(token).unwrap_or(u32::MAX)));
+        if self.insert_end_of_sentence {
+            scratch.internal.push(self.tokens.lookup("").unwrap_or(u32::MAX));
+        }
+        let step = self.skip_step.saturating_add(1);
+        let window = GramWindow { step, order: self.gram_order };
+        let span = self.gram_order.saturating_sub(1).saturating_mul(step);
+        let end = scratch.internal.len().saturating_sub(span);
+        let mut key_buffer = [0_u32; MAX_WORD_GRAM_ORDER];
+        for index in 0..end {
+            let Some(key) = gram_key(&scratch.internal, index, window, &mut key_buffer) else {
+                continue;
+            };
+            if let Some(token_id) = self.grams.probe(gram_hash(key, self.grams.seed)) {
+                ids.push(token_id);
+            }
+        }
+    }
+}
+
+/// The stride and length of one word n-gram.
+#[derive(Debug, Clone, Copy)]
+struct GramWindow {
+    step: usize,
+    order: usize,
+}
+
+/// Fill `key` with the `order` internal ids of the gram that starts at
+/// `index`, or return `None` when the gram runs past the tokens or contains an
+/// unknown id.
+fn gram_key<'key>(
+    internal: &[u32],
+    index: usize,
+    window: GramWindow,
+    key: &'key mut [u32; MAX_WORD_GRAM_ORDER],
+) -> Option<&'key [u32]> {
+    for (gram_index, slot) in key.iter_mut().take(window.order).enumerate() {
+        let position = index.checked_add(gram_index.checked_mul(window.step)?)?;
+        let internal = internal.get(position).copied()?;
+        if internal == u32::MAX {
+            return None;
+        }
+        *slot = internal;
+    }
+    key.get(..window.order)
+}
+
+/// A `Letter` dictionary: one table, keyed by letter n-grams.
+#[derive(Debug, Clone)]
+struct Letter {
+    table: BucketTable,
+    gram_order: usize,
+    insert_end_of_word: bool,
+}
+
+impl Letter {
+    fn apply(&self, tokens: &[Cow<'_, str>], ids: &mut Vec<u32>, scratch: &mut DictionaryScratch) {
+        for token in tokens {
+            self.apply_token(token.as_ref(), ids, scratch);
+        }
+    }
+
+    fn apply_token(&self, token: &str, ids: &mut Vec<u32>, scratch: &mut DictionaryScratch) {
+        fill_starts(token, &mut scratch.starts);
+        let letters = scratch.starts.len().saturating_sub(1);
+        if let Some(prefix) = letter_prefix(self.gram_order, token, &scratch.starts) {
+            self.push_lookup(prefix, ids);
+        }
+        let count = letters.saturating_add(1).saturating_sub(self.gram_order);
+        for start_index in 0..count {
+            if let Some(gram) = letter_gram(self.gram_order, start_index, token, &scratch.starts) {
+                self.push_lookup(gram, ids);
+            }
+        }
+        if self.insert_end_of_word {
+            if let Some(suffix) = letter_end_of_word(self.gram_order, token, &scratch.starts) {
+                scratch.suffix.clear();
+                scratch.suffix.push_str(suffix);
+                scratch.suffix.push(' ');
+                self.push_lookup(&scratch.suffix, ids);
+            }
+        }
+    }
+
+    fn push_lookup(&self, gram: &str, ids: &mut Vec<u32>) {
+        if let Some(token_id) = self.table.lookup(gram) {
+            ids.push(token_id);
+        }
+    }
+}
+
+/// Fill `starts` with the byte offset of every character boundary, plus the
+/// token length, matching CatBoost's `GetLetterIndices`.
+fn fill_starts(token: &str, starts: &mut Vec<usize>) {
+    starts.clear();
+    starts.extend(token.char_indices().map(|(index, _character)| index));
+    starts.push(token.len());
+}
+
+/// The start-of-word gram: the first `order - 1` characters.
+fn letter_prefix<'token>(
+    order: usize,
+    token: &'token str,
+    starts: &[usize],
+) -> Option<&'token str> {
+    let letters = starts.len().checked_sub(1)?;
+    if order > letters.saturating_add(1) {
+        return None;
+    }
+    let end = starts.get(order.checked_sub(1)?).copied()?;
+    token.get(..end)
+}
+
+/// The `order`-character gram that begins at `start_index`.
+fn letter_gram<'token>(
+    order: usize,
+    start_index: usize,
+    token: &'token str,
+    starts: &[usize],
+) -> Option<&'token str> {
+    let begin = starts.get(start_index).copied()?;
+    let end = starts.get(start_index.checked_add(order)?).copied()?;
+    token.get(begin..end)
+}
+
+/// The end-of-word gram: the last `order - 1` characters; the caller appends a
+/// space to the returned suffix.
+fn letter_end_of_word<'token>(
+    order: usize,
+    token: &'token str,
+    starts: &[usize],
+) -> Option<&'token str> {
+    let letters = starts.len().checked_sub(1)?;
+    if order > letters.saturating_add(2) {
+        return None;
+    }
+    let last = letters.saturating_add(1).saturating_sub(order);
+    let begin = starts.get(last).copied()?;
+    token.get(begin..)
+}
+
+/// A dictionary serialized as one or more open-addressing hash tables.
+#[derive(Debug, Clone)]
+pub(crate) struct Dictionary {
+    kind: DictionaryKind,
+}
+
+/// The three serialized dictionary layouts this reader understands.
+#[derive(Debug, Clone)]
+enum DictionaryKind {
+    Unigram(Unigram),
+    Multigram(Multigram),
+    Letter(Letter),
+}
+
+impl Dictionary {
+    pub(crate) fn new_unigram(
+        buckets: Vec<(u64, u32)>,
+        seed: u64,
+        policies: DictionaryPolicies,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            kind: DictionaryKind::Unigram(Unigram {
+                table: BucketTable::new(buckets, seed)?,
+                end_of_sentence: policies.end_of_sentence,
+                insert_end_of_sentence: policies.insert_end_of_sentence,
+            }),
+        })
+    }
+
+    pub(crate) fn new_multigram(
+        tables: MultigramTables,
+        gram_order: usize,
+        skip_step: usize,
+        policies: DictionaryPolicies,
+    ) -> Result<Self, Error> {
+        if !(2..=MAX_WORD_GRAM_ORDER).contains(&gram_order) {
+            return Err(FormatError::UnexpectedType.into());
+        }
+        Ok(Self {
+            kind: DictionaryKind::Multigram(Multigram {
+                tokens: BucketTable::new(tables.tokens, tables.token_seed)?,
+                grams: BucketTable::new(tables.grams, tables.gram_seed)?,
+                gram_order,
+                skip_step,
+                insert_end_of_sentence: policies.insert_end_of_sentence,
+            }),
+        })
+    }
+
+    pub(crate) fn new_letter(
+        buckets: Vec<(u64, u32)>,
+        seed: u64,
+        gram_order: usize,
+        insert_end_of_word: bool,
+    ) -> Result<Self, Error> {
+        if gram_order == 0 {
+            return Err(FormatError::UnexpectedType.into());
+        }
+        Ok(Self {
+            kind: DictionaryKind::Letter(Letter {
+                table: BucketTable::new(buckets, seed)?,
+                gram_order,
+                insert_end_of_word,
+            }),
+        })
+    }
+
+    /// Map tokens to token ids. Unknown tokens are skipped, matching
+    /// `TDictionaryProxy::Apply`'s default policy.
+    pub(crate) fn apply(
+        &self,
+        tokens: &[Cow<'_, str>],
+        ids: &mut Vec<u32>,
+        scratch: &mut DictionaryScratch,
+    ) {
+        ids.clear();
+        match &self.kind {
+            DictionaryKind::Unigram(dictionary) => dictionary.apply(tokens, ids),
+            DictionaryKind::Multigram(dictionary) => dictionary.apply(tokens, ids, scratch),
+            DictionaryKind::Letter(dictionary) => dictionary.apply(tokens, ids, scratch),
+        }
+    }
+}
+
+/// Hash a gram key of little-endian `u32` internal ids.
+fn gram_hash(ids: &[u32], seed: u64) -> u64 {
+    let mut bytes = [0_u8; MAX_WORD_GRAM_ORDER * 4];
+    for (chunk, id) in bytes.chunks_exact_mut(4).zip(ids.iter()) {
+        chunk.copy_from_slice(&id.to_le_bytes());
+    }
+    let length = ids.len().min(MAX_WORD_GRAM_ORDER).saturating_mul(4);
+    murmur_hash64(bytes.get(..length).unwrap_or(&[]), seed)
 }
 
 /// The dictionary output for one text value: token ids with their counts, in
@@ -855,40 +1059,33 @@ impl TextModel {
     pub(crate) fn compute(&self, row: &impl Row, output: &mut Vec<f32>) -> Result<(), Error> {
         output.clear();
         output.resize(self.total_outputs(), 0.0_f32);
-        let mut tokens: Vec<Cow<'_, str>> = Vec::new();
-        let mut ids: Vec<u32> = Vec::new();
+        let mut buffers = RowBuffers::default();
         for feature in &self.features {
             if feature.digitizers.is_empty() {
                 continue;
             }
             let index = FeatureIndex::new(feature.flat)?;
-            let text = row.text(index)?;
+            buffers.text = row.text(index)?;
             for digitizer in &feature.digitizers {
-                self.compute_digitizer(digitizer, text, output, &mut tokens, &mut ids)?;
+                self.compute_digitizer(digitizer, output, &mut buffers)?;
             }
         }
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the digitizer needs the token buffers and the shared output slice"
-    )]
     fn compute_digitizer<'text>(
         &'text self,
         digitizer: &Digitizer,
-        text: &'text str,
         output: &mut [f32],
-        tokens: &mut Vec<Cow<'text, str>>,
-        ids: &mut Vec<u32>,
+        buffers: &mut RowBuffers<'text>,
     ) -> Result<(), Error> {
         let tokenizer =
             self.tokenizers.get(digitizer.tokenizer).ok_or(FormatError::MissingField)?;
-        tokenizer.tokenize(text, tokens);
+        tokenizer.tokenize(buffers.text, &mut buffers.tokens);
         let dictionary =
             self.dictionaries.get(digitizer.dictionary).ok_or(FormatError::MissingField)?;
-        dictionary.apply(tokens, ids);
-        let bag = TextBag::new(ids.clone());
+        dictionary.apply(&buffers.tokens, &mut buffers.ids, &mut buffers.scratch);
+        let bag = TextBag::new(buffers.ids.clone());
         for slot in &digitizer.calcers {
             let calcer = self.calcers.get(slot.calcer).ok_or(FormatError::MissingField)?;
             let end = slot
@@ -939,9 +1136,12 @@ pub(crate) fn murmur_hash64(bytes: &[u8], seed: u64) -> u64 {
 mod tests {
     #![expect(clippy::expect_used, reason = "a panic in a test is a failed test")]
 
+    use std::borrow::Cow;
+
     use super::{
-        Calcer, DelimiterMode, Dictionary, EmptyTokens, Guid, Lowercasing, NumberPolicy, TextBag,
-        TextModel, Tokenizer, TokenizerOptions, murmur_hash64,
+        Calcer, DelimiterMode, Dictionary, DictionaryPolicies, DictionaryScratch, EmptyTokens,
+        Guid, Lowercasing, MAX_WORD_GRAM_ORDER, MultigramTables, NumberPolicy, TextBag, TextModel,
+        Tokenizer, TokenizerOptions, gram_hash, murmur_hash64, simple_lowercase,
     };
     use crate::error::{FormatError, UnsupportedError};
 
@@ -955,6 +1155,75 @@ mod tests {
             empty_tokens: EmptyTokens::Skip,
         })
         .expect("tokenizer is valid")
+    }
+
+    fn policies(end_of_sentence: u32, insert_end_of_sentence: bool) -> DictionaryPolicies {
+        DictionaryPolicies { end_of_sentence, insert_end_of_sentence }
+    }
+
+    /// Insert one hashed entry with CatBoost's linear probing.
+    fn insert_bucket(table: &mut [(u64, u32)], hash: u64, token_id: u32, mask: usize) {
+        let mut index = usize::try_from(hash & u64::try_from(mask).expect("mask fits usize"))
+            .expect("index fits usize");
+        while table.get(index).is_some_and(|slot| slot.0 != u64::MAX && slot.0 != hash) {
+            index = (index + 1) & mask;
+        }
+        if let Some(slot) = table.get_mut(index) {
+            *slot = (hash, token_id);
+        }
+    }
+
+    /// Build a CatBoost-style open-addressing table from already-hashed entries.
+    fn bucket_table(entries: &[(u64, u32)]) -> Vec<(u64, u32)> {
+        let size = entries.len().saturating_mul(4).next_power_of_two().max(1);
+        let mask = size.wrapping_sub(1);
+        let mut table = vec![(u64::MAX, 0_u32); size];
+        for (hash, token_id) in entries {
+            insert_bucket(&mut table, *hash, *token_id, mask);
+        }
+        table
+    }
+
+    fn word_table(entries: &[(&str, u32)], seed: u64) -> Vec<(u64, u32)> {
+        let hashes: Vec<(u64, u32)> = entries
+            .iter()
+            .map(|(token, id)| (murmur_hash64(token.as_bytes(), seed), *id))
+            .collect();
+        bucket_table(&hashes)
+    }
+
+    fn gram_table(entries: &[(&[u32], u32)], seed: u64) -> Vec<(u64, u32)> {
+        let hashes: Vec<(u64, u32)> =
+            entries.iter().map(|(gram, id)| (gram_hash(gram, seed), *id)).collect();
+        bucket_table(&hashes)
+    }
+
+    fn multigram(
+        tables: MultigramTables,
+        gram_order: usize,
+        skip_step: usize,
+        policies: DictionaryPolicies,
+    ) -> Dictionary {
+        Dictionary::new_multigram(tables, gram_order, skip_step, policies)
+            .expect("multigram dictionary is valid")
+    }
+
+    fn letter(
+        entries: &[(&str, u32)],
+        seed: u64,
+        gram_order: usize,
+        insert_end_of_word: bool,
+    ) -> Dictionary {
+        Dictionary::new_letter(word_table(entries, seed), seed, gram_order, insert_end_of_word)
+            .expect("letter dictionary is valid")
+    }
+
+    fn ids(dictionary: &Dictionary, tokens: &[&str]) -> Vec<u32> {
+        let tokens: Vec<Cow<'_, str>> = tokens.iter().map(|token| Cow::Borrowed(*token)).collect();
+        let mut ids = Vec::new();
+        let mut scratch = DictionaryScratch::default();
+        dictionary.apply(&tokens, &mut ids, &mut scratch);
+        ids
     }
 
     #[test]
@@ -998,6 +1267,33 @@ mod tests {
     }
 
     #[test]
+    fn simple_lowercase_matches_catboost_per_character_mapping() {
+        assert_eq!(simple_lowercase("İ"), "i");
+        assert_eq!(simple_lowercase("ΣΣ"), "σσ");
+        assert_eq!(simple_lowercase("ΟΔΟΣ"), "οδοσ");
+        assert_eq!(simple_lowercase("ẞ"), "ß");
+        assert_eq!(simple_lowercase("Straße"), "straße");
+        assert_eq!(simple_lowercase("ПРИВЕТ"), "привет");
+        assert_eq!(simple_lowercase("ASCII 123"), "ascii 123");
+    }
+
+    #[test]
+    fn tokenizer_uses_the_catboost_lowercasing() {
+        let tokenizer = Tokenizer::new(TokenizerOptions {
+            lowercasing: Lowercasing::On,
+            number_policy: NumberPolicy::Leave,
+            number_token: "x".to_owned(),
+            delimiter: " ".to_owned(),
+            delimiter_mode: DelimiterMode::Single,
+            empty_tokens: EmptyTokens::Skip,
+        })
+        .expect("tokenizer is valid");
+        let mut tokens = Vec::new();
+        tokenizer.tokenize("İSTANBUL ΟΔΟΣ", &mut tokens);
+        assert_eq!(tokens.as_slice(), ["istanbul", "οδοσ"]);
+    }
+
+    #[test]
     fn murmur_matches_the_reference_vectors() {
         // Reference values are pinned by a separate CatBoost fixture; these
         // two vectors guard the constants and the tail.
@@ -1008,18 +1304,160 @@ mod tests {
 
     #[test]
     fn dictionary_maps_known_tokens_and_skips_unknown() {
-        let dictionary = Dictionary::new_unigram(
-            vec![(murmur_hash64(b"red", 7), 0), (u64::MAX, 0)],
-            7,
-            3,
-            false,
-        )
-        .expect("dictionary is valid");
-        let mut ids = Vec::new();
-        dictionary.apply(&[std::borrow::Cow::Borrowed("red")], &mut ids);
-        assert_eq!(ids, [0]);
-        dictionary.apply(&[std::borrow::Cow::Borrowed("blue")], &mut ids);
-        assert_eq!(ids, Vec::<u32>::new());
+        let dictionary =
+            Dictionary::new_unigram(word_table(&[("red", 0)], 7), 7, policies(3, false))
+                .expect("dictionary is valid");
+        assert_eq!(ids(&dictionary, &["red"]), [0]);
+        assert_eq!(ids(&dictionary, &["blue"]), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn unigram_word_dictionary_inserts_the_end_of_sentence() {
+        let dictionary =
+            Dictionary::new_unigram(word_table(&[("red", 0)], 7), 7, policies(9, true))
+                .expect("dictionary is valid");
+        assert_eq!(ids(&dictionary, &["red"]), [0, 9]);
+        assert_eq!(ids(&dictionary, &["blue"]), [9]);
+    }
+
+    #[test]
+    fn word_trigram_dictionary_emits_every_gram() {
+        let token_seed = 11;
+        let gram_seed = 13;
+        let tables = MultigramTables {
+            tokens: word_table(&[("a", 0), ("b", 1), ("c", 2), ("d", 3)], token_seed),
+            token_seed,
+            grams: gram_table(&[(&[0, 1, 2], 10), (&[1, 2, 3], 11)], gram_seed),
+            gram_seed,
+        };
+        let dictionary = multigram(tables, 3, 0, policies(0, false));
+        assert_eq!(ids(&dictionary, &["a", "b", "c", "d"]), [10, 11]);
+    }
+
+    #[test]
+    fn word_trigram_skip_emits_the_tail() {
+        let token_seed = 17;
+        let gram_seed = 19;
+        let tables = MultigramTables {
+            tokens: word_table(
+                &[("a", 0), ("b", 1), ("c", 2), ("d", 3), ("e", 4), ("f", 5)],
+                token_seed,
+            ),
+            token_seed,
+            grams: gram_table(&[(&[0, 2, 4], 20), (&[1, 3, 5], 21)], gram_seed),
+            gram_seed,
+        };
+        let dictionary = multigram(tables, 3, 1, policies(0, false));
+        assert_eq!(ids(&dictionary, &["a", "b", "c", "d", "e", "f"]), [20, 21]);
+    }
+
+    #[test]
+    fn word_multigram_skips_grams_with_an_unknown_token() {
+        let token_seed = 23;
+        let gram_seed = 29;
+        let tables = MultigramTables {
+            tokens: word_table(&[("a", 0), ("b", 1), ("c", 2), ("d", 3)], token_seed),
+            token_seed,
+            grams: gram_table(&[(&[0, 1, 2], 7)], gram_seed),
+            gram_seed,
+        };
+        let dictionary = multigram(tables, 3, 0, policies(0, false));
+        assert_eq!(ids(&dictionary, &["a", "b", "c", "X", "d"]), [7]);
+    }
+
+    #[test]
+    fn word_multigram_appends_the_end_of_sentence_token() {
+        let token_seed = 31;
+        let gram_seed = 37;
+        let tables = MultigramTables {
+            tokens: word_table(&[("a", 0), ("", 5)], token_seed),
+            token_seed,
+            grams: gram_table(&[(&[0, 5], 42)], gram_seed),
+            gram_seed,
+        };
+        let dictionary = multigram(tables, 2, 0, policies(5, true));
+        assert_eq!(ids(&dictionary, &["a"]), [42]);
+    }
+
+    #[test]
+    fn letter_unigram_emits_the_prefix_and_each_letter() {
+        let dictionary = letter(&[("", 0), ("a", 1), ("b", 2)], 3, 1, false);
+        assert_eq!(ids(&dictionary, &["ab"]), [0, 1, 2]);
+    }
+
+    #[test]
+    fn letter_unigram_with_end_of_word_inserts_a_space_gram() {
+        let dictionary = letter(&[("", 0), ("a", 1), ("b", 2), (" ", 3)], 3, 1, true);
+        assert_eq!(ids(&dictionary, &["ab"]), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn letter_bigram_emits_the_prefix_and_bigrams() {
+        let dictionary = letter(&[("a", 0), ("ab", 1), ("bc", 2)], 3, 2, false);
+        assert_eq!(ids(&dictionary, &["abc"]), [0, 1, 2]);
+    }
+
+    #[test]
+    fn letter_trigram_emits_the_prefix_and_the_trigram() {
+        let dictionary = letter(&[("ab", 0), ("abc", 1)], 3, 3, false);
+        assert_eq!(ids(&dictionary, &["abc"]), [0, 1]);
+    }
+
+    #[test]
+    fn letter_gram_order_above_the_word_length_emits_nothing() {
+        let dictionary = letter(&[("abc", 0)], 3, 7, false);
+        assert_eq!(ids(&dictionary, &["abc"]), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn letter_inserts_the_end_of_word_gram() {
+        let dictionary = letter(&[("a", 0), ("ab", 1), ("bc", 2), ("c ", 3)], 3, 2, true);
+        assert_eq!(ids(&dictionary, &["abc"]), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn letter_end_of_word_skip_omits_the_gram() {
+        let dictionary = letter(&[("a", 0), ("ab", 1), ("bc", 2), ("c ", 3)], 3, 2, false);
+        assert_eq!(ids(&dictionary, &["abc"]), [0, 1, 2]);
+    }
+
+    #[test]
+    fn letter_handles_a_short_word() {
+        let dictionary = letter(&[("a", 0), ("a ", 1)], 3, 2, true);
+        assert_eq!(ids(&dictionary, &["a"]), [0, 1]);
+    }
+
+    #[test]
+    fn letter_handles_cyrillic_words() {
+        let dictionary = letter(&[("а", 0), ("аб", 1)], 3, 2, false);
+        assert_eq!(ids(&dictionary, &["аб"]), [0, 1]);
+    }
+
+    #[test]
+    fn the_word_gram_order_limit_is_five() {
+        assert_eq!(MAX_WORD_GRAM_ORDER, 5);
+    }
+
+    #[test]
+    fn a_multigram_dictionary_rejects_an_order_above_five() {
+        let tables = MultigramTables {
+            tokens: word_table(&[("a", 0)], 1),
+            token_seed: 1,
+            grams: gram_table(&[(&[0, 0], 0)], 2),
+            gram_seed: 2,
+        };
+        assert!(matches!(
+            Dictionary::new_multigram(tables, 6, 0, policies(0, false)),
+            Err(crate::Error::Format(FormatError::UnexpectedType))
+        ));
+    }
+
+    #[test]
+    fn a_letter_dictionary_rejects_gram_order_zero() {
+        assert!(matches!(
+            Dictionary::new_letter(vec![(u64::MAX, 0)], 0, 0, false),
+            Err(crate::Error::Format(FormatError::UnexpectedType))
+        ));
     }
 
     #[test]
@@ -1034,7 +1472,7 @@ mod tests {
     #[test]
     fn a_non_power_of_two_dictionary_is_rejected() {
         assert!(matches!(
-            Dictionary::new_unigram(vec![(u64::MAX, 0); 3], 0, 0, false),
+            Dictionary::new_unigram(vec![(u64::MAX, 0); 3], 0, policies(0, false)),
             Err(crate::Error::Format(FormatError::UnexpectedType))
         ));
     }

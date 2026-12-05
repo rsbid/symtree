@@ -63,6 +63,27 @@ fn feature_names_are_read_from_a_real_container() {
     assert_eq!(model.features().text_features().collect::<Vec<_>>(), vec![3]);
 }
 
+/// A text case must actually carry the `text_process_v2` part.
+///
+/// CatBoost keeps a declared text feature in the core but omits the part when no
+/// tree uses it. Such a model scores as a constant, so the golden would pass
+/// without exercising the tokenizer, dictionary or calcer. The generator keeps
+/// the documents long enough to avoid that; this guard keeps it that way.
+#[test]
+fn every_text_case_carries_the_text_part() {
+    const TEXT_PART: &[u8] = b"text_process_v2\0";
+    for case in support::case_directories() {
+        let cbm = Model::from_path(case.join("model.cbm")).expect("cbm loads");
+        if cbm.features().text_features().next().is_none() {
+            continue;
+        }
+        let name = case.display();
+        let bytes = fs::read(case.join("model.cbm")).expect("model is readable");
+        let has_part = bytes.windows(TEXT_PART.len()).any(|window| window == TEXT_PART);
+        assert!(has_part, "{name}: a text feature is declared but the text part is missing");
+    }
+}
+
 fn check_case(directory: &Path) {
     let name = directory
         .file_name()
