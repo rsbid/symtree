@@ -9,22 +9,7 @@ existing model is a minor release before 1.0, with a `BREAKING CHANGE:` note.
 
 ## [Unreleased]
 
-### Added
-
-- `Word` text dictionaries of order 1 to 5, including the `skip_step` and end-of-sentence
-  policies;
-- `Letter` n-gram dictionaries, including the end-of-word policy;
-- golden text cases `text-word3-bow`, `text-word5-skip-bow`, `text-word2-eos-insert`,
-  `text-letter2-bow`, `text-letter3-eow-bow`, `text-letter2-eow-skip` and `text-letter2-nb`.
-
-### Fixed
-
-- lowercasing now matches CatBoost's per-character Unicode mapping, so `İ`, `Σ` and `ẞ` tokenize
-  like the reference implementation instead of expanding or picking a context-dependent form;
-- a model that declares a text feature but never uses it in a tree now loads even though CatBoost
-  omits the `text_process_v2` part.
-
-## [0.1.0] - 2026-12-03
+## [0.1.0] - 2026-12-10
 
 First publish: the library only. The `sym` CLI, the published comparison table and
 `MultiClass`/`MultiClassOneVsAll` ship in `0.2.0`; a multiclass model is rejected with a typed
@@ -59,12 +44,15 @@ repository instead of the published package.
   reference values from the Python package;
 - golden cases for one-hot, CTR, CTR combinations, a model with no float features, a model that
   mixes one-hot and CTR, and CTR over a regression target;
-- text features from the `.cbm` `text_process_v2` part: `ByDelimiter` tokenization, unigram and
-  bigram `Word` dictionaries, `MurmurHash2` lookup and the `BoW`, `NaiveBayes` and `BM25` calcers;
+- text features from the `.cbm` `text_process_v2` part: `ByDelimiter` tokenization, `Word`
+  dictionaries of order 1 to 5 (including the `skip_step` and end-of-sentence policies), `Letter`
+  n-gram dictionaries (including the end-of-word policy), `MurmurHash2` lookup and the `BoW`,
+  `NaiveBayes` and `BM25` calcers;
 - `Features::text`, `FeatureKind::Text` and `UnsupportedError::TextProcessing`;
 - golden text cases (`text-bow`, `text-only-bow`, `text-lower-bow`, `text-mixed-bow`,
-  `text-bigram-nb`, `text-bm25`), recorded as `.cbm`-only because CatBoost cannot export a model
-  with text features to JSON.
+  `text-bigram-nb`, `text-bm25`, `text-word3-bow`, `text-word5-skip-bow`, `text-word2-eos-insert`,
+  `text-letter2-bow`, `text-letter3-eow-bow`, `text-letter2-eow-skip`, `text-letter2-nb`),
+  recorded as `.cbm`-only because CatBoost cannot export a model with text features to JSON.
 
 ### Changed
 
@@ -85,3 +73,10 @@ repository instead of the published package.
   reads its tolerances from each case's manifest;
 - `gen_corpus.py` takes `--case NAME` so a new case does not rewrite the model files of the
   existing ones (they embed a training timestamp).
+
+### Fixed
+
+- lowercasing now matches CatBoost's per-character Unicode mapping, so `İ`, `Σ` and `ẞ` tokenize
+  like the reference implementation instead of expanding or picking a context-dependent form;
+- a model that declares a text feature but never uses it in a tree now loads even though CatBoost
+  omits the `text_process_v2` part.
