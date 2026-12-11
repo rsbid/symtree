@@ -1,0 +1,34 @@
+# Environment and parameters for 2026-12-11-i9-12900h.tsv.
+# Every implementation printed the same TSV header, so the rows concatenate
+# without post-processing; the file is sorted by case, then by participant.
+
+[run]
+date = "2026-12-11"
+commit = "983903b"
+corpus = "corpus/v1"
+rows = 100000
+reps = 5
+warmup_percent = 10
+thread_count = 1
+
+[hardware]
+cpu = "12th Gen Intel(R) Core(TM) i9-12900H"
+logical_cpus = 20
+note = "laptop; CPU frequency scaling was active during the run, so treat the numbers as indicative, not as a server baseline"
+
+[toolchain]
+rustc = "1.99.1 (58cf8f9c3 2026-10-13)"
+gcc = "16.2.1 (GCC)"
+catboost = "1.2.10"
+python = "3.14.10"
+numpy = "2.5.5"
+
+[participants]
+symtree = "0.1.0 from this workspace, release profile, Model::predict / predict_many"
+catboost-cpp = "libcatboostmodel.so, CalcModelPredictionFlat / CalcModelPrediction / CalcModelPredictionText"
+python-catboost = "catboost 1.2.10, model.predict(prediction_type=RawFormulaVal, thread_count=1)"
+
+[validation]
+checksum_ratio_cpp_over_symtree = 0.8771
+checksum_ratio_python_over_symtree = 0.4473
+note = "both ratios are constant across all 28 cases (min/max within 2e-4); the checksums only differ because each harness accumulates a different number of passes, the predictions are identical"

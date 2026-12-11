@@ -124,3 +124,32 @@ The text comparison therefore favours Python, not `symtree`.
 
 An implementation that cannot be built on the machine is reported as `-` with
 the reason; the native C API number remains the reference floor.
+
+## Committed results
+
+`ci/bench/results/` holds the raw runs that back the README table. A run is a
+pair of files:
+
+- `<date>-<cpu>.tsv` — every participant's output concatenated with the shared
+  header, sorted by case and then by participant. `impl` tells them apart;
+  `nan` means the column is not measured on that path and `-` that it does not
+  apply.
+- `<date>-<cpu>.toml` — the commit, corpus, row count, repetitions, hardware,
+  toolchain versions, participants and the checksum ratios used to confirm that
+  every implementation scored the same rows.
+
+Results are artifacts, not gates: the gates check predictions against the
+golden corpus, while latency depends on the machine and is never a contract.
+Re-run all three participants and concat in this order:
+
+```bash
+./ci/bench/run.sh --rows 100000 --reps 5 --format tsv > symtree.tsv
+# compile and run reference/capi_bench.cpp per case, then reference/catboost_bench.py,
+# as shown above, appending each output to cpp.tsv and python.tsv
+{ head -n1 symtree.tsv; tail -n+2 symtree.tsv; cat cpp.tsv python.tsv; } \
+    > results/<date>-<cpu>.tsv
+```
+
+`symtree-bench` prints the header; the C++ and Python adapters print data rows
+only, so the header is written once at the top.
+

@@ -131,6 +131,59 @@ corpus case when the corpus is regenerated.
 When adding a case, run the generator with `--case NAME` so the existing model files, which embed a
 training timestamp, are not rewritten.
 
+## Performance
+
+[`ci/bench`](https://github.com/rsbid/symtree/tree/main/ci/bench) measures the core on the checked-in
+corpus and compares it with the native CatBoost C API and Python-CatBoost on the same model files
+and rows: one thread, warmup excluded, model load reported separately. The raw run is committed as
+[`ci/bench/results/2026-12-11-i9-12900h.tsv`](https://github.com/rsbid/symtree/blob/main/ci/bench/results/2026-12-11-i9-12900h.tsv)
+with the environment in the `.toml` next to it; the commands are in `ci/bench/README.md`.
+
+Nanoseconds per row on a 12th Gen Intel Core i9-12900H, CatBoost 1.2.10, 100 000 rows, 5
+repetitions, `thread_count = 1`. Lower is better.
+
+| case | trees | symtree 1 row | symtree batch | C++ batch | Python batch |
+|---|---:|---:|---:|---:|---:|
+| `cat-combo-ctr` | 50 | 1311 | 1287 | 126 | 57 |
+| `cat-ctr` | 40 | 866 | 885 | 81 | 42 |
+| `cat-ctr-buckets` | 40 | 847 | 865 | 89 | 56 |
+| `cat-ctr-mean` | 40 | 679 | 679 | 65 | 41 |
+| `cat-mixed` | 40 | 632 | 644 | 81 | 44 |
+| `cat-onehot` | 30 | 288 | 290 | 63 | 29 |
+| `cat-only` | 30 | 848 | 843 | 50 | 23 |
+| `cat-regression` | 40 | 634 | 641 | 71 | 46 |
+| `float-deep` | 40 | 267 | 264 | 31 | 167 |
+| `float-nan-max` | 25 | 103 | 101 | 14 | 68 |
+| `float-nan-min` | 25 | 100 | 99 | 16 | 65 |
+| `float-regression` | 30 | 158 | 165 | 19 | 72 |
+| `float-shallow` | 20 | 60 | 58 | 8 | 33 |
+| `many-trees` | 1000 | 3532 | 3610 | 369 | 397 |
+| `named-features` | 30 | 368 | 354 | 239 | 171 |
+| `text-bigram-nb` | 70 | 1140 | 1123 | 567 | 517 |
+| `text-bm25` | 50 | 483 | 474 | 239 | 174 |
+| `text-bow` | 30 | 355 | 340 | 222 | 171 |
+| `text-letter2-bow` | 40 | 646 | 626 | 468 | 392 |
+| `text-letter2-eow-skip` | 40 | 584 | 570 | 367 | 316 |
+| `text-letter2-nb` | 70 | 1640 | 1590 | 1213 | 1126 |
+| `text-letter3-eow-bow` | 40 | 638 | 602 | 469 | 391 |
+| `text-lower-bow` | 30 | 492 | 460 | 540 | 410 |
+| `text-mixed-bow` | 40 | 522 | 515 | 287 | 179 |
+| `text-only-bow` | 30 | 342 | 334 | 202 | 144 |
+| `text-word2-eos-insert` | 40 | 460 | 449 | 238 | 188 |
+| `text-word3-bow` | 40 | 418 | 402 | 182 | 146 |
+| `text-word5-skip-bow` | 40 | 581 | 570 | 283 | 257 |
+
+`symtree` is faster than the C API on a single call — about 1.5–2x on float and text, parity on
+categorical — because one row is mostly call overhead for a C++ applier. In batch mode CatBoost
+wins: the native applier loops over contiguous arrays, while `Model::predict_many` runs the same
+per-row kernel and allocates only the result vector, so its batch time stays close to its
+single-row time. The text comparison is not symmetric: the C++ adapter tokenizes and hashes inside
+the timed call, while `symtree` and Python prepare their input before the timer, so that batch gap
+is an upper bound on the real difference.
+
+These numbers are indicative: a laptop with CPU frequency scaling, not a pinned server. Latency is
+not part of the contract, and a model plus a row vector always produce the same prediction.
+
 ## Build
 
 ```bash

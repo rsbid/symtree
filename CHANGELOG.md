@@ -9,6 +9,12 @@ existing model is a minor release before 1.0, with a `BREAKING CHANGE:` note.
 
 ## [Unreleased]
 
+### Added
+
+- published benchmark results comparing the core with the CatBoost C API and Python-CatBoost on
+  the golden corpus, with the environment recorded next to the raw run; the README gains a
+  Performance table. Predictions are unchanged.
+
 ## [0.1.0] - 2026-12-10
 
 First publish: the library only. The `sym` CLI, the published comparison table and
