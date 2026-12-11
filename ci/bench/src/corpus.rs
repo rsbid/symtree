@@ -141,9 +141,6 @@ pub fn read_rows(
     let mut mixed_rows = Vec::new();
     for (line_number, line) in text.lines().enumerate() {
         let line = line.strip_suffix('\r').unwrap_or(line);
-        if line.is_empty() {
-            continue;
-        }
         let parsed = parse_line(line, kinds)
             .map_err(|error| format!("{}:{}: {error}", path.display(), line_number + 1))?;
         match parsed {
@@ -192,8 +189,8 @@ fn parse_float(field: &str) -> Result<f64, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ParsedRow, materialize, parse_float, parse_line};
-    use symtree::{FeatureKind, NanMode};
+    use super::{ParsedRow, SourceRows, materialize, parse_float, parse_line, read_rows};
+    use symtree::{FeatureKind, Features, NanMode};
 
     #[test]
     fn a_row_is_tab_separated_floats() {
@@ -241,5 +238,18 @@ mod tests {
         assert_eq!(rows.len(), 5);
         assert_eq!(rows.first().copied(), Some(1));
         assert_eq!(rows.get(4).copied(), Some(1));
+    }
+
+    #[test]
+    fn an_empty_line_is_a_row_with_an_empty_text_field() {
+        let path = std::env::temp_dir().join(format!("symtree-corpus-{}.tsv", std::process::id()));
+        std::fs::write(&path, "red apple\n\nblue sea\n").expect("fixture is written");
+        let rows = read_rows(&path, &[FeatureKind::Text]).expect("rows parse");
+        std::fs::remove_file(&path).expect("fixture is removed");
+        let SourceRows::Mixed(rows) = rows else {
+            panic!("a text model must produce Features rows");
+        };
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.get(1).map(Features::len), Some(1));
     }
 }

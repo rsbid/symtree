@@ -41,8 +41,9 @@ def read_text_rows(path: str) -> list[list[str]]:
     with open(path, encoding="utf-8") as source:
         for line in source:
             line = line.rstrip("\n").rstrip("\r")
-            if line:
-                rows.append(line.split("\t"))
+            # An empty line is a row whose only field is an empty string; a
+            # text-only model can legitimately contain one.
+            rows.append(line.split("\t"))
     if not rows:
         raise SystemExit(f"{path}: no rows")
     return rows

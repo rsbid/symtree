@@ -125,14 +125,17 @@ std::vector<std::vector<std::string>> read_rows(const std::string& path) {
         if (!line.empty() && line.back() == '\r') {
             line.pop_back();
         }
-        if (line.empty()) {
-            continue;
-        }
         std::vector<std::string> fields;
-        std::istringstream input_line(line);
-        std::string field;
-        while (std::getline(input_line, field, '\t')) {
-            fields.push_back(field);
+        if (line.empty()) {
+            // An empty line is a row whose only field is an empty string; a
+            // text-only model can legitimately contain one.
+            fields.emplace_back();
+        } else {
+            std::istringstream input_line(line);
+            std::string field;
+            while (std::getline(input_line, field, '\t')) {
+                fields.push_back(field);
+            }
         }
         rows.push_back(std::move(fields));
     }
