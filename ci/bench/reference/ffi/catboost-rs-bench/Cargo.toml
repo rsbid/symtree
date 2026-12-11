@@ -1,0 +1,9 @@
+[package]
+name = "catboost-rs-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+ffi-bench-common = { path = "../common" }
+catboost-rs = "=0.1.8"

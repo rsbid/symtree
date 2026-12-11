@@ -1,0 +1,9 @@
+[package]
+name = "catboost-rust-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+ffi-bench-common = { path = "../common" }
+catboost-rust = "=0.4.0"

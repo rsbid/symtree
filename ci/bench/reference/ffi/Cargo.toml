@@ -1,0 +1,3 @@
+[workspace]
+members = ["common", "catboost-sys-bench", "catboost-rs-bench", "catboost-portable-bench", "catboost-rust-bench"]
+resolver = "2"
