@@ -134,55 +134,110 @@ training timestamp, are not rewritten.
 ## Performance
 
 [`ci/bench`](https://github.com/rsbid/symtree/tree/main/ci/bench) measures the core on the checked-in
-corpus and compares it with the native CatBoost C API and Python-CatBoost on the same model files
-and rows: one thread, warmup excluded, model load reported separately. The raw run is committed as
-[`ci/bench/results/2026-12-11-i9-12900h.tsv`](https://github.com/rsbid/symtree/blob/main/ci/bench/results/2026-12-11-i9-12900h.tsv)
-with the environment in the `.toml` next to it; the commands are in `ci/bench/README.md`.
+corpus and compares it with the native CatBoost C API, Python-CatBoost and four crates.io wrappers
+— `catboost-sys 0.1.6`, `catboost-rs 0.1.8`, `catboost-portable 0.1.2` and `catboost-rust 0.4.0` —
+on the same model files and rows: one thread, warmup excluded, model load reported separately. The
+raw run is committed as
+[`ci/bench/results/2026-12-11-i9-12900h-2p5ghz.tsv`](https://github.com/rsbid/symtree/blob/main/ci/bench/results/2026-12-11-i9-12900h-2p5ghz.tsv)
+with the environment and the frequency samples in the `.toml` next to it; the commands are in
+`ci/bench/README.md`.
 
-Nanoseconds per row on a 12th Gen Intel Core i9-12900H, CatBoost 1.2.10, 100 000 rows, 5
-repetitions, `thread_count = 1`. Lower is better.
+Nanoseconds per row on a 12th Gen Intel Core i9-12900H pinned to one core at 2.5 GHz (governor
+`performance`, `intel_pstate/no_turbo=1`, 198 samples averaging 2489 MHz), CatBoost 1.2.10,
+100 000 rows, 5 repetitions, `thread_count = 1`; model load is 0.1–1.2 ms and excluded. Lower is
+better. Pinning matters: with turbo enabled the same harness measured about half these times, so a
+run from an unpinned laptop is comparable in ratios, not in absolute numbers.
 
-| case | trees | symtree 1 row | symtree batch | C++ batch | Python batch |
-|---|---:|---:|---:|---:|---:|
-| `cat-combo-ctr` | 50 | 1311 | 1287 | 126 | 57 |
-| `cat-ctr` | 40 | 866 | 885 | 81 | 42 |
-| `cat-ctr-buckets` | 40 | 847 | 865 | 89 | 56 |
-| `cat-ctr-mean` | 40 | 679 | 679 | 65 | 41 |
-| `cat-mixed` | 40 | 632 | 644 | 81 | 44 |
-| `cat-onehot` | 30 | 288 | 290 | 63 | 29 |
-| `cat-only` | 30 | 848 | 843 | 50 | 23 |
-| `cat-regression` | 40 | 634 | 641 | 71 | 46 |
-| `float-deep` | 40 | 267 | 264 | 31 | 167 |
-| `float-nan-max` | 25 | 103 | 101 | 14 | 68 |
-| `float-nan-min` | 25 | 100 | 99 | 16 | 65 |
-| `float-regression` | 30 | 158 | 165 | 19 | 72 |
-| `float-shallow` | 20 | 60 | 58 | 8 | 33 |
-| `many-trees` | 1000 | 3532 | 3610 | 369 | 397 |
-| `named-features` | 30 | 368 | 354 | 239 | 171 |
-| `text-bigram-nb` | 70 | 1140 | 1123 | 567 | 517 |
-| `text-bm25` | 50 | 483 | 474 | 239 | 174 |
-| `text-bow` | 30 | 355 | 340 | 222 | 171 |
-| `text-letter2-bow` | 40 | 646 | 626 | 468 | 392 |
-| `text-letter2-eow-skip` | 40 | 584 | 570 | 367 | 316 |
-| `text-letter2-nb` | 70 | 1640 | 1590 | 1213 | 1126 |
-| `text-letter3-eow-bow` | 40 | 638 | 602 | 469 | 391 |
-| `text-lower-bow` | 30 | 492 | 460 | 540 | 410 |
-| `text-mixed-bow` | 40 | 522 | 515 | 287 | 179 |
-| `text-only-bow` | 30 | 342 | 334 | 202 | 144 |
-| `text-word2-eos-insert` | 40 | 460 | 449 | 238 | 188 |
-| `text-word3-bow` | 40 | 418 | 402 | 182 | 146 |
-| `text-word5-skip-bow` | 40 | 581 | 570 | 283 | 257 |
+### Single row
 
-`symtree` is faster than the C API on a single call — about 1.5–2x on float and text, parity on
-categorical — because one row is mostly call overhead for a C++ applier. In batch mode CatBoost
-wins: the native applier loops over contiguous arrays, while `Model::predict_many` runs the same
-per-row kernel and allocates only the result vector, so its batch time stays close to its
-single-row time. The text comparison is not symmetric: the C++ adapter tokenizes and hashes inside
-the timed call, while `symtree` and Python prepare their input before the timer, so that batch gap
-is an upper bound on the real difference.
+| case | trees | symtree | C++ C API | catboost-sys | catboost-rs | catboost-portable | catboost-rust |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `cat-combo-ctr` | 50 | 2518 | 1774 | 2167 | 2258 | 2317 | 2308 |
+| `cat-ctr` | 40 | 1694 | 1325 | 1674 | 1726 | 1726 | 1813 |
+| `cat-ctr-buckets` | 40 | 1614 | 1480 | 1745 | 1789 | 1782 | 1941 |
+| `cat-ctr-mean` | 40 | 1333 | 1527 | 1540 | 1516 | 1517 | 1616 |
+| `cat-mixed` | 40 | 1208 | 1290 | 1632 | 1637 | 1687 | 1752 |
+| `cat-onehot` | 30 | 534 | 675 | 867 | 981 | 937 | 1141 |
+| `cat-only` | 30 | 1655 | 1344 | 1372 | 1276 | 1242 | 1478 |
+| `cat-regression` | 40 | 1223 | 1635 | 1591 | 1608 | 1640 | 1788 |
+| `float-deep` | 40 | 533 | 723 | 908 | 903 | 977 | 1048 |
+| `float-nan-max` | 25 | 208 | 384 | 557 | 562 | 566 | 679 |
+| `float-nan-min` | 25 | 205 | 378 | 551 | 549 | 554 | 668 |
+| `float-regression` | 30 | 316 | 502 | 680 | 680 | 729 | 821 |
+| `float-shallow` | 20 | 111 | 272 | 445 | 433 | 422 | 558 |
+| `many-trees` | 1000 | 6921 | 7429 | 7578 | 7558 | 8100 | 7700 |
+| `named-features` | 30 | 670 | 1411 | 1865 | — | — | 1933 |
+| `text-bigram-nb` | 70 | 2280 | 2236 | 2792 | — | — | 2660 |
+| `text-bm25` | 50 | 894 | 1254 | 1561 | — | — | 1648 |
+| `text-bow` | 30 | 684 | 1289 | 1564 | — | — | 1694 |
+| `text-letter2-bow` | 40 | 1213 | 1747 | 2128 | — | — | 2202 |
+| `text-letter2-eow-skip` | 40 | 1066 | 1584 | 1958 | — | — | 2020 |
+| `text-letter2-nb` | 70 | 2992 | 3486 | 4052 | — | — | 4057 |
+| `text-letter3-eow-bow` | 40 | 1131 | 1761 | 2123 | — | — | 2171 |
+| `text-lower-bow` | 30 | 909 | 1880 | 2102 | — | — | 2158 |
+| `text-mixed-bow` | 40 | 950 | 1460 | 1932 | — | — | 1937 |
+| `text-only-bow` | 30 | 603 | 1180 | 1462 | — | — | 1576 |
+| `text-word2-eos-insert` | 40 | 816 | 1374 | 1713 | — | — | 1800 |
+| `text-word3-bow` | 40 | 736 | 1220 | 1493 | — | — | 1618 |
+| `text-word5-skip-bow` | 40 | 934 | 1308 | 1552 | — | — | 1753 |
 
-These numbers are indicative: a laptop with CPU frequency scaling, not a pinned server. Latency is
-not part of the contract, and a model plus a row vector always produce the same prediction.
+### Batch
+
+| case | trees | symtree | C++ C API | Python | catboost-sys | catboost-rs | catboost-portable | catboost-rust |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `cat-combo-ctr` | 50 | 2545 | 174 | 115 | 171 | 222 | 228 | 169 |
+| `cat-ctr` | 40 | 1719 | 141 | 84 | 137 | 189 | 192 | 142 |
+| `cat-ctr-buckets` | 40 | 1672 | 163 | 109 | 162 | 213 | 219 | 160 |
+| `cat-ctr-mean` | 40 | 1351 | 115 | 83 | 135 | 169 | 178 | 130 |
+| `cat-mixed` | 40 | 1219 | 144 | 87 | 144 | 193 | 196 | 144 |
+| `cat-onehot` | 30 | 538 | 117 | 60 | 111 | 166 | 194 | 109 |
+| `cat-only` | 30 | 1650 | 94 | 46 | 102 | 141 | 142 | 106 |
+| `cat-regression` | 40 | 1226 | 125 | 90 | 141 | 178 | 185 | 141 |
+| `float-deep` | 40 | 528 | 61 | 326 | 119 | 104 | 113 | 146 |
+| `float-nan-max` | 25 | 204 | 27 | 102 | 83 | 77 | 73 | 116 |
+| `float-nan-min` | 25 | 200 | 26 | 96 | 83 | 73 | 77 | 112 |
+| `float-regression` | 30 | 314 | 40 | 116 | 84 | 87 | 89 | 125 |
+| `float-shallow` | 20 | 111 | 16 | 48 | 73 | 40 | 42 | 97 |
+| `many-trees` | 1000 | 6949 | 701 | 761 | 740 | 743 | 792 | 775 |
+| `named-features` | 30 | 664 | 446 | 319 | 498 | — | — | 485 |
+| `text-bigram-nb` | 70 | 2199 | 1012 | 911 | 1038 | — | — | 1037 |
+| `text-bm25` | 50 | 870 | 428 | 324 | 475 | — | — | 469 |
+| `text-bow` | 30 | 662 | 430 | 316 | 456 | — | — | 438 |
+| `text-letter2-bow` | 40 | 1186 | 867 | 713 | 903 | — | — | 895 |
+| `text-letter2-eow-skip` | 40 | 1040 | 686 | 578 | 733 | — | — | 723 |
+| `text-letter2-nb` | 70 | 3048 | 2106 | 1945 | 2158 | — | — | 2147 |
+| `text-letter3-eow-bow` | 40 | 1122 | 781 | 665 | 831 | — | — | 832 |
+| `text-lower-bow` | 30 | 892 | 967 | 703 | 1012 | — | — | 1012 |
+| `text-mixed-bow` | 40 | 936 | 454 | 326 | 513 | — | — | 494 |
+| `text-only-bow` | 30 | 584 | 355 | 265 | 392 | — | — | 391 |
+| `text-word2-eos-insert` | 40 | 787 | 422 | 351 | 468 | — | — | 463 |
+| `text-word3-bow` | 40 | 707 | 333 | 273 | 380 | — | — | 378 |
+| `text-word5-skip-bow` | 40 | 908 | 510 | 444 | 553 | — | — | 541 |
+
+`symtree` is faster than the C API on a single call in 23 of the 28 cases: 1.1–2.5x on float
+models, 0.98–2.1x on text, and 0.7–1.3x on categorical, where it loses on the CTR-heavy
+`cat-combo-ctr`, `cat-ctr`, `cat-ctr-buckets` and `cat-only`. A single call is mostly call overhead
+for the C++ applier, so that column flatters the kernel.
+
+In batch mode CatBoost wins every case except `text-lower-bow`. `Model::predict_many` runs the same
+per-row kernel and allocates only the result vector, so its batch time stays within a few percent
+of its single-row time; CatBoost's batch applier walks contiguous arrays and computes categorical
+combinations once per batch. The gap is 1.4–2.2x on text, 7–10x on float and 4.5–17x on
+categorical. The wrappers sit between: `catboost-sys` and `catboost-rust` add 25–30% to a single
+call over the raw C API and stay within 10% of it in batch (median), except on `float-shallow`,
+where a 16 ns call is nearly all overhead and they cost 4.6x and 6.2x; `catboost-rs` and
+`catboost-portable` add about 30% per call and 45–55% in batch because their batch API rebuilds the
+C arrays from owned rows inside the call.
+
+Two caveats keep the text comparison asymmetric. The C++ adapter hashes categories and tokenizes
+text inside the timed call, while `symtree` prepares `Features` and Python pre-builds its `Pool`
+before the timer, so the batch text gap is an upper bound on the real difference. And
+`catboost-portable 0.1.2` does not link as published: its `libs.tar` is XZ while the build script
+extracts it with zstd, so its numbers come from a manually extracted archive. `catboost-rs` and
+`catboost-portable` have no text entry point and cover only the 14 cases without text.
+
+These numbers are indicative, not a contract: latency is not part of the API, and a model plus a row
+vector always produce the same prediction.
 
 ## Build
 

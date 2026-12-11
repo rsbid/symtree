@@ -1,0 +1,48 @@
+# Environment and parameters for 2026-12-11-i9-12900h-2p5ghz.tsv.
+# Every implementation printed the same TSV header, so the rows concatenate
+# without post-processing; the file is sorted by case, then by participant.
+
+[run]
+date = "2026-12-11"
+commit = "d584601"
+corpus = "corpus/v1"
+rows = 100000
+reps = 5
+warmup_percent = 10
+thread_count = 1
+pinned_core = 2
+
+[frequency]
+governor = "performance"
+no_turbo = true
+scaling_max_freq_khz = 2500000
+samples = 198
+sample_min_khz = 533578
+sample_mean_khz = 2489405
+sample_max_khz = 2500025
+note = "taskset -c 2; the single 533 MHz sample is the start-up instant before the first process, every later sample stays at 2.49-2.50 GHz, so the whole run is at the non-turbo maximum"
+
+[hardware]
+cpu = "12th Gen Intel(R) Core(TM) i9-12900H"
+logical_cpus = 20
+note = "laptop; with turbo enabled the same harness measured about half these times, so only runs at a pinned frequency are comparable"
+
+[toolchain]
+rustc = "1.99.1 (58cf8f9c3 2026-10-13)"
+gcc = "16.2.1 (GCC)"
+catboost = "1.2.10"
+python = "3.14.10"
+numpy = "2.5.5"
+
+[participants]
+symtree = "0.1.0 from this workspace, release profile, Model::predict / predict_many"
+catboost-cpp = "libcatboostmodel.so 1.2.10, CalcModelPrediction / CalcModelPredictionWithHashedCatFeaturesAndTextFeatures"
+python-catboost = "catboost 1.2.10, model.predict(prediction_type=RawFormulaVal, thread_count=1)"
+catboost-sys = "catboost-sys 0.1.6, the raw bindgen layer over the same C API"
+catboost-rs = "catboost-rs 0.1.8, float and categorical only"
+catboost-portable = "catboost-portable 0.1.2, float and categorical only; libs.tar extracted by hand because the published build script decodes XZ with zstd"
+catboost-rust = "catboost-rust 0.4.0, built with CATBOOST_VERSION=1.2.10; its build script downloads the library"
+
+[validation]
+checksums = "every participant's checksum equals the expected.tsv sum over the 100 000 materialized rows under its own pass formula, within 1e-9 relative; the C++ adapter prints six significant digits and matches within 2e-5"
+coverage = "168 rows = 7 participants on the 14 cases without text + 5 participants (symtree, C++, Python, catboost-sys, catboost-rust) on the 14 text cases"

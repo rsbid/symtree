@@ -11,15 +11,16 @@ existing model is a minor release before 1.0, with a `BREAKING CHANGE:` note.
 
 ### Added
 
-- published benchmark results comparing the core with the CatBoost C API and Python-CatBoost on
-  the golden corpus, with the environment recorded next to the raw run; the README gains a
-  Performance table. Predictions are unchanged.
+- published benchmark results comparing the core with the CatBoost C API, Python-CatBoost and four
+  crates.io FFI wrappers (`catboost-sys`, `catboost-rs`, `catboost-portable`, `catboost-rust`) on
+  the golden corpus, on one core at a fixed 2.5 GHz, with the environment, frequency samples and
+  checksum validation recorded next to the raw run; the README gains single-row and batch
+  Performance tables. Predictions are unchanged.
 
 ## [0.1.0] - 2026-12-10
 
-First publish: the library only. The `sym` CLI, the published comparison table and
-`MultiClass`/`MultiClassOneVsAll` ship in `0.2.0`; a multiclass model is rejected with a typed
-error rather than scored as binary. Text models are `.cbm`-only because CatBoost cannot export
+First publish: the library only. The `sym` CLI and `MultiClass`/`MultiClassOneVsAll` ship in
+`0.2.0`; a multiclass model is rejected with a typed error rather than scored as binary. Text models are `.cbm`-only because CatBoost cannot export
 them to JSON. The core has no dependencies, the MSRV is 1.85, and the golden corpus stays in the
 repository instead of the published package.
 

@@ -38,6 +38,10 @@ scored through `Model::predict(&[f64])`; a model with categorical or text
 features is scored through `Model::predict_features(&Features)`, with the
 category hash and text values prepared before the timed region.
 
+An empty line in `rows.tsv` is a row whose only field is an empty string, not a
+line to skip: `text-only-bow` contains one, and dropping it in only one harness
+silently changes the row cycle and the checksum.
+
 ## What is measured
 
 - **model load**: `Model::from_path` in milliseconds, separate from prediction;
@@ -68,7 +72,7 @@ cargo run --release --manifest-path ci/bench/Cargo.toml -- \
 ### Native CatBoost C API
 
 `reference/capi_bench.cpp` calls `ModelCalcerCreate`, `LoadFullModelFromFile`
-and `CalcModelPredictionFlat` directly. This is the native path that every Rust
+and `CalcModelPrediction` directly. This is the native path that every Rust
 FFI crate wraps: `catboost-sys` exposes these symbols through bindgen, and
 `catboost-rs` / `catboost-rust` / `catboost-portable` add a layer on top.
 Measuring the C API gives the latency floor and separates the cost of the trees
@@ -108,6 +112,16 @@ into a `Pool` before the timed region, which excludes `Pool` construction from
 the Python number; `symtree`'s text tokenization is inside `predict_features`.
 The text comparison therefore favours Python, not `symtree`.
 
+### Rust FFI wrappers
+
+[`reference/ffi/`](reference/ffi/) holds four binaries: `catboost-sys 0.1.6`
+(the raw bindgen layer), `catboost-rs 0.1.8`, `catboost-portable 0.1.2` and
+`catboost-rust 0.4.0`. Each prints one data row with the same 18 columns, so it
+appends to the same TSV. `catboost-rs` and `catboost-portable` have no text
+entry point; the driver runs them only on cases without text. See the adapter
+README for the native-library build and the `catboost-portable` archive
+workaround.
+
 ### Fair comparison
 
 - one model file and one row file per case;
@@ -120,6 +134,12 @@ The text comparison therefore favours Python, not `symtree`.
   call. The C++ category per-row number is therefore an upper bound;
 - Python `Pool` is built before the timed region and pre-hashes categories and
   pre-tokenizes text; its text batch number is a prepared-input lower bound;
+- the Rust text adapters (`catboost-sys`, `catboost-rust`) tokenize inside the
+  timed C API call, while `symtree` tokenizes before timing, so their text gap
+  is an upper bound on the real difference;
+- the published run pins every process with `taskset -c 2`, sets the governor
+  to `performance` and disables turbo; the `.toml` records the core and the
+  frequency samples;
 - versions and hardware are recorded with the published numbers.
 
 An implementation that cannot be built on the machine is reported as `-` with
@@ -130,26 +150,32 @@ the reason; the native C API number remains the reference floor.
 `ci/bench/results/` holds the raw runs that back the README table. A run is a
 pair of files:
 
-- `<date>-<cpu>.tsv` — every participant's output concatenated with the shared
+- `<run>.tsv` — every participant's output concatenated with the shared
   header, sorted by case and then by participant. `impl` tells them apart;
   `nan` means the column is not measured on that path and `-` that it does not
-  apply.
-- `<date>-<cpu>.toml` — the commit, corpus, row count, repetitions, hardware,
-  toolchain versions, participants and the checksum ratios used to confirm that
+  apply. The name carries the date, the CPU and, when needed, the frequency.
+- `<run>.toml` — the commit, corpus, row count, repetitions, hardware,
+  toolchain versions, participants and the checksum check used to confirm that
   every implementation scored the same rows.
+
+The canonical run is `2026-12-11-i9-12900h-2p5ghz.*`: one pinned core, turbo
+off, seven participants.
 
 Results are artifacts, not gates: the gates check predictions against the
 golden corpus, while latency depends on the machine and is never a contract.
-Re-run all three participants and concat in this order:
+Re-run all participants on one pinned core and concatenate them:
 
 ```bash
-./ci/bench/run.sh --rows 100000 --reps 5 --format tsv > symtree.tsv
-# compile and run reference/capi_bench.cpp per case, then reference/catboost_bench.py,
-# as shown above, appending each output to cpp.tsv and python.tsv
-{ head -n1 symtree.tsv; tail -n+2 symtree.tsv; cat cpp.tsv python.tsv; } \
-    > results/<date>-<cpu>.tsv
+taskset -c 2 ./ci/bench/run.sh --rows 100000 --reps 5 --format tsv > symtree.tsv
+# compile and run reference/capi_bench.cpp, reference/catboost_bench.py and
+# reference/ffi/*-bench per case, as shown above, appending each output to
+# cpp.tsv, python.tsv and ffi.tsv
+{ head -n1 symtree.tsv; tail -n+2 symtree.tsv; cat cpp.tsv python.tsv ffi.tsv; } \
+    | LC_ALL=C sort -t $'\t' -k2,2 -k1,1 > results/<date>-<cpu>.tsv
 ```
 
-`symtree-bench` prints the header; the C++ and Python adapters print data rows
-only, so the header is written once at the top.
+`symtree-bench` prints the header; the C++, Python and FFI adapters print data
+rows only, so the header is written once at the top. The `.toml` next to the TSV
+records the pinned core, governor and frequency samples; a run without them is
+an indicative laptop number, not the published comparison.
 
