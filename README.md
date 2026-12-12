@@ -162,105 +162,113 @@ corpus and compares it with the native CatBoost C API, Python-CatBoost and four 
 — `catboost-sys 0.1.6`, `catboost-rs 0.1.8`, `catboost-portable 0.1.2` and `catboost-rust 0.4.0` —
 on the same model files and rows: one thread, warmup excluded, model load reported separately. The
 raw run is committed as
-[`ci/bench/results/2026-12-11-i9-12900h-2p5ghz.tsv`](https://github.com/rsbid/symtree/blob/main/ci/bench/results/2026-12-11-i9-12900h-2p5ghz.tsv)
+[`ci/bench/results/2026-12-12-i9-12900h-2p5ghz.tsv`](https://github.com/rsbid/symtree/blob/main/ci/bench/results/2026-12-12-i9-12900h-2p5ghz.tsv)
 with the environment and the frequency samples in the `.toml` next to it; the commands are in
-`ci/bench/README.md`. The committed run covers the 28 cases that existed for `0.1.0`; the two
-multiclass cases added in `0.2.0` run through the same harness with the vector API and are not part
-of the pinned table below.
+`ci/bench/README.md`. The run covers all 30 corpus cases, including the two multiclass models.
 
 Nanoseconds per row on a 12th Gen Intel Core i9-12900H pinned to one core at 2.5 GHz (governor
-`performance`, `intel_pstate/no_turbo=1`, 198 samples averaging 2489 MHz), CatBoost 1.2.10,
-100 000 rows, 5 repetitions, `thread_count = 1`; model load is 0.1–1.2 ms and excluded. Lower is
-better. Pinning matters: with turbo enabled the same harness measured about half these times, so a
-run from an unpinned laptop is comparable in ratios, not in absolute numbers.
+`performance`, `intel_pstate/no_turbo=1`, 208 samples averaging 2421 MHz), CatBoost 1.2.10,
+100 000 rows, 5 repetitions, `thread_count = 1`; model load is 0.1–1.5 ms and excluded. Lower is
+better. Of the 208 frequency samples, 158 are 2.47–2.50 GHz and the rest are start-up and idle gaps
+between processes, because the sampler itself is not pinned. Pinning matters: with turbo enabled
+the same harness measured about half these times, so a run from an unpinned laptop is comparable in
+ratios, not in absolute numbers.
 
 ### Single row
 
 | case | trees | symtree | C++ C API | catboost-sys | catboost-rs | catboost-portable | catboost-rust |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `cat-combo-ctr` | 50 | 2518 | 1774 | 2167 | 2258 | 2317 | 2308 |
-| `cat-ctr` | 40 | 1694 | 1325 | 1674 | 1726 | 1726 | 1813 |
-| `cat-ctr-buckets` | 40 | 1614 | 1480 | 1745 | 1789 | 1782 | 1941 |
-| `cat-ctr-mean` | 40 | 1333 | 1527 | 1540 | 1516 | 1517 | 1616 |
-| `cat-mixed` | 40 | 1208 | 1290 | 1632 | 1637 | 1687 | 1752 |
-| `cat-onehot` | 30 | 534 | 675 | 867 | 981 | 937 | 1141 |
-| `cat-only` | 30 | 1655 | 1344 | 1372 | 1276 | 1242 | 1478 |
-| `cat-regression` | 40 | 1223 | 1635 | 1591 | 1608 | 1640 | 1788 |
-| `float-deep` | 40 | 533 | 723 | 908 | 903 | 977 | 1048 |
-| `float-nan-max` | 25 | 208 | 384 | 557 | 562 | 566 | 679 |
-| `float-nan-min` | 25 | 205 | 378 | 551 | 549 | 554 | 668 |
-| `float-regression` | 30 | 316 | 502 | 680 | 680 | 729 | 821 |
-| `float-shallow` | 20 | 111 | 272 | 445 | 433 | 422 | 558 |
-| `many-trees` | 1000 | 6921 | 7429 | 7578 | 7558 | 8100 | 7700 |
-| `named-features` | 30 | 670 | 1411 | 1865 | — | — | 1933 |
-| `text-bigram-nb` | 70 | 2280 | 2236 | 2792 | — | — | 2660 |
-| `text-bm25` | 50 | 894 | 1254 | 1561 | — | — | 1648 |
-| `text-bow` | 30 | 684 | 1289 | 1564 | — | — | 1694 |
-| `text-letter2-bow` | 40 | 1213 | 1747 | 2128 | — | — | 2202 |
-| `text-letter2-eow-skip` | 40 | 1066 | 1584 | 1958 | — | — | 2020 |
-| `text-letter2-nb` | 70 | 2992 | 3486 | 4052 | — | — | 4057 |
-| `text-letter3-eow-bow` | 40 | 1131 | 1761 | 2123 | — | — | 2171 |
-| `text-lower-bow` | 30 | 909 | 1880 | 2102 | — | — | 2158 |
-| `text-mixed-bow` | 40 | 950 | 1460 | 1932 | — | — | 1937 |
-| `text-only-bow` | 30 | 603 | 1180 | 1462 | — | — | 1576 |
-| `text-word2-eos-insert` | 40 | 816 | 1374 | 1713 | — | — | 1800 |
-| `text-word3-bow` | 40 | 736 | 1220 | 1493 | — | — | 1618 |
-| `text-word5-skip-bow` | 40 | 934 | 1308 | 1552 | — | — | 1753 |
+| `cat-combo-ctr` | 50 | 2482 | 1812 | 2159 | 2259 | 2328 | 2328 |
+| `cat-ctr` | 40 | 1710 | 1318 | 1696 | 1747 | 1709 | 1841 |
+| `cat-ctr-buckets` | 40 | 1599 | 1473 | 1758 | 1797 | 1800 | 1964 |
+| `cat-ctr-mean` | 40 | 1308 | 1557 | 1543 | 1517 | 1514 | 1626 |
+| `cat-mixed` | 40 | 1232 | 1317 | 1644 | 1646 | 1674 | 1772 |
+| `cat-onehot` | 30 | 517 | 689 | 872 | 998 | 942 | 1145 |
+| `cat-only` | 30 | 1628 | 1383 | 1381 | 1281 | 1245 | 1492 |
+| `cat-regression` | 40 | 1206 | 1677 | 1612 | 1616 | 1660 | 1800 |
+| `float-deep` | 40 | 557 | 727 | 912 | 905 | 981 | 1019 |
+| `float-nan-max` | 25 | 220 | 389 | 554 | 557 | 570 | 672 |
+| `float-nan-min` | 25 | 231 | 385 | 552 | 552 | 550 | 669 |
+| `float-regression` | 30 | 324 | 504 | 683 | 682 | 720 | 804 |
+| `float-shallow` | 20 | 124 | 270 | 437 | 434 | 427 | 578 |
+| `many-trees` | 1000 | 7349 | 7471 | 7630 | 7646 | 8272 | 7742 |
+| `multiclass` | 40 | 375 | 587 | 715 | — | — | 822 |
+| `multiclass-ovr` | 40 | 599 | 562 | 643 | — | — | 758 |
+| `named-features` | 30 | 679 | 1416 | 1839 | — | — | 1928 |
+| `text-bigram-nb` | 70 | 2267 | 2228 | 2798 | — | — | 2720 |
+| `text-bm25` | 50 | 910 | 1272 | 1598 | — | — | 1697 |
+| `text-bow` | 30 | 709 | 1311 | 1578 | — | — | 1694 |
+| `text-letter2-bow` | 40 | 1230 | 1778 | 2157 | — | — | 2249 |
+| `text-letter2-eow-skip` | 40 | 1081 | 1607 | 1985 | — | — | 2064 |
+| `text-letter2-nb` | 70 | 3045 | 3560 | 4136 | — | — | 4173 |
+| `text-letter3-eow-bow` | 40 | 1162 | 1798 | 2158 | — | — | 2252 |
+| `text-lower-bow` | 30 | 920 | 1937 | 2122 | — | — | 2253 |
+| `text-mixed-bow` | 40 | 984 | 1494 | 1970 | — | — | 1985 |
+| `text-only-bow` | 30 | 639 | 1225 | 1492 | — | — | 1604 |
+| `text-word2-eos-insert` | 40 | 866 | 1419 | 1761 | — | — | 1848 |
+| `text-word3-bow` | 40 | 755 | 1260 | 1519 | — | — | 1655 |
+| `text-word5-skip-bow` | 40 | 965 | 1327 | 1564 | — | — | 1776 |
 
 ### Batch
 
 | case | trees | symtree | C++ C API | Python | catboost-sys | catboost-rs | catboost-portable | catboost-rust |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `cat-combo-ctr` | 50 | 2545 | 174 | 115 | 171 | 222 | 228 | 169 |
-| `cat-ctr` | 40 | 1719 | 141 | 84 | 137 | 189 | 192 | 142 |
-| `cat-ctr-buckets` | 40 | 1672 | 163 | 109 | 162 | 213 | 219 | 160 |
-| `cat-ctr-mean` | 40 | 1351 | 115 | 83 | 135 | 169 | 178 | 130 |
-| `cat-mixed` | 40 | 1219 | 144 | 87 | 144 | 193 | 196 | 144 |
-| `cat-onehot` | 30 | 538 | 117 | 60 | 111 | 166 | 194 | 109 |
-| `cat-only` | 30 | 1650 | 94 | 46 | 102 | 141 | 142 | 106 |
-| `cat-regression` | 40 | 1226 | 125 | 90 | 141 | 178 | 185 | 141 |
-| `float-deep` | 40 | 528 | 61 | 326 | 119 | 104 | 113 | 146 |
-| `float-nan-max` | 25 | 204 | 27 | 102 | 83 | 77 | 73 | 116 |
-| `float-nan-min` | 25 | 200 | 26 | 96 | 83 | 73 | 77 | 112 |
-| `float-regression` | 30 | 314 | 40 | 116 | 84 | 87 | 89 | 125 |
-| `float-shallow` | 20 | 111 | 16 | 48 | 73 | 40 | 42 | 97 |
-| `many-trees` | 1000 | 6949 | 701 | 761 | 740 | 743 | 792 | 775 |
-| `named-features` | 30 | 664 | 446 | 319 | 498 | — | — | 485 |
-| `text-bigram-nb` | 70 | 2199 | 1012 | 911 | 1038 | — | — | 1037 |
-| `text-bm25` | 50 | 870 | 428 | 324 | 475 | — | — | 469 |
-| `text-bow` | 30 | 662 | 430 | 316 | 456 | — | — | 438 |
-| `text-letter2-bow` | 40 | 1186 | 867 | 713 | 903 | — | — | 895 |
-| `text-letter2-eow-skip` | 40 | 1040 | 686 | 578 | 733 | — | — | 723 |
-| `text-letter2-nb` | 70 | 3048 | 2106 | 1945 | 2158 | — | — | 2147 |
-| `text-letter3-eow-bow` | 40 | 1122 | 781 | 665 | 831 | — | — | 832 |
-| `text-lower-bow` | 30 | 892 | 967 | 703 | 1012 | — | — | 1012 |
-| `text-mixed-bow` | 40 | 936 | 454 | 326 | 513 | — | — | 494 |
-| `text-only-bow` | 30 | 584 | 355 | 265 | 392 | — | — | 391 |
-| `text-word2-eos-insert` | 40 | 787 | 422 | 351 | 468 | — | — | 463 |
-| `text-word3-bow` | 40 | 707 | 333 | 273 | 380 | — | — | 378 |
-| `text-word5-skip-bow` | 40 | 908 | 510 | 444 | 553 | — | — | 541 |
+| `cat-combo-ctr` | 50 | 2516 | 177 | 118 | 173 | 225 | 226 | 169 |
+| `cat-ctr` | 40 | 1712 | 144 | 84 | 142 | 196 | 206 | 150 |
+| `cat-ctr-buckets` | 40 | 1611 | 167 | 108 | 166 | 217 | 226 | 164 |
+| `cat-ctr-mean` | 40 | 1320 | 113 | 84 | 140 | 173 | 179 | 133 |
+| `cat-mixed` | 40 | 1237 | 148 | 89 | 146 | 196 | 202 | 148 |
+| `cat-onehot` | 30 | 525 | 115 | 59 | 108 | 167 | 195 | 121 |
+| `cat-only` | 30 | 1632 | 93 | 45 | 107 | 140 | 152 | 105 |
+| `cat-regression` | 40 | 1228 | 128 | 90 | 141 | 185 | 190 | 142 |
+| `float-deep` | 40 | 554 | 60 | 326 | 110 | 114 | 115 | 157 |
+| `float-nan-max` | 25 | 219 | 27 | 111 | 84 | 72 | 77 | 122 |
+| `float-nan-min` | 25 | 212 | 26 | 96 | 91 | 80 | 74 | 93 |
+| `float-regression` | 30 | 327 | 38 | 121 | 98 | 88 | 89 | 129 |
+| `float-shallow` | 20 | 123 | 15 | 47 | 76 | 42 | 39 | 100 |
+| `many-trees` | 1000 | 7281 | 699 | 773 | 763 | 752 | 797 | 794 |
+| `multiclass` | 40 | 418 | 108 | 158 | 189 | — | — | 200 |
+| `multiclass-ovr` | 40 | 659 | 130 | 113 | 199 | — | — | 206 |
+| `named-features` | 30 | 687 | 462 | 319 | 518 | — | — | 484 |
+| `text-bigram-nb` | 70 | 2199 | 1019 | 924 | 1070 | — | — | 1068 |
+| `text-bm25` | 50 | 901 | 447 | 331 | 493 | — | — | 477 |
+| `text-bow` | 30 | 697 | 446 | 322 | 465 | — | — | 470 |
+| `text-letter2-bow` | 40 | 1202 | 874 | 725 | 962 | — | — | 924 |
+| `text-letter2-eow-skip` | 40 | 1079 | 697 | 572 | 749 | — | — | 749 |
+| `text-letter2-nb` | 70 | 3147 | 2205 | 1990 | 2233 | — | — | 2233 |
+| `text-letter3-eow-bow` | 40 | 1158 | 818 | 676 | 859 | — | — | 872 |
+| `text-lower-bow` | 30 | 915 | 994 | 726 | 1070 | — | — | 1031 |
+| `text-mixed-bow` | 40 | 972 | 482 | 336 | 571 | — | — | 536 |
+| `text-only-bow` | 30 | 620 | 387 | 270 | 403 | — | — | 404 |
+| `text-word2-eos-insert` | 40 | 826 | 446 | 362 | 485 | — | — | 483 |
+| `text-word3-bow` | 40 | 732 | 349 | 279 | 410 | — | — | 390 |
+| `text-word5-skip-bow` | 40 | 943 | 530 | 455 | 563 | — | — | 550 |
 
-`symtree` is faster than the C API on a single call in 23 of the 28 cases: 1.1–2.5x on float
-models, 0.98–2.1x on text, and 0.7–1.3x on categorical, where it loses on the CTR-heavy
-`cat-combo-ctr`, `cat-ctr`, `cat-ctr-buckets` and `cat-only`. A single call is mostly call overhead
-for the C++ applier, so that column flatters the kernel.
+`symtree` is faster than the C API on a single call in 24 of the 30 cases: 1.0–2.2x on float
+models, 0.98–2.1x on text, 0.7–1.4x on categorical, where it loses on the CTR-heavy
+`cat-combo-ctr`, `cat-ctr`, `cat-ctr-buckets` and `cat-only`, and 0.9–1.6x on multiclass. A single
+call is mostly call overhead for the C++ applier, so that column flatters the kernel.
 
 In batch mode CatBoost wins every case except `text-lower-bow`. `Model::predict_many` runs the same
 per-row kernel and allocates only the result vector, so its batch time stays within a few percent
 of its single-row time; CatBoost's batch applier walks contiguous arrays and computes categorical
-combinations once per batch. The gap is 1.4–2.2x on text, 7–10x on float and 4.5–17x on
-categorical. The wrappers sit between: `catboost-sys` and `catboost-rust` add 25–30% to a single
-call over the raw C API and stay within 10% of it in batch (median), except on `float-shallow`,
-where a 16 ns call is nearly all overhead and they cost 4.6x and 6.2x; `catboost-rs` and
-`catboost-portable` add about 30% per call and 45–55% in batch because their batch API rebuilds the
-C arrays from owned rows inside the call.
+combinations once per batch. The gap is 1.5–10.4x on float, 4.6–17.5x on categorical, 0.92–2.2x on
+text and 3.9–5.1x on multiclass. Python-CatBoost stays closer to the C API: its batch median is
+0.81x the C++ one, because the binding keeps the whole batch inside the native applier.
+
+The wrappers sit between. `catboost-sys` and `catboost-rust` add 22–32% to a single call over the
+raw C API and stay within 10% of it in batch (median), except on `float-shallow`, where a 124 ns
+call is nearly all overhead and their batch cost is 4.9x and 6.5x; `catboost-rs` and
+`catboost-portable` add 25–29% per call and 48–60% in batch because their batch API rebuilds the C
+arrays from owned rows inside the call.
 
 Two caveats keep the text comparison asymmetric. The C++ adapter hashes categories and tokenizes
 text inside the timed call, while `symtree` prepares `Features` and Python pre-builds its `Pool`
 before the timer, so the batch text gap is an upper bound on the real difference. And
 `catboost-portable 0.1.2` does not link as published: its `libs.tar` is XZ while the build script
 extracts it with zstd, so its numbers come from a manually extracted archive. `catboost-rs` and
-`catboost-portable` have no text entry point and cover only the 14 cases without text.
+`catboost-portable` have no text entry point and allocate one value per row, so they are `—` on the
+text and multiclass cases; `catboost-sys` and `catboost-rust` score the full multiclass vector.
 
 These numbers are indicative, not a contract: latency is not part of the API, and a model plus a row
 vector always produce the same prediction.

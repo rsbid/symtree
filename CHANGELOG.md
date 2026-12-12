@@ -45,7 +45,9 @@ same prediction; the golden corpus only gains the two multiclass cases.
   at construction;
 - `Model::bias` returns a slice; a scalar model returns a one-element slice;
 - the benchmark harness scores a multiclass case through the vector API and reports the
-  result-vector allocation; the pinned `0.1.0` comparison tables are unchanged.
+  result-vector allocation;
+- the README performance tables are refreshed on all 30 corpus cases at `0.2.0`, with the run and
+  frequency samples committed under `ci/bench/results/`.
 
 ## [0.1.1] - 2026-12-12
 
