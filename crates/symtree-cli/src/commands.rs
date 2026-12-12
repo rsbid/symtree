@@ -160,7 +160,7 @@ fn bench(args: &BenchArgs, out: &mut impl Write) -> Result<(), CliError> {
     for _ in 0..args.rows {
         let verdict = model.verdict_vector_features(&row).map_err(CliError::Model)?;
         for value in verdict.raw() {
-            checksum += *value;
+            checksum += value.abs();
         }
     }
     let predict = predict_started.elapsed();
