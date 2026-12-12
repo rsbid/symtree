@@ -40,6 +40,13 @@ hash and text values prepared before the timed region. A multiclass model uses
 `Model::predict_vector` or `Model::predict_vector_features`, and every class is
 summed into the checksum.
 
+The per-row mode uses the single-call methods. The batch mode uses the reusable
+`Model::batch()` scorer and its `*_into` methods: the split plan and the scratch
+buffers are built before the timed region, and every timed call writes into the
+same caller-owned vector. That is the zero-allocation path a service should
+use; the convenience `*_many` methods are still timed at the allocation step,
+where they show the result vector they return.
+
 An empty line in `rows.tsv` is a row whose only field is an empty string, not a
 line to skip: `text-only-bow` contains one, and dropping it in only one harness
 silently changes the row cycle and the checksum.
@@ -49,18 +56,22 @@ silently changes the row cycle and the checksum.
 - **model load**: `Model::from_path` in milliseconds, separate from prediction;
 - **per-row**: a loop of `Model::predict` / `Model::predict_features` over the
   whole batch, or the vector equivalent for a multiclass model;
-- **batch**: one `Model::predict_many` / `Model::predict_many_features` call, or
+- **batch**: one `Batch::predict_many` / `Batch::predict_many_features` call, or
   the vector equivalent, over the whole batch;
 - **allocation**: allocation events and requested bytes for one single-row call
-  and for one batch call; a scalar call allocates nothing, the vector path
-  allocates its result vector;
+  and for one steady batch call; a scalar call allocates nothing, a steady
+  `Batch` call allocates nothing either, and the legacy `*_many` path allocates
+  its result vector plus the plan scratch;
 - **p99**: computed over the repeated runs, not over individual calls, so the
   timer overhead does not dominate;
 - **checksum**: the sum of all predictions, printed so the work cannot be
   optimized away.
 
-`speedup = per_row / batch`; a value near 1.0 is expected because the batch
-call reuses the same kernel per row and allocates only the result vector.
+`speedup = per_row / batch`. A float-only model whose kernel fits the stack
+buffer keeps the same per-row kernel, so its speedup stays near 1.0. A
+categorical, text or multiclass model batches the row-only work once per row
+(binarization, CTR projections and lookups) and reuses it in every tree, so its
+speedup is visibly above 1.0.
 
 ## Comparing with CatBoost and FFI
 
