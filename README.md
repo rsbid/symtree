@@ -164,7 +164,9 @@ on the same model files and rows: one thread, warmup excluded, model load report
 raw run is committed as
 [`ci/bench/results/2026-12-11-i9-12900h-2p5ghz.tsv`](https://github.com/rsbid/symtree/blob/main/ci/bench/results/2026-12-11-i9-12900h-2p5ghz.tsv)
 with the environment and the frequency samples in the `.toml` next to it; the commands are in
-`ci/bench/README.md`.
+`ci/bench/README.md`. The committed run covers the 28 cases that existed for `0.1.0`; the two
+multiclass cases added in `0.2.0` run through the same harness with the vector API and are not part
+of the pinned table below.
 
 Nanoseconds per row on a 12th Gen Intel Core i9-12900H pinned to one core at 2.5 GHz (governor
 `performance`, `intel_pstate/no_turbo=1`, 198 samples averaging 2489 MHz), CatBoost 1.2.10,

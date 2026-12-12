@@ -132,8 +132,9 @@ pub fn help() -> &'static str {
        -h, --help      print this help\n\
      \n\
      Float, categorical and text rows are read in the model's flat feature\n\
-     order. The timed call is `predict` for float-only models and\n\
-     `predict_features` when a model has categorical or text features.\n"
+     order. A one-value model is timed through `predict` or\n\
+     `predict_features`; a multiclass model uses `predict_vector` or\n\
+     `predict_vector_features` and sums every class into the checksum.\n"
 }
 
 #[cfg(test)]

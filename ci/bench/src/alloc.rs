@@ -1,7 +1,8 @@
 //! A counting global allocator.
 //!
-//! The benchmark needs to prove that a single prediction does not allocate and
-//! that a batch allocates only its result vector. A wrapper around the system
+//! The benchmark needs to prove that a scalar prediction does not allocate and
+//! that a batch allocates only its result vector. A multiclass prediction also
+//! allocates one result vector, which the report shows. A wrapper around the system
 //! allocator is enough; the counters are read outside the timed region.
 
 use std::alloc::{GlobalAlloc, Layout, System};

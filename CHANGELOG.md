@@ -31,7 +31,7 @@ same prediction; the golden corpus only gains the two multiclass cases.
   - `sym hash PATH` prints a stable 64-bit FNV-1a fingerprint of the model file;
   - `sym bench PATH [--rows N]` reports model load time and per-row latency on a synthetic row;
 - golden cases `multiclass` (float, 3 classes, `MultiClass`) and `multiclass-ovr` (one categorical
-  feature, 4 classes, `MultiClassOneVsAll`), checked against CatBoost's `Probability` prediction.
+  feature, 4 classes, `MultiClassOneVsAll`), checked against CatBoost's `Probability` prediction;
 
 ### Changed
 
@@ -43,7 +43,9 @@ same prediction; the golden corpus only gains the two multiclass cases.
   `FormatError::TreeShape`;
 - `Model::new` is crate-private and validates the dimension, the loss and every tree's leaf count
   at construction;
-- `Model::bias` returns a slice; a scalar model returns a one-element slice.
+- `Model::bias` returns a slice; a scalar model returns a one-element slice;
+- the benchmark harness scores a multiclass case through the vector API and reports the
+  result-vector allocation; the pinned `0.1.0` comparison tables are unchanged.
 
 ## [0.1.1] - 2026-12-12
 

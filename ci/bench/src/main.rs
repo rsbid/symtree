@@ -86,12 +86,66 @@ fn load_model(case: &Case, args: &Args) -> Result<(Model, f64), Box<dyn std::err
     Ok((model, load_ms))
 }
 
+/// The prediction call under test.
+///
+/// A one-value model uses the scalar API; a multiclass model uses the vector
+/// API and the absolute value of every output is summed into the checksum (the
+/// classes of one row can sum to zero). The vector path allocates its result
+/// vector by design, which the allocation column reports.
+enum Scores<'model> {
+    Scalar(&'model Model),
+    Vector(&'model Model),
+}
+
+impl<'model> Scores<'model> {
+    fn for_model(model: &'model Model) -> Self {
+        if model.dimension() == 1 { Self::Scalar(model) } else { Self::Vector(model) }
+    }
+
+    fn float(&self, row: &[f64]) -> Result<f64, symtree::Error> {
+        match self {
+            Self::Scalar(model) => model.predict(row),
+            Self::Vector(model) => Ok(model.predict_vector(row)?.iter().map(|v| v.abs()).sum()),
+        }
+    }
+
+    fn float_many(&self, rows: &[&[f64]]) -> Result<f64, symtree::Error> {
+        match self {
+            Self::Scalar(model) => Ok(model.predict_many(rows)?.iter().sum()),
+            Self::Vector(model) => {
+                Ok(model.predict_vector_many(rows)?.iter().flatten().map(|v| v.abs()).sum())
+            }
+        }
+    }
+
+    fn mixed(&self, row: &symtree::Features) -> Result<f64, symtree::Error> {
+        match self {
+            Self::Scalar(model) => model.predict_features(row),
+            Self::Vector(model) => {
+                Ok(model.predict_vector_features(row)?.iter().map(|v| v.abs()).sum())
+            }
+        }
+    }
+
+    fn mixed_many(&self, rows: &[symtree::Features]) -> Result<f64, symtree::Error> {
+        match self {
+            Self::Scalar(model) => Ok(model.predict_many_features(rows)?.iter().sum()),
+            Self::Vector(model) => Ok(model
+                .predict_vector_many_features(rows)?
+                .iter()
+                .flatten()
+                .map(|v| v.abs())
+                .sum()),
+        }
+    }
+}
+
 fn measure_float(
     context: &RunContext<'_>,
     source: &[Vec<f64>],
 ) -> Result<Measurement, Box<dyn std::error::Error>> {
     let args = context.args;
-    let model = context.model;
+    let scores = Scores::for_model(context.model);
     let rows = corpus::materialize(source, args.rows);
     let refs: Vec<&[f64]> = rows.iter().map(Vec::as_slice).collect();
     let first = refs.first().copied().ok_or("a benchmark case must have at least one row")?;
@@ -101,9 +155,9 @@ fn measure_float(
     let mut checksum = 0.0;
     for _ in 0..2 {
         for row in warm {
-            checksum += model.predict(row)?;
+            checksum += scores.float(row)?;
         }
-        checksum += model.predict_many(warm)?.iter().sum::<f64>();
+        checksum += scores.float_many(warm)?;
     }
 
     let mut per_row = Vec::with_capacity(args.reps);
@@ -111,7 +165,7 @@ fn measure_float(
         let start = Instant::now();
         let mut local = 0.0;
         for row in &refs {
-            local += model.predict(row)?;
+            local += scores.float(row)?;
         }
         per_row.push(nanoseconds_per_row(start.elapsed(), rows.len()));
         checksum += local;
@@ -120,15 +174,15 @@ fn measure_float(
     let mut batch = Vec::with_capacity(args.reps);
     for _ in 0..args.reps {
         let start = Instant::now();
-        let scores = model.predict_many(&refs)?;
+        let sum = scores.float_many(&refs)?;
         batch.push(nanoseconds_per_row(start.elapsed(), rows.len()));
-        checksum += scores.iter().sum::<f64>();
+        checksum += sum;
     }
 
-    let (single, predict_allocations) = alloc::measure(|| model.predict(first));
+    let (single, predict_allocations) = alloc::measure(|| scores.float(first));
     checksum += single?;
-    let (all, batch_allocations) = alloc::measure(|| model.predict_many(&refs));
-    checksum += all?.iter().sum::<f64>();
+    let (all, batch_allocations) = alloc::measure(|| scores.float_many(&refs));
+    checksum += all?;
     measurement(
         context.case,
         rows.len(),
@@ -142,7 +196,7 @@ fn measure_mixed(
     source: &[symtree::Features],
 ) -> Result<Measurement, Box<dyn std::error::Error>> {
     let args = context.args;
-    let model = context.model;
+    let scores = Scores::for_model(context.model);
     let rows = corpus::materialize(source, args.rows);
     let first = rows.first().ok_or("a benchmark case must have at least one row")?;
     let warm_rows = (rows.len() * args.warmup_percent / 100).max(1);
@@ -151,9 +205,9 @@ fn measure_mixed(
     let mut checksum = 0.0;
     for _ in 0..2 {
         for row in warm {
-            checksum += model.predict_features(row)?;
+            checksum += scores.mixed(row)?;
         }
-        checksum += model.predict_many_features(warm)?.iter().sum::<f64>();
+        checksum += scores.mixed_many(warm)?;
     }
 
     let mut per_row = Vec::with_capacity(args.reps);
@@ -161,7 +215,7 @@ fn measure_mixed(
         let start = Instant::now();
         let mut local = 0.0;
         for row in &rows {
-            local += model.predict_features(row)?;
+            local += scores.mixed(row)?;
         }
         per_row.push(nanoseconds_per_row(start.elapsed(), rows.len()));
         checksum += local;
@@ -170,15 +224,15 @@ fn measure_mixed(
     let mut batch = Vec::with_capacity(args.reps);
     for _ in 0..args.reps {
         let start = Instant::now();
-        let scores = model.predict_many_features(&rows)?;
+        let sum = scores.mixed_many(&rows)?;
         batch.push(nanoseconds_per_row(start.elapsed(), rows.len()));
-        checksum += scores.iter().sum::<f64>();
+        checksum += sum;
     }
 
-    let (single, predict_allocations) = alloc::measure(|| model.predict_features(first));
+    let (single, predict_allocations) = alloc::measure(|| scores.mixed(first));
     checksum += single?;
-    let (all, batch_allocations) = alloc::measure(|| model.predict_many_features(&rows));
-    checksum += all?.iter().sum::<f64>();
+    let (all, batch_allocations) = alloc::measure(|| scores.mixed_many(&rows));
+    checksum += all?;
     measurement(
         context.case,
         rows.len(),
@@ -228,4 +282,56 @@ fn measurement(
 
 fn nanoseconds_per_row(duration: Duration, rows: usize) -> f64 {
     duration.as_secs_f64() * 1e9 / rows as f64
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(clippy::expect_used, reason = "in tests a panic is a failed test")]
+
+    use std::path::Path;
+
+    use symtree::Model;
+
+    use super::Scores;
+
+    fn model(name: &str) -> Model {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../corpus/v1")
+            .join(name)
+            .join("model.cbm");
+        Model::from_path(path).expect("the corpus model loads")
+    }
+
+    #[test]
+    fn a_scalar_model_keeps_the_scalar_path() {
+        assert!(matches!(Scores::for_model(&model("float-shallow")), Scores::Scalar(_)));
+    }
+
+    #[test]
+    fn a_multiclass_model_is_scored_through_the_vector_api() {
+        let model = model("multiclass");
+        let scores = Scores::for_model(&model);
+        assert!(matches!(scores, Scores::Vector(_)));
+        let row = [0.0_f64, 0.0, 0.0, 0.0, 0.0];
+        let expected: f64 =
+            model.predict_vector(&row).expect("the row scores").iter().map(|v| v.abs()).sum();
+        assert_eq!(
+            scores.float(&row).expect("the row scores").to_bits(),
+            expected.to_bits(),
+            "the single row sums every class"
+        );
+        let rows = [row.as_slice()];
+        let expected: f64 = model
+            .predict_vector_many(&rows)
+            .expect("the rows score")
+            .iter()
+            .flatten()
+            .map(|v| v.abs())
+            .sum();
+        assert_eq!(
+            scores.float_many(&rows).expect("the rows score").to_bits(),
+            expected.to_bits(),
+            "the batch sums every class"
+        );
+    }
 }

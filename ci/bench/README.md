@@ -33,10 +33,12 @@ Options:
 | `--case NAME` | run only this case; repeatable |
 | `--format table\|tsv` | human table (default) or the comparison format |
 
-Float, categorical and text cases are benchmarked. A float-only model is
+Float, categorical and text cases are benchmarked. A one-value float model is
 scored through `Model::predict(&[f64])`; a model with categorical or text
-features is scored through `Model::predict_features(&Features)`, with the
-category hash and text values prepared before the timed region.
+features goes through `Model::predict_features(&Features)`, with the category
+hash and text values prepared before the timed region. A multiclass model uses
+`Model::predict_vector` or `Model::predict_vector_features`, and every class is
+summed into the checksum.
 
 An empty line in `rows.tsv` is a row whose only field is an empty string, not a
 line to skip: `text-only-bow` contains one, and dropping it in only one harness
@@ -45,12 +47,13 @@ silently changes the row cycle and the checksum.
 ## What is measured
 
 - **model load**: `Model::from_path` in milliseconds, separate from prediction;
-- **per-row**: a loop of `Model::predict` or `Model::predict_features` over the
-  whole batch;
-- **batch**: one `Model::predict_many` or `Model::predict_many_features` over
-  the whole batch;
+- **per-row**: a loop of `Model::predict` / `Model::predict_features` over the
+  whole batch, or the vector equivalent for a multiclass model;
+- **batch**: one `Model::predict_many` / `Model::predict_many_features` call, or
+  the vector equivalent, over the whole batch;
 - **allocation**: allocation events and requested bytes for one single-row call
-  and for one batch call;
+  and for one batch call; a scalar call allocates nothing, the vector path
+  allocates its result vector;
 - **p99**: computed over the repeated runs, not over individual calls, so the
   timer overhead does not dominate;
 - **checksum**: the sum of all predictions, printed so the work cannot be
