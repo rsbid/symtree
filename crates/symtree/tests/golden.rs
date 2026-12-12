@@ -165,6 +165,7 @@ fn check_model(case: &Case, label: &str, model: &Model) {
             );
         }
         check_probability(case, &ctx, (verdict.probability(), expected.probability.as_deref()));
+        check_argmax(&ctx, &verdict, &expected.raw);
         assert_eq!(
             predicted_leaves,
             *case.leaves.get(row_index).expect("row index is in range"),
@@ -232,6 +233,35 @@ fn check_probability(case: &Case, ctx: &RowContext<'_>, values: (Option<&[f64]>,
             "{name}/{label} row {row_index}: probability expected {expected:?}, got {actual:?}"
         ),
     }
+}
+
+/// Pin `argmax`: the reference raw vector decides the class, and for a
+/// monotone link (softmax or sigmoid) the probability vector must agree.
+fn check_argmax(ctx: &RowContext<'_>, verdict: &VectorVerdict, expected_raw: &[f64]) {
+    let RowContext { name, label, index: row_index, .. } = *ctx;
+    let expected = argmax(expected_raw);
+    assert_eq!(
+        verdict.argmax(),
+        expected,
+        "{name}/{label} row {row_index}: argmax differs from the reference"
+    );
+    if let Some(probability) = verdict.probability() {
+        assert_eq!(
+            argmax(probability),
+            expected,
+            "{name}/{label} row {row_index}: the probability argmax differs from the raw one"
+        );
+    }
+}
+
+fn argmax(values: &[f64]) -> Option<usize> {
+    let mut winner = None;
+    for (index, value) in values.iter().enumerate() {
+        if winner.is_none_or(|(_, best)| *value > best) {
+            winner = Some((index, *value));
+        }
+    }
+    winner.map(|(index, _value)| index)
 }
 
 fn check_scalar(ctx: &RowContext<'_>, model: &Model, verdict: &VectorVerdict) {
