@@ -310,14 +310,18 @@ impl VectorVerdict {
 pub struct FeatureMap {
     kinds: Vec<FeatureKind>,
     names: Vec<Option<String>>,
+    /// Cached because every float call needs it; a linear scan of `kinds` on
+    /// each row is measurable in a batch.
+    first_non_float: Option<usize>,
 }
 
 impl FeatureMap {
     /// Build the map from one slot per feature, so the kind list and the name
     /// list cannot disagree in length.
     pub(crate) fn new(slots: Vec<(FeatureKind, Option<String>)>) -> Self {
-        let (kinds, names) = slots.into_iter().unzip();
-        Self { kinds, names }
+        let (kinds, names): (Vec<FeatureKind>, Vec<Option<String>>) = slots.into_iter().unzip();
+        let first_non_float = kinds.iter().position(|kind| !matches!(kind, FeatureKind::Float(_)));
+        Self { kinds, names, first_non_float }
     }
 
     /// Number of features the model expects in a row.
@@ -397,8 +401,8 @@ impl FeatureMap {
 
     /// The first feature that is not a float, used to reject `predict(&[f64])`.
     #[must_use]
-    pub(crate) fn first_non_float(&self) -> Option<usize> {
-        self.kinds.iter().position(|kind| !matches!(kind, FeatureKind::Float(_)))
+    pub(crate) const fn first_non_float(&self) -> Option<usize> {
+        self.first_non_float
     }
 
     fn indices_where<'map>(

@@ -290,7 +290,7 @@ impl CtrTable {
         Ok(())
     }
 
-    fn lookup(&self, hash: u64) -> Option<u32> {
+    pub(crate) fn lookup(&self, hash: u64) -> Option<u32> {
         let position = self.entries.binary_search_by_key(&hash, |(stored, _)| *stored).ok()?;
         self.entries.get(position).map(|(_hash, index)| *index)
     }
@@ -300,7 +300,7 @@ impl CtrTable {
         clippy::indexing_slicing,
         reason = "the table validates every bucket index against the blob length at load"
     )]
-    fn value(&self, feature: &CtrFeature, bucket: Option<u32>) -> f32 {
+    pub(crate) fn value(&self, feature: &CtrFeature, bucket: Option<u32>) -> f32 {
         let calc = |count: f32, total: f32| -> f32 {
             let ratio = (count + feature.prior_num) / (total + feature.prior_denom);
             (ratio + feature.shift) * feature.scale

@@ -47,6 +47,11 @@ mod assemble;
     clippy::redundant_pub_crate,
     reason = "the module is crate-private; `pub` would trip `unreachable_pub`"
 )]
+mod batch;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "the module is crate-private; `pub` would trip `unreachable_pub`"
+)]
 mod cbm;
 #[expect(
     clippy::redundant_pub_crate,
@@ -106,6 +111,7 @@ mod text;
 )]
 mod types;
 
+pub use batch::Batch;
 pub use error::{Error, FormatError, ShapeError, UnsupportedError};
 pub use features::Features;
 pub use loss::Loss;
