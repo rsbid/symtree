@@ -7,7 +7,9 @@ All notable changes to this project are documented here. The format follows
 Predictions are part of the public contract: a change that moves the number produced for an
 existing model is a minor release before 1.0, with a `BREAKING CHANGE:` note.
 
-## [Unreleased]
+## [0.1.1] - 2026-12-12
+
+Docs and benchmark only: the crate sources and every prediction are identical to `0.1.0`.
 
 ### Added
 
