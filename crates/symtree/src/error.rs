@@ -50,6 +50,12 @@ pub enum ShapeError {
         /// Flat position of the feature.
         index: usize,
     },
+    /// A scalar prediction was requested from a model that produces one value
+    /// per class. The vector methods expose it without truncation.
+    ScalarOutput {
+        /// Number of values the model produces.
+        dimension: usize,
+    },
 }
 
 /// Why a well-formed model is outside the supported surface.
@@ -108,6 +114,12 @@ impl fmt::Display for ShapeError {
             Self::NanForbidden => formatter.write_str("NaN is forbidden for this feature"),
             Self::FeatureType { index } => {
                 write!(formatter, "feature {index} has the wrong kind of value")
+            }
+            Self::ScalarOutput { dimension } => {
+                write!(
+                    formatter,
+                    "the model produces {dimension} values; use the vector prediction methods"
+                )
             }
         }
     }
@@ -218,6 +230,10 @@ mod tests {
         assert_eq!(
             ShapeError::FeatureType { index: 2 }.to_string(),
             "feature 2 has the wrong kind of value"
+        );
+        assert_eq!(
+            ShapeError::ScalarOutput { dimension: 3 }.to_string(),
+            "the model produces 3 values; use the vector prediction methods"
         );
     }
 

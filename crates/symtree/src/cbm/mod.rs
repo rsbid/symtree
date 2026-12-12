@@ -15,7 +15,7 @@
 mod flatbuffers;
 mod text;
 
-use self::flatbuffers::{Buffer, Table, Vector};
+use self::flatbuffers::{Buffer, Table};
 use crate::assemble::{
     self, CatSpec, CtrSpec, EstimatedSpec, FeatureSpec, FloatSpec, OneHotSpec, RawProjection,
     RawTree, TextSpec,
@@ -24,8 +24,8 @@ use crate::ctr::{CtrBaseKey, CtrTable, CtrType, CtrValues};
 use crate::error::{Error, FormatError, UnsupportedError};
 use crate::json;
 use crate::limits::{
-    MAX_BORDERS, MAX_CATEGORICAL_VALUES, MAX_CORE_BYTES, MAX_CTR_BUCKETS, MAX_CTR_TABLES,
-    MAX_DEPTH, MAX_FEATURES, MAX_TREES,
+    MAX_APPROX_DIMENSION, MAX_BORDERS, MAX_CATEGORICAL_VALUES, MAX_CORE_BYTES, MAX_CTR_BUCKETS,
+    MAX_CTR_TABLES, MAX_DEPTH, MAX_FEATURES, MAX_TREES,
 };
 use crate::loss::Loss;
 use crate::model::{Model, ModelParts, ScaleAndBias};
@@ -53,17 +53,15 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Model, Error> {
     let trees = buffer.table_field(root, 1)?.ok_or(FormatError::MissingField)?;
     let parts = read_part_ids(buffer, root)?;
     let loss = parse_loss(find_params(buffer, root)?)?;
-    if buffer.i32_field(trees, 0)?.unwrap_or(1_i32) != 1_i32 {
-        return Err(UnsupportedError::Loss.into());
-    }
+    let dimension = read_dimension(buffer, trees)?;
     reject_unsupported_tables(buffer, trees)?;
     let features = read_features(buffer, trees)?;
     let parts = read_tables(&parts, tail)?;
     let layout = assemble::layout(&features, parts.ctr, parts.text)?;
-    let raw = read_forest(buffer, trees)?;
-    let forest = assemble::build_trees(&raw, &layout.bins)?;
-    let scale_and_bias = read_scale_and_bias(buffer, trees)?;
-    Ok(Model::new(ModelParts {
+    let raw = read_forest(buffer, trees, dimension)?;
+    let forest = assemble::build_trees(&raw, &layout.bins, dimension)?;
+    let scale_and_bias = read_scale_and_bias(buffer, trees, dimension)?;
+    Model::new(ModelParts {
         trees: forest,
         features: layout.features,
         scale_and_bias,
@@ -72,7 +70,7 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Model, Error> {
         ctr_tables: layout.ctr_tables,
         estimated: layout.estimated,
         text: layout.text,
-    }))
+    })
 }
 
 /// Split `CBM1` from its `FlatBuffers` core, checking the declared core length.
@@ -371,6 +369,20 @@ fn parse_loss(params: Option<&str>) -> Result<Loss, Error> {
     json::loss_from_params(document.as_object()?)
 }
 
+/// `ApproxDimension` (field 0 of `TModelTrees`) is the number of values one
+/// prediction produces. CatBoost defaults it to one.
+fn read_dimension(buffer: Buffer<'_>, table: Table) -> Result<usize, Error> {
+    let value = buffer.i32_field(table, 0_usize)?.unwrap_or(1_i32);
+    let dimension = usize::try_from(value).map_err(|_error| FormatError::TreeShape)?;
+    if dimension == 0 {
+        return Err(FormatError::TreeShape.into());
+    }
+    if dimension > MAX_APPROX_DIMENSION {
+        return Err(FormatError::LimitExceeded.into());
+    }
+    Ok(dimension)
+}
+
 /// Reject the structures this crate deliberately does not read, before any
 /// feature vector is sized.
 fn reject_unsupported_tables(buffer: Buffer<'_>, table: Table) -> Result<(), Error> {
@@ -619,16 +631,16 @@ struct Forest {
     leaves: Vec<f64>,
 }
 
-fn read_forest(buffer: Buffer<'_>, table: Table) -> Result<Vec<RawTree>, Error> {
+fn read_forest(buffer: Buffer<'_>, table: Table, dimension: usize) -> Result<Vec<RawTree>, Error> {
     let sizes = read_sizes(buffer, table)?;
     let offsets = read_offsets(buffer, table, &sizes)?;
     let splits = read_splits(buffer, table, &sizes)?;
-    let leaves = read_leaves(buffer, table, &sizes)?;
+    let leaves = read_leaves(buffer, table, &sizes, dimension)?;
     let forest = Forest { sizes, offsets, splits, leaves };
-    build_forest(&forest)
+    build_forest(&forest, dimension)
 }
 
-fn build_forest(forest: &Forest) -> Result<Vec<RawTree>, Error> {
+fn build_forest(forest: &Forest, dimension: usize) -> Result<Vec<RawTree>, Error> {
     let mut trees = Vec::with_capacity(forest.sizes.len());
     let mut leaf_offset = 0_usize;
     for (tree_index, depth) in forest.sizes.iter().copied().enumerate() {
@@ -639,7 +651,8 @@ fn build_forest(forest: &Forest) -> Result<Vec<RawTree>, Error> {
             let raw = *forest.splits.get(position).ok_or(FormatError::TreeShape)?;
             splits.push(usize::try_from(raw).map_err(|_error| FormatError::TreeShape)?);
         }
-        let end = leaf_offset.checked_add(leaf_count(depth)?).ok_or(FormatError::TreeShape)?;
+        let count = leaf_count(depth)?.checked_mul(dimension).ok_or(FormatError::LimitExceeded)?;
+        let end = leaf_offset.checked_add(count).ok_or(FormatError::TreeShape)?;
         let leaves = forest.leaves.get(leaf_offset..end).ok_or(FormatError::TreeShape)?.to_vec();
         trees.push(RawTree { splits, leaves });
         leaf_offset = end;
@@ -741,10 +754,14 @@ fn read_splits(buffer: Buffer<'_>, table: Table, sizes: &[usize]) -> Result<Vec<
     Ok(splits)
 }
 
-fn read_leaves(buffer: Buffer<'_>, table: Table, sizes: &[usize]) -> Result<Vec<f64>, Error> {
+fn read_leaves(
+    buffer: Buffer<'_>,
+    table: Table,
+    sizes: &[usize],
+    dimension: usize,
+) -> Result<Vec<f64>, Error> {
     let expected = sizes.iter().try_fold(0_usize, |sum, depth| {
-        let shift = u32::try_from(*depth).map_err(|_error| FormatError::LimitExceeded)?;
-        let count = 1_usize.checked_shl(shift).ok_or(FormatError::LimitExceeded)?;
+        let count = leaf_count(*depth)?.checked_mul(dimension).ok_or(FormatError::LimitExceeded)?;
         sum.checked_add(count).ok_or(FormatError::LimitExceeded)
     })?;
     let Some(vector) = buffer.vector(table, 8_usize, 8_usize)? else {
@@ -768,24 +785,33 @@ fn read_leaves(buffer: Buffer<'_>, table: Table, sizes: &[usize]) -> Result<Vec<
     Ok(leaves)
 }
 
-fn read_scale_and_bias(buffer: Buffer<'_>, table: Table) -> Result<ScaleAndBias, Error> {
+fn read_scale_and_bias(
+    buffer: Buffer<'_>,
+    table: Table,
+    dimension: usize,
+) -> Result<ScaleAndBias, Error> {
     let scale = buffer.f64_field(table, 14_usize)?.unwrap_or(1.0_f64);
     let fallback = buffer.f64_field(table, 15_usize)?.unwrap_or(0.0_f64);
     let multi_bias = buffer.vector(table, 16_usize, 8_usize)?;
-    check_bias_length(multi_bias.map(Vector::len))?;
     let bias = match multi_bias {
-        Some(vector) if vector.len() == 1_usize => buffer.f64_element(vector, 0_usize)?,
-        Some(_) | None => fallback,
+        Some(vector) if vector.len() > 0_usize => {
+            if vector.len() != dimension {
+                return Err(FormatError::TreeShape.into());
+            }
+            let mut bias = Vec::with_capacity(dimension);
+            for index in 0_usize..dimension {
+                bias.push(buffer.f64_element(vector, index)?);
+            }
+            bias
+        }
+        Some(_) | None => {
+            if dimension != 1 && fallback != 0.0_f64 {
+                return Err(FormatError::TreeShape.into());
+            }
+            vec![fallback; dimension]
+        }
     };
-    Ok(ScaleAndBias::new(scale, bias)?)
-}
-
-/// The scalar API exposes one bias; a longer `MultiBias` vector is a multiclass model.
-const fn check_bias_length(length: Option<usize>) -> Result<(), UnsupportedError> {
-    match length {
-        None | Some(0_usize | 1_usize) => Ok(()),
-        Some(_longer) => Err(UnsupportedError::Loss),
-    }
+    Ok(ScaleAndBias::with_bias(scale, bias)?)
 }
 
 fn leaf_count(depth: usize) -> Result<usize, FormatError> {
@@ -801,7 +827,7 @@ mod tests {
 
     use super::flatbuffers::Buffer;
     use super::{
-        check_bias_length, derive_offsets, feature_name, insert_param, nan_mode, read, read_tables,
+        derive_offsets, feature_name, insert_param, nan_mode, read, read_tables,
         reject_unsupported_tables,
     };
     use crate::error::{Error, FormatError, UnsupportedError};
@@ -1086,18 +1112,10 @@ mod tests {
     }
 
     #[test]
-    fn a_multiclass_bias_vector_is_rejected_at_load() {
+    fn a_bias_vector_must_match_the_approx_dimension() {
         let mut bytes = fixture();
         mutate_vector_length(&mut bytes, 16_usize, 8_usize, 2_u32);
-        assert!(matches!(read(&bytes), Err(Error::Unsupported(UnsupportedError::Loss))));
-    }
-
-    #[test]
-    fn a_multiclass_bias_vector_is_unsupported() {
-        assert!(matches!(check_bias_length(None), Ok(())));
-        assert!(matches!(check_bias_length(Some(0_usize)), Ok(())));
-        assert!(matches!(check_bias_length(Some(1_usize)), Ok(())));
-        assert!(matches!(check_bias_length(Some(2_usize)), Err(UnsupportedError::Loss)));
+        assert!(matches!(read(&bytes), Err(Error::Format(FormatError::TreeShape))));
     }
 
     #[test]

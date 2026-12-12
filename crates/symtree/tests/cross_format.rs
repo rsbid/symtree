@@ -36,6 +36,8 @@ fn check_case(directory: &Path) {
     assert_eq!(manifest.rows, rows.len(), "{name}: manifest row count differs");
     assert_eq!(manifest.trees, json.trees(), "{name}: manifest tree count differs");
     assert_eq!(cbm.trees(), json.trees(), "{name}: tree count differs");
+    assert_eq!(manifest.dimension, cbm.dimension(), "{name}: manifest output dimension differs");
+    assert_eq!(cbm.loss().name(), manifest.loss, "{name}: manifest loss differs");
     assert_eq!(cbm.features(), json.features(), "{name}: feature map differs");
     assert_eq!(cbm.loss(), json.loss(), "{name}: loss differs");
     assert!(!rows.is_empty(), "{name}: a case must contain at least one row");
@@ -58,23 +60,23 @@ impl Comparison<'_> {
         let name = self.name;
         let from_cbm = self
             .cbm
-            .verdict_features(&features(row))
+            .verdict_vector_features(&features(row))
             .unwrap_or_else(|error| panic!("{name} row {row_index}: {error}"));
         let from_json = self
             .json
-            .verdict_features(&features(row))
+            .verdict_vector_features(&features(row))
             .unwrap_or_else(|error| panic!("{name} row {row_index}: {error}"));
-        assert!(
-            close(
-                from_cbm.raw(),
-                from_json.raw(),
-                self.tolerances.raw_abs,
-                self.tolerances.raw_rel
-            ),
-            "{name} row {row_index}: cbm raw {}, json raw {}",
-            from_cbm.raw(),
-            from_json.raw()
+        assert_eq!(
+            from_cbm.raw().len(),
+            from_json.raw().len(),
+            "{name} row {row_index}: raw shapes differ"
         );
+        for (value_index, (cbm, json)) in from_cbm.raw().iter().zip(from_json.raw()).enumerate() {
+            assert!(
+                close(*cbm, *json, self.tolerances.raw_abs, self.tolerances.raw_rel),
+                "{name} row {row_index} value {value_index}: cbm raw {cbm}, json raw {json}"
+            );
+        }
         self.check_probability(from_cbm.probability(), from_json.probability(), row_index);
         self.check_float_api(row, row_index);
         let cbm_leaves = self
@@ -88,14 +90,23 @@ impl Comparison<'_> {
         assert_eq!(cbm_leaves, json_leaves, "{name} row {row_index}: leaf indices differ");
     }
 
-    fn check_probability(&self, cbm: Option<f64>, json: Option<f64>, row_index: usize) {
+    fn check_probability(&self, cbm: Option<&[f64]>, json: Option<&[f64]>, row_index: usize) {
         let name = self.name;
         match (cbm, json) {
             (None, None) => {}
-            (Some(cbm), Some(json)) => assert!(
-                (cbm - json).abs() <= self.tolerances.probability_abs,
-                "{name} row {row_index}: cbm probability {cbm}, json probability {json}"
-            ),
+            (Some(cbm), Some(json)) => {
+                assert_eq!(
+                    cbm.len(),
+                    json.len(),
+                    "{name} row {row_index}: probability shapes differ"
+                );
+                for (value_index, (cbm_value, json_value)) in cbm.iter().zip(json).enumerate() {
+                    assert!(
+                        (*cbm_value - *json_value).abs() <= self.tolerances.probability_abs,
+                        "{name} row {row_index} value {value_index}: cbm probability {cbm_value}, json probability {json_value}"
+                    );
+                }
+            }
             (cbm, json) => panic!(
                 "{name} row {row_index}: probability shape differs: cbm {cbm:?}, json {json:?}"
             ),
@@ -110,15 +121,22 @@ impl Comparison<'_> {
         let row = floats(row);
         let cbm = self
             .cbm
-            .verdict(&row)
+            .verdict_vector(&row)
             .unwrap_or_else(|error| panic!("{name} row {row_index}: {error}"));
         let json = self
             .json
-            .verdict(&row)
+            .verdict_vector(&row)
             .unwrap_or_else(|error| panic!("{name} row {row_index}: {error}"));
-        assert!(
-            close(cbm.raw(), json.raw(), self.tolerances.raw_abs, self.tolerances.raw_rel),
-            "{name} row {row_index}: the float API disagrees between formats"
+        assert_eq!(
+            cbm.raw().len(),
+            json.raw().len(),
+            "{name} row {row_index}: float shapes differ"
         );
+        for (value_index, (cbm_value, json_value)) in cbm.raw().iter().zip(json.raw()).enumerate() {
+            assert!(
+                close(*cbm_value, *json_value, self.tolerances.raw_abs, self.tolerances.raw_rel),
+                "{name} row {row_index} value {value_index}: the float API disagrees between formats"
+            );
+        }
     }
 }

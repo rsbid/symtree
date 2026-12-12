@@ -183,17 +183,44 @@ impl FloatKernel {
         let mut raw = 0.0_f64;
         for (tree_index, fast) in self.trees.iter().enumerate() {
             let tree_leaves = leaves.tree(tree_index).ok_or(FormatError::TreeShape)?;
-            let mut index = 0_usize;
-            for (position, split) in fast.splits.iter().take(usize::from(fast.depth)).enumerate() {
-                let bin = *bins.get(usize::from(split.slot)).ok_or(FormatError::TreeShape)?;
-                index |= usize::from(bin > split.threshold) << position;
-            }
+            let index = leaf_index_of(fast, bins)?;
             raw += *tree_leaves.get(index).ok_or(FormatError::TreeShape)?;
         }
         Ok(raw)
     }
 
-    fn fill_bins(&self, values: &[f64], bins: &mut [u32]) -> Result<(), Error> {
+    /// Sum the per-class leaf blocks of a multiclass model into `output`.
+    ///
+    /// The leaf layout is leaf-major: a tree's block is
+    /// `leaf * dimension + value`. `bins` must come from [`Self::fill_bins`].
+    pub(crate) fn sum_vector(
+        &self,
+        bins: &[u32],
+        leaves: Leaves<'_>,
+        output: &mut [f64],
+    ) -> Result<(), Error> {
+        if self.trees.len() != leaves.tree_count() {
+            return Err(FormatError::TreeShape.into());
+        }
+        let dimension = output.len();
+        if dimension == 0 {
+            return Err(FormatError::TreeShape.into());
+        }
+
+        for (tree_index, fast) in self.trees.iter().enumerate() {
+            let tree_leaves = leaves.tree(tree_index).ok_or(FormatError::TreeShape)?;
+            let index = leaf_index_of(fast, bins)?;
+            let start = index.checked_mul(dimension).ok_or(FormatError::TreeShape)?;
+            let end = start.checked_add(dimension).ok_or(FormatError::TreeShape)?;
+            let block = tree_leaves.get(start..end).ok_or(FormatError::TreeShape)?;
+            for (slot, value) in output.iter_mut().zip(block) {
+                *slot += *value;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fill_bins(&self, values: &[f64], bins: &mut [u32]) -> Result<(), Error> {
         for (slot, flat) in self.slots.iter().enumerate() {
             let value =
                 values.get(*flat).copied().ok_or(ShapeError::FeatureType { index: *flat })?;
@@ -218,6 +245,15 @@ fn nan_bin(mode: NanMode, borders: usize) -> Result<u32, Error> {
         NanMode::Max => u32::try_from(borders).map_err(|_error| FormatError::LimitExceeded.into()),
         NanMode::Forbidden => Err(ShapeError::NanForbidden.into()),
     }
+}
+
+fn leaf_index_of(tree: &FastTree, bins: &[u32]) -> Result<usize, Error> {
+    let mut index = 0_usize;
+    for (position, split) in tree.splits.iter().take(usize::from(tree.depth)).enumerate() {
+        let bin = *bins.get(usize::from(split.slot)).ok_or(FormatError::TreeShape)?;
+        index |= usize::from(bin > split.threshold) << position;
+    }
+    Ok(index)
 }
 
 #[cfg(test)]
@@ -255,6 +291,7 @@ mod tests {
             estimated: Vec::new(),
             text: None,
         })
+        .expect("model is valid")
     }
 
     #[test]
@@ -315,7 +352,8 @@ mod tests {
             ctr_tables: Vec::new(),
             estimated: Vec::new(),
             text: None,
-        });
+        })
+        .expect("model is valid");
         assert!(model.float_kernel.is_none());
         assert_eq!(model.predict(&[1.0; 65]).expect("score").to_bits(), 65.0_f64.to_bits());
     }

@@ -14,7 +14,7 @@ use std::fs;
 use std::path::Path;
 
 use support::{Manifest, RowValue, close, features, floats, read_rows};
-use symtree::{Features, Model};
+use symtree::{Error, Features, Model, ShapeError, VectorVerdict};
 
 /// One case directory with everything the gate compares against.
 struct Case {
@@ -25,10 +25,10 @@ struct Case {
     leaves: Vec<Vec<usize>>,
 }
 
-/// One row of `expected.tsv`.
+/// One row of `expected.tsv`: one value per class, comma separated.
 struct Expected {
-    raw: f64,
-    probability: Option<f64>,
+    raw: Vec<f64>,
+    probability: Option<Vec<f64>>,
 }
 
 #[test]
@@ -116,6 +116,15 @@ fn check_case(directory: &Path) {
     }
 }
 
+/// Where one corpus row sits, carried into every panic message.
+#[derive(Clone, Copy)]
+struct RowContext<'row> {
+    name: &'row str,
+    label: &'row str,
+    index: usize,
+    row: &'row [RowValue],
+}
+
 fn check_model(case: &Case, label: &str, model: &Model) {
     let name = case.name.as_str();
     assert_eq!(
@@ -124,102 +133,164 @@ fn check_model(case: &Case, label: &str, model: &Model) {
         "{name}/{label}: tree count differs from the manifest"
     );
     assert_eq!(
+        model.dimension(),
+        case.manifest.dimension,
+        "{name}/{label}: output dimension differs from the manifest"
+    );
+    assert_eq!(
+        model.loss().name(),
+        case.manifest.loss,
+        "{name}/{label}: loss differs from the manifest"
+    );
+    assert_eq!(
         case.rows.first().map(Vec::len),
         Some(model.features().len()),
         "{name}/{label}: row width differs from the model"
     );
     let tolerances = &case.manifest.tolerances;
-    let mut batch_scores: Vec<f64> = Vec::with_capacity(case.rows.len());
+    let mut batch_scores: Vec<Vec<f64>> = Vec::with_capacity(case.rows.len());
     for (row_index, row) in case.rows.iter().enumerate() {
-        let (verdict, predicted, predicted_leaves) = predict(model, row, row_index, name, label);
+        let ctx = RowContext { name, label, index: row_index, row };
+        let (verdict, predicted_leaves) = predict_vector(model, &ctx);
         let expected = case.expected.get(row_index).expect("row index is in range");
-        assert!(
-            close(verdict.raw(), expected.raw, tolerances.raw_abs, tolerances.raw_rel),
-            "{name}/{label} row {row_index}: raw expected {}, got {}",
-            expected.raw,
-            verdict.raw()
-        );
-        match (verdict.probability(), expected.probability) {
-            (None, None) => {}
-            (Some(actual), Some(wanted)) => assert!(
-                (actual - wanted).abs() <= tolerances.probability_abs,
-                "{name}/{label} row {row_index}: probability expected {wanted}, got {actual}"
-            ),
-            (actual, wanted) => {
-                panic!(
-                    "{name}/{label} row {row_index}: probability expected {wanted:?}, got {actual:?}"
-                )
-            }
-        }
         assert_eq!(
-            predicted.to_bits(),
-            verdict.raw().to_bits(),
-            "{name}/{label} row {row_index}: predict and verdict disagree"
+            verdict.raw().len(),
+            expected.raw.len(),
+            "{name}/{label} row {row_index}: raw vector width differs"
         );
+        for (value_index, (actual, wanted)) in verdict.raw().iter().zip(&expected.raw).enumerate() {
+            assert!(
+                close(*actual, *wanted, tolerances.raw_abs, tolerances.raw_rel),
+                "{name}/{label} row {row_index} value {value_index}: raw expected {wanted}, got {actual}"
+            );
+        }
+        check_probability(case, &ctx, (verdict.probability(), expected.probability.as_deref()));
         assert_eq!(
             predicted_leaves,
             *case.leaves.get(row_index).expect("row index is in range"),
             "{name}/{label} row {row_index}: leaf indices differ"
         );
-        batch_scores.push(verdict.raw());
+        check_scalar(&ctx, model, &verdict);
+        batch_scores.push(verdict.raw().to_vec());
     }
-    let batch = predict_batch(model, &case.rows);
+    let batch = predict_vector_batch(model, &case.rows);
     assert_eq!(batch.len(), batch_scores.len(), "{name}/{label}: batch length");
     for (row_index, (single, batched)) in batch_scores.iter().zip(batch.iter()).enumerate() {
-        assert_eq!(
-            single.to_bits(),
-            batched.to_bits(),
-            "{name}/{label} row {row_index}: predict_many differs from predict"
-        );
+        assert_eq!(single.len(), batched.len(), "{name}/{label} row {row_index}: batch width");
+        for (value_index, (single_value, batched_value)) in single.iter().zip(batched).enumerate() {
+            assert_eq!(
+                single_value.to_bits(),
+                batched_value.to_bits(),
+                "{name}/{label} row {row_index} value {value_index}: vector batch differs"
+            );
+        }
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the helper carries the case context used in every panic message"
-)]
-fn predict(
-    model: &Model,
-    row: &[RowValue],
-    row_index: usize,
-    name: &str,
-    label: &str,
-) -> (symtree::Verdict, f64, Vec<usize>) {
+fn predict_vector(model: &Model, ctx: &RowContext<'_>) -> (VectorVerdict, Vec<usize>) {
+    let RowContext { name, label, index: row_index, row } = *ctx;
     if model.features().has_categories() || model.features().has_text() {
         let row = features(row);
         let verdict = model
-            .verdict_features(&row)
-            .unwrap_or_else(|error| panic!("{name}/{label} row {row_index}: {error}"));
-        let predicted = model
-            .predict_features(&row)
+            .verdict_vector_features(&row)
             .unwrap_or_else(|error| panic!("{name}/{label} row {row_index}: {error}"));
         let leaves = model
             .leaf_indexes_features(&row)
             .unwrap_or_else(|error| panic!("{name}/{label} row {row_index}: {error}"));
-        (verdict, predicted, leaves)
+        (verdict, leaves)
     } else {
         let row = floats(row);
         let verdict = model
-            .verdict(&row)
-            .unwrap_or_else(|error| panic!("{name}/{label} row {row_index}: {error}"));
-        let predicted = model
-            .predict(&row)
+            .verdict_vector(&row)
             .unwrap_or_else(|error| panic!("{name}/{label} row {row_index}: {error}"));
         let leaves = model
             .leaf_indexes(&row)
             .unwrap_or_else(|error| panic!("{name}/{label} row {row_index}: {error}"));
-        (verdict, predicted, leaves)
+        (verdict, leaves)
     }
 }
 
-fn predict_batch(model: &Model, rows: &[Vec<RowValue>]) -> Vec<f64> {
+fn check_probability(case: &Case, ctx: &RowContext<'_>, values: (Option<&[f64]>, Option<&[f64]>)) {
+    let RowContext { name, label, index: row_index, .. } = *ctx;
+    let tolerance = case.manifest.tolerances.probability_abs;
+    match values {
+        (None, None) => {}
+        (Some(actual), Some(expected)) => {
+            assert_eq!(
+                actual.len(),
+                expected.len(),
+                "{name}/{label} row {row_index}: probability width differs"
+            );
+            for (value_index, (actual_value, wanted)) in actual.iter().zip(expected).enumerate() {
+                assert!(
+                    (actual_value - wanted).abs() <= tolerance,
+                    "{name}/{label} row {row_index} value {value_index}: probability expected {wanted}, got {actual_value}"
+                );
+            }
+        }
+        (actual, expected) => panic!(
+            "{name}/{label} row {row_index}: probability expected {expected:?}, got {actual:?}"
+        ),
+    }
+}
+
+fn check_scalar(ctx: &RowContext<'_>, model: &Model, verdict: &VectorVerdict) {
+    let RowContext { name, label, index: row_index, row } = *ctx;
+    if model.dimension() == 1 {
+        let (predicted, probability) =
+            if model.features().has_categories() || model.features().has_text() {
+                let row = features(row);
+                let predicted = model
+                    .predict_features(&row)
+                    .unwrap_or_else(|error| panic!("{name}/{label} row {row_index}: {error}"));
+                let probability = model
+                    .verdict_features(&row)
+                    .unwrap_or_else(|error| panic!("{name}/{label} row {row_index}: {error}"))
+                    .probability();
+                (predicted, probability)
+            } else {
+                let row = floats(row);
+                let predicted = model
+                    .predict(&row)
+                    .unwrap_or_else(|error| panic!("{name}/{label} row {row_index}: {error}"));
+                let probability = model
+                    .verdict(&row)
+                    .unwrap_or_else(|error| panic!("{name}/{label} row {row_index}: {error}"))
+                    .probability();
+                (predicted, probability)
+            };
+        assert_eq!(
+            predicted.to_bits(),
+            verdict.raw().first().copied().unwrap_or(f64::NAN).to_bits(),
+            "{name}/{label} row {row_index}: scalar predict and vector raw disagree"
+        );
+        assert_eq!(
+            probability.map(f64::to_bits),
+            verdict.probability().and_then(|values| values.first().copied()).map(f64::to_bits),
+            "{name}/{label} row {row_index}: scalar and vector probability disagree"
+        );
+    } else {
+        let scalar = if model.features().has_categories() || model.features().has_text() {
+            model.predict_features(&features(row))
+        } else {
+            model.predict(&floats(row))
+        };
+        assert!(
+            matches!(scalar, Err(Error::Shape(ShapeError::ScalarOutput { dimension }))
+                if dimension == model.dimension()),
+            "{name}/{label} row {row_index}: a scalar call must report the output dimension"
+        );
+    }
+}
+
+fn predict_vector_batch(model: &Model, rows: &[Vec<RowValue>]) -> Vec<Vec<f64>> {
     if model.features().has_categories() || model.features().has_text() {
         let batch: Vec<Features> = rows.iter().map(|row| features(row)).collect();
-        model.predict_many_features(&batch).expect("batch rows are valid")
+        model.predict_vector_many_features(&batch).expect("batch rows are valid")
     } else {
         let batch: Vec<Vec<f64>> = rows.iter().map(|row| floats(row)).collect();
         let refs: Vec<&[f64]> = batch.iter().map(Vec::as_slice).collect();
-        model.predict_many(&refs).expect("batch rows are valid")
+        model.predict_vector_many(&refs).expect("batch rows are valid")
     }
 }
 
@@ -234,11 +305,11 @@ fn read_expected(path: &Path) -> Vec<Expected> {
         .map(|line| {
             let (raw, probability) = line.split_once('\t').expect("expected row has two columns");
             Expected {
-                raw: support::parse_float(raw),
+                raw: raw.split(',').map(support::parse_float).collect(),
                 probability: if probability == "-" {
                     None
                 } else {
-                    Some(support::parse_float(probability))
+                    Some(probability.split(',').map(support::parse_float).collect())
                 },
             }
         })

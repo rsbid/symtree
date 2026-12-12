@@ -218,10 +218,19 @@ class Case:
     text_lengths: tuple[int, ...] = (3, 4, 5)
     feature_names: tuple[str, ...] | None = None
     json: bool = True
+    classes: int = 2
+
+    @property
+    def multiclass(self) -> bool:
+        return self.loss in {"MultiClass", "MultiClassOneVsAll"}
 
     @property
     def classification(self) -> bool:
-        return self.loss in {"Logloss", "CrossEntropy"}
+        return self.loss in {"Logloss", "CrossEntropy", "MultiClass", "MultiClassOneVsAll"}
+
+    @property
+    def dimension(self) -> int:
+        return self.classes if self.multiclass else 1
 
     @property
     def flat_features(self) -> int:
@@ -289,6 +298,34 @@ CASES = (
         train_rows=600,
         rows=24,
         probe_limit=12,
+    ),
+    Case(
+        "multiclass",
+        "MultiClass",
+        depth=4,
+        iterations=40,
+        features=5,
+        train_rows=900,
+        rows=48,
+        classes=3,
+        probe_limit=16,
+        seed=107,
+    ),
+    Case(
+        "multiclass-ovr",
+        "MultiClassOneVsAll",
+        depth=3,
+        iterations=40,
+        features=4,
+        train_rows=900,
+        rows=48,
+        classes=4,
+        cat_cardinality=(5,),
+        cat_positions=(1,),
+        one_hot_max_size=2,
+        max_ctr_complexity=1,
+        probe_limit=12,
+        seed=109,
     ),
     Case(
         "cat-onehot",
@@ -729,7 +766,10 @@ def build_data(case: Case) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarr
             if "blue" in lowered:
                 signal[row] -= 0.4
     signal += rng.normal(scale=0.15, size=total)
-    if case.classification:
+    if case.multiclass:
+        edges = np.quantile(signal, np.linspace(0.0, 1.0, case.classes + 1)[1:-1])
+        target = np.digitize(signal, edges).astype(np.int32)
+    elif case.classification:
         target = (signal > np.median(signal)).astype(np.int32)
     else:
         target = signal * 2.0 + rng.normal(scale=0.2, size=total)
@@ -752,6 +792,8 @@ def train(case: Case, x_train: np.ndarray, y_train: np.ndarray):
         "verbose": False,
         "loss_function": case.loss,
     }
+    if case.multiclass:
+        common["classes_count"] = case.classes
     if case.nan_mode is not None:
         common["nan_mode"] = case.nan_mode
     if case.one_hot_max_size is not None:
@@ -783,7 +825,7 @@ def train(case: Case, x_train: np.ndarray, y_train: np.ndarray):
             feature_names=list(case.feature_names),
         )
         model.fit(train_pool)
-    model.set_scale_and_bias(case.scale, [case.bias])
+    model.set_scale_and_bias(case.scale, [case.bias] * case.dimension)
     return model
 
 
@@ -954,6 +996,7 @@ def write_manifest(
         f"python_version = {json.dumps(platform.python_version())}",
         f"numpy_version = {json.dumps(np.__version__)}",
         f"loss = {json.dumps(case.loss)}",
+        f"dimension = {case.dimension}",
         f"depth = {case.depth}",
         f"iterations = {case.iterations}",
         f"features = {case.flat_features}",
@@ -1006,13 +1049,19 @@ def generate(case: Case) -> None:
     rows = build_rows(case, document, held_features, model.get_borders())
     matrix = np.asarray(rows, dtype=object)
     raw = np.asarray(model.predict(matrix, prediction_type="RawFormulaVal"), dtype=np.float64)
+    if raw.ndim == 1:
+        raw = raw.reshape(len(rows), 1)
     leaves = np.asarray(model.calc_leaf_indexes(matrix), dtype=np.int64)
     if leaves.ndim == 1:
         leaves = leaves.reshape(len(rows), -1)
-    if case.classification:
+    if case.multiclass:
         probabilities = np.asarray(
             model.predict(matrix, prediction_type="Probability"), dtype=np.float64
-        )[:, 1]
+        ).reshape(len(rows), case.dimension)
+    elif case.classification:
+        probabilities = np.asarray(
+            model.predict(matrix, prediction_type="Probability"), dtype=np.float64
+        ).reshape(len(rows), 2)[:, 1]
     else:
         probabilities = None
 
@@ -1021,9 +1070,19 @@ def generate(case: Case) -> None:
             stream.write("\t".join(format_value(value) for value in row))
             stream.write("\n")
     with (case_dir / "expected.tsv").open("w", encoding="utf-8") as stream:
-        for index, raw_value in enumerate(raw):
-            probability = "-" if probabilities is None else format_float(probabilities[index])
-            stream.write(f"{format_float(float(raw_value))}\t{probability}\n")
+        for index, raw_values in enumerate(raw):
+            if probabilities is None:
+                probability = "-"
+            elif case.multiclass:
+                probability = ",".join(
+                    format_float(float(value)) for value in probabilities[index]
+                )
+            else:
+                probability = format_float(float(probabilities[index]))
+            stream.write(
+                f"{','.join(format_float(float(value)) for value in raw_values)}\t"
+                f"{probability}\n"
+            )
     with (case_dir / "leaves.tsv").open("w", encoding="utf-8") as stream:
         for row in leaves:
             stream.write("\t".join(str(int(value)) for value in row))

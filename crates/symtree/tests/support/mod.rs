@@ -31,6 +31,8 @@ pub(crate) struct Manifest {
     pub(crate) name: String,
     pub(crate) trees: usize,
     pub(crate) rows: usize,
+    pub(crate) dimension: usize,
+    pub(crate) loss: String,
     pub(crate) json: bool,
     pub(crate) tolerances: Tolerances,
 }
@@ -58,6 +60,8 @@ pub(crate) fn read_manifest(case: &Path) -> Manifest {
     let mut name = None;
     let mut trees = None;
     let mut rows = None;
+    let mut dimension = None;
+    let mut loss = None;
     let mut formats = None;
     let mut raw_abs = None;
     let mut raw_rel = None;
@@ -75,6 +79,8 @@ pub(crate) fn read_manifest(case: &Path) -> Manifest {
                 ("case", "name") => name = Some(unquoted(value)),
                 ("case", "trees") => trees = Some(parse_usize(value)),
                 ("case", "rows") => rows = Some(parse_usize(value)),
+                ("case", "dimension") => dimension = Some(parse_usize(value)),
+                ("case", "loss") => loss = Some(unquoted(value)),
                 ("case", "formats") => formats = Some(value.to_owned()),
                 ("tolerance", "raw_abs") => raw_abs = Some(parse_float(value)),
                 ("tolerance", "raw_rel") => raw_rel = Some(parse_float(value)),
@@ -89,6 +95,8 @@ pub(crate) fn read_manifest(case: &Path) -> Manifest {
         name: name.expect("manifest records the case name"),
         trees: trees.expect("manifest records the tree count"),
         rows: rows.expect("manifest records the row count"),
+        dimension: dimension.unwrap_or(1),
+        loss: loss.expect("manifest records the loss"),
         json: formats.is_none_or(|formats| formats.contains("\"json\"")),
         tolerances: Tolerances {
             raw_abs: raw_abs.expect("manifest records raw_abs"),

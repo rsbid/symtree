@@ -28,11 +28,12 @@ pub(crate) fn read(text: &str) -> Result<Model, Error> {
     let features = parse_features(features_info)?;
     let loss = parse_loss(root)?;
     let scale_and_bias = parse_scale_and_bias(root)?;
+    let dimension = scale_and_bias.len();
     let tables = parse_ctr_data(root)?;
     let layout = assemble::layout(&features, tables, None)?;
-    let raw = parse_trees(root, &layout)?;
-    let trees = assemble::build_trees(&raw, &layout.bins)?;
-    Ok(Model::new(ModelParts {
+    let raw = parse_trees(root, &layout, dimension)?;
+    let trees = assemble::build_trees(&raw, &layout.bins, dimension)?;
+    Model::new(ModelParts {
         trees,
         features: layout.features,
         scale_and_bias,
@@ -41,7 +42,7 @@ pub(crate) fn read(text: &str) -> Result<Model, Error> {
         ctr_tables: layout.ctr_tables,
         estimated: Vec::new(),
         text: None,
-    }))
+    })
 }
 
 /// Reject the feature kinds this crate deliberately does not read.
@@ -253,11 +254,11 @@ pub(crate) fn loss_from_params(params: &[(String, Value)]) -> Result<Loss, Error
     if let Some(loss_value) = optional_field(params, "loss_function") {
         let loss = loss_value.as_object()?;
         let name = required_field(loss, "type")?.as_str()?;
-        return Ok(Loss::from_name(name)?);
+        return Ok(Loss::from_name(name));
     }
     if let Some(flat) = optional_field(params, "flat_params") {
         if let Some(name) = optional_field(flat.as_object()?, "loss_function") {
-            return Ok(Loss::from_name(name.as_str()?)?);
+            return Ok(Loss::from_name(name.as_str()?));
         }
     }
     Ok(Loss::Unknown)
@@ -267,19 +268,19 @@ fn parse_scale_and_bias(root: &[(String, Value)]) -> Result<ScaleAndBias, Error>
     let value = required_field(root, "scale_and_bias")?.as_array()?;
     let scale = value.first().ok_or(FormatError::UnexpectedType)?.as_f64()?;
     let bias = value.get(1).ok_or(FormatError::UnexpectedType)?;
-    let bias = match bias {
-        Value::Number { value: number, .. } => *number,
+    match bias {
+        Value::Number { value: number, .. } => Ok(ScaleAndBias::new(scale, *number)?),
         Value::Array(values) => {
-            if values.len() != 1 {
-                return Err(UnsupportedError::Loss.into());
+            let mut vector = Vec::with_capacity(values.len());
+            for entry in values {
+                vector.push(entry.as_f64()?);
             }
-            values.first().ok_or(FormatError::UnexpectedType)?.as_f64()?
+            Ok(ScaleAndBias::with_bias(scale, vector)?)
         }
         Value::Null | Value::Bool(_) | Value::String(_) | Value::Object(_) => {
-            return Err(FormatError::UnexpectedType.into());
+            Err(FormatError::UnexpectedType.into())
         }
-    };
-    Ok(ScaleAndBias::new(scale, bias)?)
+    }
 }
 
 /// Parse `ctr_data`: a map from a CTR identifier to its hash table.
@@ -426,19 +427,27 @@ fn parse_hash(text: &str) -> Result<u64, FormatError> {
     text.parse::<u64>().map_err(|_invalid_hash| FormatError::UnexpectedType)
 }
 
-fn parse_trees(root: &[(String, Value)], layout: &assemble::Layout) -> Result<Vec<RawTree>, Error> {
+fn parse_trees(
+    root: &[(String, Value)],
+    layout: &assemble::Layout,
+    dimension: usize,
+) -> Result<Vec<RawTree>, Error> {
     let entries = required_field(root, "oblivious_trees")?.as_array()?;
     if entries.len() > MAX_TREES {
         return Err(FormatError::LimitExceeded.into());
     }
     let mut trees = Vec::with_capacity(entries.len());
     for entry in entries {
-        trees.push(parse_tree(entry, layout)?);
+        trees.push(parse_tree(entry, layout, dimension)?);
     }
     Ok(trees)
 }
 
-fn parse_tree(value: &Value, layout: &assemble::Layout) -> Result<RawTree, Error> {
+fn parse_tree(
+    value: &Value,
+    layout: &assemble::Layout,
+    dimension: usize,
+) -> Result<RawTree, Error> {
     let object = value.as_object()?;
     let split_entries = required_field(object, "splits")?.as_array()?;
     let depth = split_entries.len();
@@ -446,7 +455,7 @@ fn parse_tree(value: &Value, layout: &assemble::Layout) -> Result<RawTree, Error
         return Err(FormatError::LimitExceeded.into());
     }
     let leaf_values = required_field(object, "leaf_values")?.as_array()?;
-    let expected = 1_usize << depth;
+    let expected = (1_usize << depth).checked_mul(dimension).ok_or(FormatError::LimitExceeded)?;
     if leaf_values.len() != expected {
         return Err(FormatError::TreeShape.into());
     }
@@ -658,9 +667,28 @@ mod tests {
     }
 
     #[test]
-    fn a_multiclass_loss_is_unsupported() {
-        let text = MINIMAL.replace("\"Logloss\"", "\"MultiClass\"");
-        assert!(matches!(read(&text), Err(Error::Unsupported(UnsupportedError::Loss))));
+    fn reads_a_multiclass_model_and_rejects_the_scalar_api() {
+        let text = MINIMAL
+            .replace("\"Logloss\"", "\"MultiClass\"")
+            .replace(
+                "\"leaf_values\": [-1.0, 1.0]",
+                "\"leaf_values\": [-1.0, 0.0, 1.0, 1.0, 0.0, -1.0]",
+            )
+            .replace("[1, [0]]", "[1, [0, 0, 0]]");
+        let model = model(&text);
+        assert_eq!(model.loss(), Loss::MultiClass);
+        assert_eq!(model.dimension(), 3);
+        assert_eq!(model.bias(), &[0.0, 0.0, 0.0]);
+        assert_eq!(model.predict_vector(&[0.0]).expect("row is valid"), vec![-1.0, 0.0, 1.0]);
+        assert_eq!(model.predict_vector(&[1.0]).expect("row is valid"), vec![1.0, 0.0, -1.0]);
+        let verdict = model.verdict_vector(&[1.0]).expect("row is valid");
+        assert_eq!(verdict.argmax(), Some(0));
+        let probability = verdict.probability().expect("MultiClass has a probability");
+        assert!((probability.iter().sum::<f64>() - 1.0).abs() < 1.0e-15);
+        assert!(matches!(
+            model.predict(&[1.0]),
+            Err(Error::Shape(crate::ShapeError::ScalarOutput { dimension: 3 }))
+        ));
     }
 
     const CTR: &str = r#"{
@@ -764,9 +792,9 @@ mod tests {
     }
 
     #[test]
-    fn a_multiclass_bias_vector_is_unsupported() {
+    fn a_bias_vector_must_match_the_leaf_dimension() {
         let text = MINIMAL.replace("[1, [0]]", "[1, [0, 0]]");
-        assert!(matches!(read(&text), Err(Error::Unsupported(UnsupportedError::Loss))));
+        assert!(matches!(read(&text), Err(Error::Format(FormatError::TreeShape))));
     }
 
     #[test]

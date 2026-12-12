@@ -7,10 +7,10 @@ use std::path::Path;
 
 use crate::cbm;
 use crate::ctr::{CtrFeature, CtrTable};
-use crate::error::{Error, FormatError};
+use crate::error::{Error, FormatError, UnsupportedError};
 use crate::float_kernel::FloatKernel;
 use crate::json;
-use crate::limits::{MAX_DEPTH, MAX_FILE_BYTES};
+use crate::limits::{MAX_APPROX_DIMENSION, MAX_DEPTH, MAX_FILE_BYTES};
 use crate::loss::Loss;
 use crate::text::TextModel;
 use crate::types::{Border, FeatureIndex, FeatureKind, NanMode};
@@ -24,6 +24,7 @@ pub struct Model {
     features: FeatureMap,
     scale_and_bias: ScaleAndBias,
     loss: Loss,
+    dimension: usize,
     ctr_features: Vec<CtrFeature>,
     ctr_tables: Vec<CtrTable>,
     pub(crate) estimated: Vec<usize>,
@@ -93,6 +94,36 @@ impl Model {
         self.loss
     }
 
+    /// Number of values one prediction produces (CatBoost `ApproxDimension`).
+    ///
+    /// A regression or binary model returns `1`; a multiclass model returns one
+    /// value per class. [`Model::predict`] is only valid when the dimension is
+    /// `1`; use [`Model::predict_vector`] otherwise.
+    #[must_use]
+    pub const fn dimension(&self) -> usize {
+        self.dimension
+    }
+
+    /// Depth of the deepest tree in the model.
+    #[must_use]
+    pub fn max_depth(&self) -> usize {
+        self.trees.iter().map(|tree| tree.splits().len()).max().unwrap_or(0)
+    }
+
+    /// The scale applied after the tree sum.
+    #[must_use]
+    pub const fn scale(&self) -> f64 {
+        self.scale_and_bias.scale()
+    }
+
+    /// The bias applied after the scale, one value per prediction value.
+    ///
+    /// The slice length is [`Model::dimension`].
+    #[must_use]
+    pub fn bias(&self) -> &[f64] {
+        self.scale_and_bias.bias()
+    }
+
     /// The feature map: expected length and the kind of every feature.
     #[must_use]
     pub const fn features(&self) -> &FeatureMap {
@@ -105,7 +136,20 @@ impl Model {
         self.trees.len()
     }
 
-    pub(crate) fn new(parts: ModelParts) -> Self {
+    pub(crate) fn new(parts: ModelParts) -> Result<Self, Error> {
+        let dimension = parts.scale_and_bias.len();
+        if dimension > MAX_APPROX_DIMENSION {
+            return Err(FormatError::LimitExceeded.into());
+        }
+        if dimension > 1 && !parts.loss.is_multiclass() {
+            return Err(UnsupportedError::Loss.into());
+        }
+        for tree in &parts.trees {
+            let expected = tree.expected_leaf_values(dimension)?;
+            if tree.leaf_values().len() != expected {
+                return Err(FormatError::TreeShape.into());
+            }
+        }
         let total_leaves = parts
             .trees
             .iter()
@@ -121,19 +165,20 @@ impl Model {
             trees.push(TreeLayout::new(splits));
         }
         let float_kernel = FloatKernel::new(&trees, &parts.features);
-        Self {
+        Ok(Self {
             trees,
             leaf_values,
             tree_leaf_offsets,
             features: parts.features,
             scale_and_bias: parts.scale_and_bias,
             loss: parts.loss,
+            dimension,
             ctr_features: parts.ctr_features,
             ctr_tables: parts.ctr_tables,
             estimated: parts.estimated,
             text: parts.text,
             float_kernel,
-        }
+        })
     }
 
     #[must_use]
@@ -147,8 +192,8 @@ impl Model {
     }
 
     #[must_use]
-    pub(crate) const fn scale_and_bias(&self) -> ScaleAndBias {
-        self.scale_and_bias
+    pub(crate) const fn scale_and_bias(&self) -> &ScaleAndBias {
+        &self.scale_and_bias
     }
 
     pub(crate) fn ctr_feature(&self, index: usize) -> Result<&CtrFeature, FormatError> {
@@ -196,6 +241,67 @@ impl Verdict {
     #[must_use]
     pub const fn probability(self) -> Option<f64> {
         self.probability
+    }
+}
+
+/// One vector prediction: the post-processed raw values and an optional
+/// probability per class.
+///
+/// A multiclass model returns one value per class; a model with
+/// [`Model::dimension`] equal to one returns a single-element vector, so the
+/// same shape describes every model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VectorVerdict {
+    raw: Vec<f64>,
+    probability: Option<Vec<f64>>,
+}
+
+impl VectorVerdict {
+    pub(crate) const fn new(raw: Vec<f64>, probability: Option<Vec<f64>>) -> Self {
+        Self { raw, probability }
+    }
+
+    /// The values after `scale` and `bias`, before any link function.
+    #[must_use]
+    pub fn raw(&self) -> &[f64] {
+        &self.raw
+    }
+
+    /// One probability per output value for a classification loss; `None` for
+    /// regression and unknown losses.
+    ///
+    /// Binary classification carries its single positive-class probability, so
+    /// the slice length is [`Model::dimension`] here too.
+    #[must_use]
+    pub fn probability(&self) -> Option<&[f64]> {
+        self.probability.as_deref()
+    }
+
+    /// Number of values in the prediction.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.raw.len()
+    }
+
+    /// Whether the prediction has no values. Always `false` for a loaded model.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.raw.is_empty()
+    }
+
+    /// The index of the largest raw value.
+    ///
+    /// The first maximum wins, matching CatBoost's `Class` prediction. Returns
+    /// `None` only for an empty vector, which a loaded model never produces.
+    #[must_use]
+    pub fn argmax(&self) -> Option<usize> {
+        let mut winner = None;
+        for (index, value) in self.raw.iter().enumerate() {
+            if winner.is_none_or(|(_, best)| *value > best) {
+                winner = Some((index, *value));
+            }
+        }
+        winner.map(|(index, _value)| index)
     }
 }
 
@@ -357,12 +463,26 @@ pub(crate) struct ObliviousTree {
 }
 
 impl ObliviousTree {
+    #[cfg(test)]
     pub(crate) fn new(splits: Vec<Split>, leaf_values: Vec<f64>) -> Result<Self, FormatError> {
+        Self::with_dimension(splits, leaf_values, 1)
+    }
+
+    /// Build a tree whose leaf block stores `dimension` values per leaf.
+    ///
+    /// CatBoost lays a multiclass tree out leaf-major:
+    /// `leaf_values[leaf * dimension + value]` (`ApproxDimension` from the
+    /// core). A scalar tree is the same layout with `dimension == 1`.
+    pub(crate) fn with_dimension(
+        splits: Vec<Split>,
+        leaf_values: Vec<f64>,
+        dimension: usize,
+    ) -> Result<Self, FormatError> {
         let depth = splits.len();
         if depth > MAX_DEPTH {
             return Err(FormatError::LimitExceeded);
         }
-        let expected = 1_usize << depth;
+        let expected = Self::expected_leaf_values_for(depth, dimension)?;
         if leaf_values.len() != expected {
             return Err(FormatError::TreeShape);
         }
@@ -370,6 +490,19 @@ impl ObliviousTree {
             return Err(FormatError::NonFiniteValue);
         }
         Ok(Self { splits, leaf_values })
+    }
+
+    /// Number of leaf values a tree of `depth` with `dimension` outputs holds.
+    pub(crate) fn expected_leaf_values(&self, dimension: usize) -> Result<usize, FormatError> {
+        Self::expected_leaf_values_for(self.splits.len(), dimension)
+    }
+
+    fn expected_leaf_values_for(depth: usize, dimension: usize) -> Result<usize, FormatError> {
+        if dimension == 0 || dimension > MAX_APPROX_DIMENSION {
+            return Err(FormatError::LimitExceeded);
+        }
+        let leaves = 1_usize << depth;
+        leaves.checked_mul(dimension).ok_or(FormatError::LimitExceeded)
     }
 
     #[cfg(test)]
@@ -423,28 +556,56 @@ impl Split {
     }
 }
 
-/// The scalar post-processing applied after the tree sum.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// The post-processing applied after the tree sum, one bias per output value.
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ScaleAndBias {
     scale: f64,
-    bias: f64,
+    bias: Vec<f64>,
 }
 
 impl ScaleAndBias {
-    pub(crate) const fn new(scale: f64, bias: f64) -> Result<Self, FormatError> {
-        if !scale.is_finite() || !bias.is_finite() {
+    pub(crate) fn new(scale: f64, bias: f64) -> Result<Self, FormatError> {
+        Self::with_bias(scale, vec![bias])
+    }
+
+    pub(crate) fn with_bias(scale: f64, bias: Vec<f64>) -> Result<Self, FormatError> {
+        if !scale.is_finite() || bias.is_empty() || bias.iter().any(|value| !value.is_finite()) {
             return Err(FormatError::NonFiniteValue);
+        }
+        if bias.len() > MAX_APPROX_DIMENSION {
+            return Err(FormatError::LimitExceeded);
         }
         Ok(Self { scale, bias })
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.bias.len()
+    }
+
+    pub(crate) const fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    pub(crate) fn bias(&self) -> &[f64] {
+        &self.bias
+    }
+
     #[must_use]
-    #[expect(
-        clippy::suboptimal_flops,
-        reason = "FMA changes the last bits; CatBoost applies scale and bias as two operations"
-    )]
-    pub(crate) fn apply(self, raw: f64) -> f64 {
-        self.scale * raw + self.bias
+    pub(crate) fn apply(&self, raw: f64) -> f64 {
+        // FMA would change the last bits; CatBoost applies scale and bias as two
+        // operations, so the two-step form is deliberate.
+        self.bias.first().map_or(raw, |bias| self.scale * raw + bias)
+    }
+
+    /// Apply the scale and one bias per value to a full prediction vector.
+    pub(crate) fn apply_into(&self, raw: &mut [f64]) -> Result<(), FormatError> {
+        if raw.len() != self.bias.len() {
+            return Err(FormatError::TreeShape);
+        }
+        for (value, bias) in raw.iter_mut().zip(&self.bias) {
+            *value = self.scale * *value + bias;
+        }
+        Ok(())
     }
 }
 
@@ -605,7 +766,7 @@ mod tests {
             estimated: Vec::new(),
             text: None,
         };
-        let model = Model::new(parts);
+        let model = Model::new(parts).expect("test model is valid");
         assert_eq!(model.trees(), 1);
         assert_eq!(model.ctr_feature(0).expect_err("no such CTR feature"), FormatError::TreeShape);
         assert_eq!(model.ctr_table(0).expect_err("no such table"), FormatError::TreeShape);

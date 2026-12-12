@@ -43,6 +43,12 @@ pub(crate) const MAX_CTR_BUCKETS: usize = 10_000_000;
 /// Maximum number of one-hot hashes across one model.
 pub(crate) const MAX_CATEGORICAL_VALUES: usize = 10_000_000;
 
+/// Maximum number of values one prediction produces (CatBoost `ApproxDimension`).
+///
+/// A multiclass model with more classes than this is rejected before any leaf
+/// vector is sized; the value is well above the class counts used in practice.
+pub(crate) const MAX_APPROX_DIMENSION: usize = 10_000;
+
 /// Maximum number of text features in one model.
 pub(crate) const MAX_TEXT_FEATURES: usize = 10_000;
 
@@ -58,10 +64,10 @@ pub(crate) const MAX_DICTIONARY_BUCKETS: usize = 10_000_000;
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_BORDERS, MAX_CALCER_OUTPUTS, MAX_CATEGORICAL_VALUES, MAX_CORE_BYTES, MAX_CTR_BUCKETS,
-        MAX_CTR_TABLES, MAX_DEPTH, MAX_DICTIONARY_BUCKETS, MAX_FEATURES, MAX_FILE_BYTES,
-        MAX_JSON_BYTES, MAX_JSON_DEPTH, MAX_JSON_NODES, MAX_TEXT_CALCERS, MAX_TEXT_FEATURES,
-        MAX_TREES,
+        MAX_APPROX_DIMENSION, MAX_BORDERS, MAX_CALCER_OUTPUTS, MAX_CATEGORICAL_VALUES,
+        MAX_CORE_BYTES, MAX_CTR_BUCKETS, MAX_CTR_TABLES, MAX_DEPTH, MAX_DICTIONARY_BUCKETS,
+        MAX_FEATURES, MAX_FILE_BYTES, MAX_JSON_BYTES, MAX_JSON_DEPTH, MAX_JSON_NODES,
+        MAX_TEXT_CALCERS, MAX_TEXT_FEATURES, MAX_TREES,
     };
 
     #[test]
@@ -79,6 +85,7 @@ mod tests {
             (MAX_CTR_TABLES, 100_000),
             (MAX_CTR_BUCKETS, 10_000_000),
             (MAX_CATEGORICAL_VALUES, 10_000_000),
+            (MAX_APPROX_DIMENSION, 10_000),
             (MAX_TEXT_FEATURES, 10_000),
             (MAX_TEXT_CALCERS, 10_000),
             (MAX_CALCER_OUTPUTS, 10_000_000),

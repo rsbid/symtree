@@ -201,14 +201,18 @@ pub(crate) fn layout(
 ///
 /// Returns [`FormatError::TreeShape`] when a split index is outside the bin
 /// table or a tree's leaves do not match its depth.
-pub(crate) fn build_trees(raw: &[RawTree], bins: &[Split]) -> Result<Vec<ObliviousTree>, Error> {
+pub(crate) fn build_trees(
+    raw: &[RawTree],
+    bins: &[Split],
+    dimension: usize,
+) -> Result<Vec<ObliviousTree>, Error> {
     let mut trees = Vec::with_capacity(raw.len());
     for tree in raw {
         let mut splits = Vec::with_capacity(tree.splits.len());
         for index in &tree.splits {
             splits.push(*bins.get(*index).ok_or(FormatError::TreeShape)?);
         }
-        trees.push(ObliviousTree::new(splits, tree.leaves.clone())?);
+        trees.push(ObliviousTree::with_dimension(splits, tree.leaves.clone(), dimension)?);
     }
     Ok(trees)
 }
@@ -589,12 +593,12 @@ mod tests {
         let raw = [RawTree { splits: vec![0], leaves: vec![1.0, 2.0] }];
         let layout = layout(&features(), Vec::new(), None).expect("layout is valid");
         assert_eq!(
-            build_trees(&raw, &layout.bins).expect("a valid split builds one tree").len(),
+            build_trees(&raw, &layout.bins, 1).expect("a valid split builds one tree").len(),
             1
         );
         let raw = [RawTree { splits: vec![9], leaves: vec![1.0, 2.0] }];
         assert!(matches!(
-            build_trees(&raw, &layout.bins),
+            build_trees(&raw, &layout.bins, 1),
             Err(crate::Error::Format(FormatError::TreeShape))
         ));
     }

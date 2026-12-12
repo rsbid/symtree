@@ -9,7 +9,10 @@
 //! same model. Float, categorical, one-hot and CTR features are supported, and
 //! text features are read from `.cbm` with a `ByDelimiter` tokenizer, `Word`
 //! dictionaries up to five-gram or `Letter` n-gram dictionaries, and the `BoW`,
-//! `NaiveBayes` or `BM25` calcers. CatBoost cannot export a text model to JSON. Embedding features and multiclass losses are not supported, and a
+//! `NaiveBayes` or `BM25` calcers. CatBoost cannot export a text model to JSON.
+//! Multiclass losses (`MultiClass`, `MultiClassOneVsAll`) return one value per
+//! class through the vector methods, and a scalar call on such a model is a
+//! `ShapeError::ScalarOutput` rather than a truncated score. Embedding features are not supported, and a
 //! model that is not supported is rejected at load with a typed error rather
 //! than scored approximately. A model with categorical or text features is
 //! scored through [`Features`], which carries the category strings and text
@@ -106,5 +109,5 @@ mod types;
 pub use error::{Error, FormatError, ShapeError, UnsupportedError};
 pub use features::Features;
 pub use loss::Loss;
-pub use model::{FeatureMap, Model, Verdict};
+pub use model::{FeatureMap, Model, VectorVerdict, Verdict};
 pub use types::{FeatureKind, NanMode};
