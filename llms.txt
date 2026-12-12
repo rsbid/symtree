@@ -57,6 +57,13 @@ let row = Features::new().float(0.5).text("red apple");
 let score: f64 = model.predict_features(&row)?;
 ```
 
+For a large batch, keep one `model.batch()?` handle and call its `*_into` methods:
+`predict_many(rows, &mut out)`, `predict_many_features(rows, &mut out)`,
+`predict_vector_many(rows, &mut out)` and `predict_vector_many_features(rows, &mut out)`. The split
+plan and the scratch buffers are reused, and a steady call allocates nothing; predictions are
+bit-identical to the single-row methods. The convenience `predict_many` / `predict_many_features`
+methods use the same plan from 64 rows.
+
 ## Supported now
 
 - CatBoost `.cbm` (`CBM1`);

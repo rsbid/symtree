@@ -11,11 +11,26 @@ existing model is a minor release before 1.0, with a `BREAKING CHANGE:` note.
 
 ### Added
 
+- `Model::batch` and `Batch`: a reusable batch scorer with `predict_many`,
+  `predict_many_features`, `predict_vector_many` and `predict_vector_many_features`, each writing
+  into a caller-owned `Vec`. The split plan and the scratch buffers are built once; a steady call
+  allocates nothing. Predictions are bit-identical to the single-row methods;
 - a CatBoost version parity matrix: `scripts/version_matrix.py` trains every golden case with each
   release in `ci/version-matrix/versions.toml` (starting at the `1.2.10` baseline), runs the golden
   and cross-format tests against that generated corpus and writes the per-case result under
   `ci/version-matrix/results/`; the integration tests accept `SYMTREE_CORPUS` and `SYMTREE_CASE`, so
   a version corpus is scored without touching `corpus/v1`; predictions are unchanged.
+
+### Changed
+
+- Batch scoring computes the row-only work once per row instead of once per split: float features
+  are binarized per slot, category hashes are read per feature, and each distinct CTR projection,
+  table lookup and CTR value is evaluated once and shared by every tree. Shared split conditions
+  are deduplicated. `predict_many`, `predict_many_features`, `predict_vector_many` and
+  `predict_vector_many_features` use this plan from 64 rows on; `predict`/`predict_features` are
+  unchanged. Predictions are bit-identical, so `corpus/v1` is untouched;
+- raw predictions no longer compute the classification link function they discard, which also
+  speeds up a single `predict_features` call on a categorical or text model.
 
 ## [0.2.0] - 2026-12-12
 

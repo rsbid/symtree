@@ -72,6 +72,7 @@ training version outside the list.
 | List float, categorical or text feature indices | `.float_features()`, `.categorical_features()`, `.text_features()` |
 | Score a model with categorical or text features | `model.predict_features(&row)?` |
 | Score many mixed rows | `model.predict_many_features(&rows)?` |
+| Score a batch with a reusable buffer | `model.batch()?.predict_many(&rows, &mut out)?` |
 | Get one value per class (multiclass) | `model.predict_vector(&features)?` |
 | Get one probability per class | `model.verdict_vector(&features)?.probability()` |
 | Get the winning class | `model.verdict_vector(&features)?.argmax()` |
@@ -80,6 +81,10 @@ training version outside the list.
 losses by design. A scalar call on a model with more than one output value returns
 `ShapeError::ScalarOutput` rather than truncating the vector: for a multiclass model use the vector
 methods.
+
+For a long-running service, keep one `Model::batch()` handle and call its `*_into` methods: the
+split plan and the scratch buffers are built once, and a steady call writes into the caller's
+vector without allocating. The convenience `*_many` methods use the same plan from 64 rows on.
 
 A model with categorical features takes a `Features` row, built in the model's flat feature order:
 
@@ -178,6 +183,12 @@ raw run is committed as
 with the environment and the frequency samples in the `.toml` next to it; the commands are in
 `ci/bench/README.md`. The run covers all 30 corpus cases, including the two multiclass models.
 
+The tables below are the **0.2.0** run. The current tree adds a reusable batch scorer
+(`Model::batch`): the row-only work — float bins, category hashes, CTR projections and table
+lookups — is computed once per row, shared split conditions are deduplicated, and every tree reads
+that row block instead of repeating the work per split. `ci/bench` already measures that path; the
+published batch column will be refreshed with the next pinned run.
+
 Nanoseconds per row on a 12th Gen Intel Core i9-12900H pinned to one core at 2.5 GHz (governor
 `performance`, `intel_pstate/no_turbo=1`, 208 samples averaging 2421 MHz), CatBoost 1.2.10,
 100 000 rows, 5 repetitions, `thread_count = 1`; model load is 0.1–1.5 ms and excluded. Lower is
@@ -261,12 +272,15 @@ models, 0.98–2.1x on text, 0.7–1.4x on categorical, where it loses on the CT
 `cat-combo-ctr`, `cat-ctr`, `cat-ctr-buckets` and `cat-only`, and 0.9–1.6x on multiclass. A single
 call is mostly call overhead for the C++ applier, so that column flatters the kernel.
 
-In batch mode CatBoost wins every case except `text-lower-bow`. `Model::predict_many` runs the same
-per-row kernel and allocates only the result vector, so its batch time stays within a few percent
-of its single-row time; CatBoost's batch applier walks contiguous arrays and computes categorical
-combinations once per batch. The gap is 1.5–10.4x on float, 4.6–17.5x on categorical, 0.92–2.2x on
-text and 3.9–5.1x on multiclass. Python-CatBoost stays closer to the C API: its batch median is
-0.81x the C++ one, because the binding keeps the whole batch inside the native applier.
+In the 0.2.0 baseline CatBoost wins every case except `text-lower-bow`. `Model::predict_many` ran
+the same per-row kernel and allocated only the result vector, so its batch time stayed within a few
+percent of its single-row time; CatBoost's batch applier walks contiguous arrays and computes
+categorical combinations once per batch. The gap was 1.5–10.4x on float, 4.6–17.5x on categorical,
+0.92–2.2x on text and 3.9–5.1x on multiclass. The plan-backed `Batch` addresses the categorical
+part: on the same corpus the categorical batch speedup is 1.4–5.0x over the 0.2.0 kernel, while
+float-only models and `many-trees` are unchanged until rows are blocked and leaf blocks are reused
+across rows. Python-CatBoost stays closer to the C API: its batch median is 0.81x the C++ one,
+because the binding keeps the whole batch inside the native applier.
 
 The wrappers sit between. `catboost-sys` and `catboost-rust` add 22–32% to a single call over the
 raw C API and stay within 10% of it in batch (median), except on `float-shallow`, where a 124 ns
