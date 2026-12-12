@@ -1,0 +1,19 @@
+[package]
+name = "symtree-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Command-line interface for symtree: predict, inspect, hash and bench CatBoost models"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "sym"
+path = "src/main.rs"
+
+[dependencies]
+symtree.workspace = true

@@ -7,6 +7,44 @@ All notable changes to this project are documented here. The format follows
 Predictions are part of the public contract: a change that moves the number produced for an
 existing model is a minor release before 1.0, with a `BREAKING CHANGE:` note.
 
+## [0.2.0] - 2026-12-12
+
+Multiclass inference and the `sym` command line. Every model that loaded in `0.1.1` produces the
+same prediction; the golden corpus only gains the two multiclass cases.
+
+### Added
+
+- `MultiClass` and `MultiClassOneVsAll` in both readers: the leaf block of one tree is
+  `[leaf * ApproxDimension + class]`, the `ScaleAndBias` bias is a vector, and the output dimension
+  is read from `ApproxDimension` (`.cbm`) or from the bias vector (JSON);
+- `Model::predict_vector`, `verdict_vector`, `predict_vector_features`,
+  `verdict_vector_features`, `predict_vector_many` and `predict_vector_many_features`, returning
+  one value per class and, for a classification loss, one probability per class; `VectorVerdict`
+  exposes `raw`, `probability`, `len` and `argmax` (the first maximum wins);
+- `Model::dimension`, `Model::max_depth`, `Model::scale`, `Model::bias` and `Loss::name` for
+  inspect-style callers;
+- the `symtree-cli` crate and its `sym` binary with four commands:
+  - `sym predict --model PATH --input PATH [--header] [--format tsv|csv]` prints one verdict per
+    row as `raw<TAB>probability`, matching `expected.tsv`; a bad row names its line and column;
+  - `sym inspect PATH` prints the loss, dimension, tree and depth counts, the feature map with
+    `nan_mode` and names, and `scale`/`bias`;
+  - `sym hash PATH` prints a stable 64-bit FNV-1a fingerprint of the model file;
+  - `sym bench PATH [--rows N]` reports model load time and per-row latency on a synthetic row;
+- golden cases `multiclass` (float, 3 classes, `MultiClass`) and `multiclass-ovr` (one categorical
+  feature, 4 classes, `MultiClassOneVsAll`), checked against CatBoost's `Probability` prediction.
+
+### Changed
+
+- a scalar call on a model whose `ApproxDimension` is greater than one now returns
+  `ShapeError::ScalarOutput { dimension }` instead of truncating the vector;
+- `MultiLogloss`/`MultiLogLoss` are accepted as aliases of `MultiClass`;
+- a model with a dimension above one and a scalar loss is rejected at load with
+  `UnsupportedError::Loss`; a bias or leaf block that disagrees with the dimension is
+  `FormatError::TreeShape`;
+- `Model::new` is crate-private and validates the dimension, the loss and every tree's leaf count
+  at construction;
+- `Model::bias` returns a slice; a scalar model returns a one-element slice.
+
 ## [0.1.1] - 2026-12-12
 
 Docs and benchmark only: the crate sources and every prediction are identical to `0.1.0`.
