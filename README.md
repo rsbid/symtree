@@ -46,6 +46,17 @@ version 1 the reference uses, so a projection lookup lands on the same bucket.
 An unsupported model is rejected at load with a typed error. It is never scored "as well as
 possible": a wrong number is worse than a clear refusal.
 
+## Supported CatBoost versions
+
+The minimum supported version is CatBoost **1.2.10**, the version that generated `corpus/v1`.
+Older releases are not claimed. A newer release is added to
+[`ci/version-matrix/versions.toml`](ci/version-matrix/versions.toml) only after the full matrix is
+green: `scripts/version_matrix.py` trains every golden case with that version, scores the generated
+corpus with the library and writes the raw result under
+[`ci/version-matrix/results/`](ci/version-matrix/results/). The list is tested compatibility, not a
+runtime allowlist: the reader rejects an unknown container/core version with
+`UnsupportedError::ContainerVersion`, not a model whose `model_info` names a training version.
+
 ## Which call do I need?
 
 | You want | Do this |
