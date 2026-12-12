@@ -91,6 +91,35 @@ fn check_float(name: &str, model: &Model, batch: &mut Batch<'_>, rows: &[Vec<Row
         let slice = flat.get(start..end).expect("the flat vector is row-major");
         assert_bits(name, "legacy vector batch", row, slice);
     }
+    check_float_features(name, model, batch, rows);
+}
+
+/// A float-only model can also be scored through `Features`; that path uses
+/// the plan even though the `&[f64]` path keeps the per-row kernel.
+fn check_float_features(name: &str, model: &Model, batch: &mut Batch<'_>, rows: &[Vec<RowValue>]) {
+    let features: Vec<Features> =
+        rows.iter().map(|row| Features::from_floats(&floats(row))).collect();
+    if model.dimension() == 1 {
+        let mut scored = Vec::new();
+        batch.predict_many_features(&features, &mut scored).expect("feature rows are valid");
+        for (index, row) in features.iter().enumerate() {
+            let single = model.predict_features(row).expect(CONSISTENT);
+            assert_eq!(
+                scored.get(index).expect("one score per row").to_bits(),
+                single.to_bits(),
+                "{name} row {index}: float features batch differs"
+            );
+        }
+    }
+    let mut flat = Vec::new();
+    batch.predict_vector_many_features(&features, &mut flat).expect("feature rows are valid");
+    for (index, row) in features.iter().enumerate() {
+        let single = model.predict_vector_features(row).expect(CONSISTENT);
+        let start = index * model.dimension();
+        let end = start + model.dimension();
+        let slice = flat.get(start..end).expect("the flat vector is row-major");
+        assert_bits(name, "float features vector batch", &single, slice);
+    }
 }
 
 fn check_mixed(name: &str, model: &Model, batch: &mut Batch<'_>, rows: &[Vec<RowValue>]) {
