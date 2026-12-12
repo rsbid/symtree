@@ -1,6 +1,6 @@
 ---
 name: symtree
-description: Use when a Rust project needs to load and score an already trained CatBoost model from its `.cbm` container or JSON export without C++, FFI or an ONNX runtime. Pure-Rust inference with a typed error for unsupported models.
+description: Use when a Rust project needs to load and score an already trained CatBoost model from its `.cbm` container or JSON export without C++, FFI or an ONNX runtime. Pure-Rust inference for scalar and multiclass models, with a typed error for unsupported ones.
 ---
 
 # symtree
@@ -43,6 +43,10 @@ fn main() -> Result<(), symtree::Error> {
   `CityHash` version 1 at the boundary, and the text string is tokenized by the model.
 - For a probability, use `model.verdict(&features)?.probability()`; it is `None` for regression
   losses by design.
+- A `MultiClass`/`MultiClassOneVsAll` model produces one value per class. Use
+  `model.predict_vector(&features)?`, `model.verdict_vector(&features)?.probability()` or
+  `.argmax()` (first maximum wins). The scalar calls return `ShapeError::ScalarOutput` instead of
+  truncating the vector; do not pick a class by hand from a truncated score.
 - Score batches with `predict_many`, not a loop of `predict`, when the row count is large.
 - Do not enable any feature flags: the crate has none that change behaviour.
 - Do not parse or post-process the model file yourself; `Model::from_path` is the supported entry
@@ -55,6 +59,4 @@ fn main() -> Result<(), symtree::Error> {
 - Embedding features, or text processing outside `ByDelimiter` + `Word` order 1 to 5 or
   `Letter` n-grams + `BoW`/`NaiveBayes`/`BM25` → `symtree` rejects the model with
   `UnsupportedError::TextProcessing`; there is no silent fallback.
-- A multiclass model (`MultiClass`, `MultiClassOneVsAll`) → the scalar API cannot expose the
-  vector; `symtree` rejects it.
 - A model server → this is a library.

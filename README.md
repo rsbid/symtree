@@ -21,9 +21,9 @@ Features are passed in the model's flat feature order, not the training frame's 
 ## Status
 
 It reads the canonical `.cbm` container and the JSON export, float and categorical features
-(one-hot and CTR), text features from `.cbm`, and scalar losses. Both reader paths produce the same
-predictions on the golden corpus; CatBoost cannot export a text model to JSON, so text cases are
-`.cbm`-only.
+(one-hot and CTR), text features from `.cbm`, scalar losses and the multiclass losses. Both reader
+paths produce the same predictions on the golden corpus; CatBoost cannot export a text model to
+JSON, so text cases are `.cbm`-only.
 
 | Item | Status |
 |---|---|
@@ -34,7 +34,7 @@ predictions on the golden corpus; CatBoost cannot export a text model to JSON, s
 | CTR features, including combinations and float splits | yes |
 | `Logloss`, `CrossEntropy` | yes |
 | `RMSE`, `MAE`, `Quantile`, `MAPE` | yes |
-| `MultiClass`, `MultiClassOneVsAll` | not yet (the scalar API cannot expose the vector) |
+| `MultiClass`, `MultiClassOneVsAll` | yes, through the vector methods |
 | Text features (`ByDelimiter`; `Word` order 1–5, `Letter` n-grams; `BoW`, `NaiveBayes`, `BM25`) | yes, from `.cbm` only |
 | Embedding features | rejected with a typed error |
 | Training, conversion, serving | out of scope |
@@ -60,9 +60,14 @@ possible": a wrong number is worse than a clear refusal.
 | List float, categorical or text feature indices | `.float_features()`, `.categorical_features()`, `.text_features()` |
 | Score a model with categorical or text features | `model.predict_features(&row)?` |
 | Score many mixed rows | `model.predict_many_features(&rows)?` |
+| Get one value per class (multiclass) | `model.predict_vector(&features)?` |
+| Get one probability per class | `model.verdict_vector(&features)?.probability()` |
+| Get the winning class | `model.verdict_vector(&features)?.argmax()` |
 
 `probability()` is `Some` only for classification losses; it is `None` for regression and unknown
-losses by design.
+losses by design. A scalar call on a model with more than one output value returns
+`ShapeError::ScalarOutput` rather than truncating the vector: for a multiclass model use the vector
+methods.
 
 A model with categorical features takes a `Features` row, built in the model's flat feature order:
 
@@ -93,6 +98,24 @@ policy; and the `BoW`, `NaiveBayes` or `BM25` calcers. A model that needs `BySen
 lemmatization or a BPE dictionary is rejected at load with `UnsupportedError::TextProcessing`.
 CatBoost writes text models only to `.cbm`; there is no JSON export to cross-check.
 
+## CLI
+
+The workspace also builds `sym`, a small binary whose only dependency is the library:
+
+```text
+sym predict --model model.cbm --input rows.tsv [--header] [--format tsv|csv]
+sym inspect model.cbm
+sym hash model.cbm
+sym bench model.cbm [--rows 100000]
+```
+
+`sym predict` prints `raw<TAB>probability` per row, the same shape as the golden corpus; classes
+are comma separated, and a loss without a probability prints `-`. `--header` skips the first input
+line and `--format csv` accepts RFC 4180 quoting on one line. A bad row reports its line and column
+and exits `1`; a usage error exits `2`. `sym inspect` prints the loss, dimension, trees, depth,
+feature map, scale and bias; `sym hash` prints a stable 64-bit FNV-1a fingerprint of the file;
+`sym bench` reports model load time and per-row latency.
+
 ## Pure Rust, on purpose
 
 The alternatives add a C++ toolchain or an ONNX runtime to your build:
@@ -116,7 +139,8 @@ the manifest. Regenerate only with Python; never hand-edit `expected.tsv`.
 A diff in `corpus/v1/` means predictions moved. That is a version decision recorded in the
 changelog, never a test fix: the number a call returns for an existing model is part of the API.
 
-The corpus exercises `Logloss` and `RMSE`, float-only models, one-hot models, CTR models
+The corpus exercises `Logloss`, `RMSE`, `MultiClass` and `MultiClassOneVsAll`, float-only models,
+one-hot models, CTR models
 (`Borders`, `Counter`, `Buckets`, `BinarizedTargetMeanValue`), a model with no float features, a
 model that mixes one-hot and CTR, CTR combinations over two categories and over a category and a
 float split, text models (text-only, text with floats, text with categories, lowercase
