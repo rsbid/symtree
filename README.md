@@ -55,7 +55,8 @@ green: `scripts/version_matrix.py` trains every golden case with that version, s
 corpus with the library and writes the raw result under
 [`ci/version-matrix/results/`](ci/version-matrix/results/). The list is tested compatibility, not a
 runtime allowlist: the reader rejects an unknown container/core version with
-`UnsupportedError::ContainerVersion`, not a model whose `model_info` names a training version.
+`UnsupportedError::ContainerVersion` and does not reject a model just because `model_info` names a
+training version outside the list.
 
 ## Which call do I need?
 
