@@ -48,6 +48,12 @@ fn main() -> ExitCode {
 
 /// Print a failure on stderr and translate it into the process exit code.
 fn report(error: &CliError) -> ExitCode {
+    // A closed downstream pipe (`sym predict ... | head`) is not a failure.
+    if let CliError::Output(source) = error {
+        if source.kind() == io::ErrorKind::BrokenPipe {
+            return ExitCode::SUCCESS;
+        }
+    }
     let stderr = io::stderr();
     let mut err = stderr.lock();
     if writeln!(err, "sym: {error}").is_err() {
