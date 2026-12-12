@@ -42,9 +42,7 @@ fn last_error() -> String {
     if message.is_null() {
         return String::from("unknown CatBoost error");
     }
-    unsafe { CStr::from_ptr(message) }
-        .to_string_lossy()
-        .into_owned()
+    unsafe { CStr::from_ptr(message) }.to_string_lossy().into_owned()
 }
 
 struct PreparedRow {
@@ -61,16 +59,9 @@ struct Shape {
 }
 
 fn prepare(row: &common::Row) -> Result<PreparedRow, Box<dyn std::error::Error>> {
-    let texts = row
-        .texts
-        .iter()
-        .map(|text| CString::new(text.as_str()))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(PreparedRow {
-        floats: row.floats.clone(),
-        cats: row.cats.clone(),
-        texts,
-    })
+    let texts =
+        row.texts.iter().map(|text| CString::new(text.as_str())).collect::<Result<Vec<_>, _>>()?;
+    Ok(PreparedRow { floats: row.floats.clone(), cats: row.cats.clone(), texts })
 }
 
 fn predict(
@@ -90,36 +81,20 @@ fn predict(
         .collect();
     let mut float_ptrs: Vec<*const f32> = rows.iter().map(|row| row.floats.as_ptr()).collect();
     let mut cat_ptrs: Vec<*const c_int> = hashed.iter().map(|row| row.as_ptr()).collect();
-    let mut text_storage: Vec<Vec<*const c_char>> = rows
-        .iter()
-        .map(|row| row.texts.iter().map(|text| text.as_ptr()).collect())
-        .collect();
-    let mut text_ptrs: Vec<*mut *const c_char> = text_storage
-        .iter_mut()
-        .map(|row| row.as_mut_ptr())
-        .collect();
+    let mut text_storage: Vec<Vec<*const c_char>> =
+        rows.iter().map(|row| row.texts.iter().map(|text| text.as_ptr()).collect()).collect();
+    let mut text_ptrs: Vec<*mut *const c_char> =
+        text_storage.iter_mut().map(|row| row.as_mut_ptr()).collect();
 
     let ok = unsafe {
         sys::CalcModelPredictionWithHashedCatFeaturesAndTextFeatures(
             model,
             rows.len(),
-            if shape.floats == 0 {
-                ptr::null_mut()
-            } else {
-                float_ptrs.as_mut_ptr()
-            },
+            if shape.floats == 0 { ptr::null_mut() } else { float_ptrs.as_mut_ptr() },
             shape.floats,
-            if shape.cats == 0 {
-                ptr::null_mut()
-            } else {
-                cat_ptrs.as_mut_ptr()
-            },
+            if shape.cats == 0 { ptr::null_mut() } else { cat_ptrs.as_mut_ptr() },
             shape.cats,
-            if shape.texts == 0 {
-                ptr::null_mut()
-            } else {
-                text_ptrs.as_mut_ptr()
-            },
+            if shape.texts == 0 { ptr::null_mut() } else { text_ptrs.as_mut_ptr() },
             shape.texts,
             output.as_mut_ptr(),
             output.len(),
@@ -169,19 +144,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !unsafe { sys::SetPredictionType(model.0, sys::EApiPredictionType_APT_RAW_FORMULA_VAL) } {
         return Err(format!("SetPredictionType: {}", last_error()).into());
     }
+    let dimension = unsafe { sys::GetDimensionsCount(model.0) };
 
     let warm_count = (args.rows * args.warmup_percent / 100).max(1);
-    let warm = prepared
-        .get(..warm_count)
-        .ok_or("warmup exceeds the batch")?;
-    let mut output = vec![0.0; prepared.len()];
+    let warm = prepared.get(..warm_count).ok_or("warmup exceeds the batch")?;
+    let mut output = vec![0.0; prepared.len() * dimension];
     let mut checksum = 0.0;
     for _ in 0..2 {
-        predict(model.0, warm, shape, &mut output[..warm_count])?;
-        checksum += output[..warm_count].iter().sum::<f64>();
+        let warm_output = warm_count * dimension;
+        predict(model.0, warm, shape, &mut output[..warm_output])?;
+        checksum += common::sum_prediction(&output[..warm_output], dimension);
         for row in warm {
-            predict(model.0, std::slice::from_ref(row), shape, &mut output[..1])?;
-            checksum += output[0];
+            predict(model.0, std::slice::from_ref(row), shape, &mut output[..dimension])?;
+            checksum += common::sum_prediction(&output[..dimension], dimension);
         }
     }
 
@@ -190,8 +165,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let start = Instant::now();
         let mut local = 0.0;
         for row in &prepared {
-            predict(model.0, std::slice::from_ref(row), shape, &mut output[..1])?;
-            local += output[0];
+            predict(model.0, std::slice::from_ref(row), shape, &mut output[..dimension])?;
+            local += common::sum_prediction(&output[..dimension], dimension);
         }
         per_row.push(common::nanoseconds_per_row(start.elapsed(), prepared.len()));
         checksum += local;
@@ -202,7 +177,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let start = Instant::now();
         predict(model.0, &prepared, shape, &mut output)?;
         batch.push(common::nanoseconds_per_row(start.elapsed(), prepared.len()));
-        checksum += output.iter().sum::<f64>();
+        checksum += common::sum_prediction(&output, dimension);
     }
 
     common::print_row(
@@ -211,11 +186,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         trees,
         shape.floats + shape.cats + shape.texts,
         common::median(&mut loads),
-        common::Timing {
-            per_row,
-            batch,
-            checksum,
-        },
+        common::Timing { per_row, batch, checksum },
     );
     Ok(())
 }

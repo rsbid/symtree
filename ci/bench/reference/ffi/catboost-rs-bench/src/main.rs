@@ -16,10 +16,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let source = common::read_source(&args.rows_file)?;
     let rows = common::materialize(&source, args.rows);
-    let prepared: Vec<common::Row> = rows
-        .iter()
-        .map(|row| common::split(row, &cats, &texts))
-        .collect::<Result<_, _>>()?;
+    let prepared: Vec<common::Row> =
+        rows.iter().map(|row| common::split(row, &cats, &texts)).collect::<Result<_, _>>()?;
 
     let load_ms = common::measure_load(args.reps, || {
         let model = Model::load(&args.model)?;
@@ -27,21 +25,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(())
     })?;
     let model = Model::load(&args.model)?;
+    if model.get_dimensions_count() != 1 {
+        return Err(
+            "catboost-rs returns one value per row; a multiclass model is not supported".into()
+        );
+    }
     let trees = model.get_tree_count();
     let features = model.get_float_features_count() + model.get_cat_features_count();
 
     let warm_count = (args.rows * args.warmup_percent / 100).max(1);
-    let warm = prepared
-        .get(..warm_count)
-        .ok_or("warmup exceeds the batch")?;
+    let warm = prepared.get(..warm_count).ok_or("warmup exceeds the batch")?;
     let mut checksum = 0.0;
     for _ in 0..2 {
         let floats: Vec<Vec<f32>> = warm.iter().map(|row| row.floats.clone()).collect();
         let cats: Vec<Vec<String>> = warm.iter().map(|row| row.cats.clone()).collect();
-        checksum += model
-            .calc_model_prediction(floats, cats)?
-            .iter()
-            .sum::<f64>();
+        checksum += model.calc_model_prediction(floats, cats)?.iter().sum::<f64>();
         for row in warm {
             let prediction =
                 model.calc_model_prediction(vec![row.floats.clone()], vec![row.cats.clone()])?;
@@ -81,11 +79,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         trees,
         features,
         load_ms,
-        common::Timing {
-            per_row,
-            batch,
-            checksum,
-        },
+        common::Timing { per_row, batch, checksum },
     );
     Ok(())
 }

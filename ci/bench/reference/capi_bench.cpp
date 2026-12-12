@@ -286,7 +286,9 @@ bool call_predict(
     std::size_t cat_count,
     const char*** texts,
     std::size_t text_count,
-    double* result) {
+    double* result,
+    std::size_t dimension) {
+    const std::size_t result_size = doc_count * dimension;
     if (text_count > 0) {
         return CalcModelPredictionText(
             model,
@@ -298,13 +300,25 @@ bool call_predict(
             texts,
             text_count,
             result,
-            doc_count);
+            result_size);
     }
     if (cat_count > 0) {
         return CalcModelPrediction(
-            model, doc_count, floats, float_count, cats, cat_count, result, doc_count);
+            model, doc_count, floats, float_count, cats, cat_count, result, result_size);
     }
-    return CalcModelPredictionFlat(model, doc_count, floats, float_count, result, doc_count);
+    return CalcModelPredictionFlat(
+        model, doc_count, floats, float_count, result, result_size);
+}
+
+// Sum a prediction for the checksum. A one-value model keeps the signed sum
+// used by earlier runs; a multiclass prediction sums absolute class values,
+// because the classes of one row are centred around zero.
+double sum_prediction(const double* values, std::size_t count, std::size_t dimension) {
+    double sum = 0.0;
+    for (std::size_t index = 0; index < count; ++index) {
+        sum += dimension > 1 ? std::fabs(values[index]) : values[index];
+    }
+    return sum;
 }
 
 double milliseconds(std::chrono::steady_clock::duration duration) {
@@ -349,6 +363,9 @@ int main(int argc, char** argv) {
     check(LoadFullModelFromFile(model, args.model.c_str()), "LoadFullModelFromFile");
     check(SetPredictionType(model, APT_RAW_FORMULA_VAL), "SetPredictionType");
 
+    const std::size_t dimension = GetDimensionsCount(model);
+    check(dimension > 0, "GetDimensionsCount");
+
     const Indices indices = read_indices(model);
     if (indices.floats.size() != GetFloatFeaturesCount(model)
         || indices.cats.size() != GetCatFeaturesCount(model)
@@ -367,7 +384,7 @@ int main(int argc, char** argv) {
 
     double checksum = 0.0;
     const std::size_t warm_rows = std::max<std::size_t>(1, rows.size() * args.warmup_percent / 100);
-    std::vector<double> output(rows.size());
+    std::vector<double> output(rows.size() * dimension);
     for (int pass = 0; pass < 2; ++pass) {
         check(
             call_predict(
@@ -379,18 +396,19 @@ int main(int argc, char** argv) {
                 cat_count,
                 text_count > 0 ? pointers.texts.data() : nullptr,
                 text_count,
-                output.data()),
+                output.data(),
+                dimension),
             "CalcModelPrediction warmup");
-        checksum += output[0];
+        checksum += sum_prediction(output.data(), warm_rows * dimension, dimension);
     }
 
     std::vector<double> per_row;
     per_row.reserve(args.reps);
+    std::vector<double> score(dimension);
     for (std::size_t repetition = 0; repetition < args.reps; ++repetition) {
         const auto start = std::chrono::steady_clock::now();
         double local = 0.0;
         for (std::size_t row = 0; row < rows.size(); ++row) {
-            double score = 0.0;
             check(
                 call_predict(
                     model,
@@ -401,9 +419,10 @@ int main(int argc, char** argv) {
                     cat_count,
                     text_count > 0 ? &pointers.texts[row] : nullptr,
                     text_count,
-                    &score),
+                    score.data(),
+                    dimension),
                 "CalcModelPrediction single");
-            local += score;
+            local += sum_prediction(score.data(), dimension, dimension);
         }
         per_row.push_back(
             nanoseconds_per_row(std::chrono::steady_clock::now() - start, rows.size()));
@@ -424,15 +443,12 @@ int main(int argc, char** argv) {
                 cat_count,
                 text_count > 0 ? pointers.texts.data() : nullptr,
                 text_count,
-                output.data()),
+                output.data(),
+                dimension),
             "CalcModelPrediction batch");
         batch.push_back(
             nanoseconds_per_row(std::chrono::steady_clock::now() - start, rows.size()));
-        double local = 0.0;
-        for (const double score : output) {
-            local += score;
-        }
-        checksum += local;
+        checksum += sum_prediction(output.data(), output.size(), dimension);
     }
 
     ModelCalcerDelete(model);

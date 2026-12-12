@@ -72,6 +72,14 @@ def mixed_matrix(
     return source
 
 
+def score_sum(prediction: object) -> float:
+    """Sum a prediction; a multiclass prediction sums absolute class values."""
+    values = np.asarray(prediction, dtype=np.float64)
+    if values.ndim > 1:
+        return float(np.abs(values).sum(dtype=np.float64))
+    return float(values.sum(dtype=np.float64))
+
+
 def percentile(values: list[float], percent: int) -> float:
     ordered = sorted(values)
     rank = max(1, (len(ordered) * percent + 99) // 100)
@@ -122,14 +130,14 @@ def main() -> int:
     ) if cat_indices or text_indices else inputs[:warm_rows]
 
     pred = model.predict(warm_pool, prediction_type="RawFormulaVal", thread_count=1)
-    checksum = float(np.sum(pred, dtype=np.float64))
+    checksum = score_sum(pred)
 
     samples: list[float] = []
     for _ in range(args.reps):
         start = time.perf_counter_ns()
         pred = model.predict(inputs, prediction_type="RawFormulaVal", thread_count=1)
         samples.append((time.perf_counter_ns() - start) / args.rows)
-        checksum += float(np.sum(pred, dtype=np.float64))
+        checksum += score_sum(pred)
 
     per_row_ns = statistics.median(samples)
     print(

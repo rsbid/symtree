@@ -63,10 +63,8 @@ pub struct Row {
 
 pub fn read_source(path: &Path) -> Result<Vec<Vec<String>>, Box<dyn std::error::Error>> {
     let text = std::fs::read_to_string(path)?;
-    let rows: Vec<Vec<String>> = text
-        .lines()
-        .map(|line| line.split('\t').map(str::to_owned).collect())
-        .collect();
+    let rows: Vec<Vec<String>> =
+        text.lines().map(|line| line.split('\t').map(str::to_owned).collect()).collect();
     if rows.is_empty() {
         return Err(format!("{}: no rows", path.display()).into());
     }
@@ -80,15 +78,10 @@ pub fn read_source(path: &Path) -> Result<Vec<Vec<String>>, Box<dyn std::error::
 pub fn feature_positions(
     rows_file: &Path,
 ) -> Result<(Vec<usize>, Vec<usize>), Box<dyn std::error::Error>> {
-    let manifest = rows_file
-        .parent()
-        .ok_or("rows file has no parent directory")?
-        .join("manifest.toml");
+    let manifest =
+        rows_file.parent().ok_or("rows file has no parent directory")?.join("manifest.toml");
     let text = std::fs::read_to_string(&manifest)?;
-    Ok((
-        parse_list(&text, "cat_positions")?,
-        parse_list(&text, "text_positions")?,
-    ))
+    Ok((parse_list(&text, "cat_positions")?, parse_list(&text, "text_positions")?))
 }
 
 fn parse_list(text: &str, key: &str) -> Result<Vec<usize>, Box<dyn std::error::Error>> {
@@ -101,23 +94,15 @@ fn parse_list(text: &str, key: &str) -> Result<Vec<usize>, Box<dyn std::error::E
     };
     let start = line.find('[').ok_or("position list has no '['")? + 1;
     let end = line.rfind(']').ok_or("position list has no ']'")?;
-    let inner = line
-        .get(start..end)
-        .ok_or("position list is malformed")?
-        .trim();
+    let inner = line.get(start..end).ok_or("position list is malformed")?.trim();
     if inner.is_empty() {
         return Ok(Vec::new());
     }
-    inner
-        .split(',')
-        .map(|value| value.trim().parse::<usize>().map_err(Into::into))
-        .collect()
+    inner.split(',').map(|value| value.trim().parse::<usize>().map_err(Into::into)).collect()
 }
 
 pub fn materialize(source: &[Vec<String>], rows: usize) -> Vec<Vec<String>> {
-    (0..rows)
-        .map(|index| source[index % source.len()].clone())
-        .collect()
+    (0..rows).map(|index| source[index % source.len()].clone()).collect()
 }
 
 pub fn split(
@@ -166,6 +151,19 @@ pub fn percentile(values: &mut [f64], percent: usize) -> f64 {
 
 pub fn nanoseconds_per_row(elapsed: std::time::Duration, rows: usize) -> f64 {
     elapsed.as_secs_f64() * 1e9 / rows as f64
+}
+
+/// Sum a prediction for the checksum.
+///
+/// A one-value model keeps the signed sum every earlier run used. A multiclass
+/// prediction sums absolute class values: the classes of one row are centred
+/// around zero, so a signed sum would hide the work and lose precision.
+pub fn sum_prediction(values: &[f64], dimension: usize) -> f64 {
+    if dimension > 1 {
+        values.iter().map(|value| value.abs()).sum()
+    } else {
+        values.iter().sum()
+    }
 }
 
 pub fn measure_load(

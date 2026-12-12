@@ -35,10 +35,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (cats, texts) = common::feature_positions(&args.rows_file)?;
     let source = common::read_source(&args.rows_file)?;
     let rows = common::materialize(&source, args.rows);
-    let prepared: Vec<common::Row> = rows
-        .iter()
-        .map(|row| common::split(row, &cats, &texts))
-        .collect::<Result<_, _>>()?;
+    let prepared: Vec<common::Row> =
+        rows.iter().map(|row| common::split(row, &cats, &texts)).collect::<Result<_, _>>()?;
 
     let load_ms = common::measure_load(args.reps, || {
         let model = Model::load(&args.model)?;
@@ -47,28 +45,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
     let model = Model::load(&args.model)?;
     let trees = model.get_tree_count();
+    let dimension = model.get_dimensions_count();
     let features = model.get_float_features_count()
         + model.get_cat_features_count()
         + model.get_text_features_count();
 
     let float_rows: Vec<Vec<f32>> = prepared.iter().map(|row| row.floats.clone()).collect();
-    let cat_rows: Vec<Vec<&str>> = prepared
-        .iter()
-        .map(|row| row.cats.iter().map(String::as_str).collect())
-        .collect();
+    let cat_rows: Vec<Vec<&str>> =
+        prepared.iter().map(|row| row.cats.iter().map(String::as_str).collect()).collect();
     let text_storage: Vec<Vec<CString>> = prepared
         .iter()
         .map(|row| {
-            row.texts
-                .iter()
-                .map(|text| CString::new(text.as_str()))
-                .collect::<Result<Vec<_>, _>>()
+            row.texts.iter().map(|text| CString::new(text.as_str())).collect::<Result<Vec<_>, _>>()
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let text_rows: Vec<Vec<&CStr>> = text_storage
-        .iter()
-        .map(|row| row.iter().map(CString::as_c_str).collect())
-        .collect();
+    let text_rows: Vec<Vec<&CStr>> =
+        text_storage.iter().map(|row| row.iter().map(CString::as_c_str).collect()).collect();
 
     let warm_count = (args.rows * args.warmup_percent / 100).max(1);
     let mut checksum = 0.0;
@@ -78,14 +70,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &cat_rows[..warm_count],
             &text_rows[..warm_count],
         ))?;
-        checksum += prediction.iter().sum::<f64>();
+        checksum += common::sum_prediction(&prediction, dimension);
         for index in 0..warm_count {
             let prediction = model.predict(object_features(
                 &float_rows[index..=index],
                 &cat_rows[index..=index],
                 &text_rows[index..=index],
             ))?;
-            checksum += prediction.first().copied().ok_or("empty prediction")?;
+            checksum += common::sum_prediction(&prediction, dimension);
         }
     }
 
@@ -99,7 +91,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &cat_rows[index..=index],
                 &text_rows[index..=index],
             ))?;
-            local += prediction.first().copied().ok_or("empty prediction")?;
+            local += common::sum_prediction(&prediction, dimension);
         }
         per_row.push(common::nanoseconds_per_row(start.elapsed(), prepared.len()));
         checksum += local;
@@ -110,7 +102,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let start = Instant::now();
         let prediction = model.predict(object_features(&float_rows, &cat_rows, &text_rows))?;
         batch.push(common::nanoseconds_per_row(start.elapsed(), prepared.len()));
-        checksum += prediction.iter().sum::<f64>();
+        checksum += common::sum_prediction(&prediction, dimension);
     }
 
     common::print_row(
@@ -119,11 +111,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         trees,
         features,
         load_ms,
-        common::Timing {
-            per_row,
-            batch,
-            checksum,
-        },
+        common::Timing { per_row, batch, checksum },
     );
     Ok(())
 }

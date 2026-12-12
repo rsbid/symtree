@@ -121,9 +121,11 @@ The text comparison therefore favours Python, not `symtree`.
 (the raw bindgen layer), `catboost-rs 0.1.8`, `catboost-portable 0.1.2` and
 `catboost-rust 0.4.0`. Each prints one data row with the same 18 columns, so it
 appends to the same TSV. `catboost-rs` and `catboost-portable` have no text
-entry point; the driver runs them only on cases without text. See the adapter
-README for the native-library build and the `catboost-portable` archive
-workaround.
+entry point and allocate one value per row, so the driver runs them only on
+one-value cases without text. `catboost-sys` and `catboost-rust` score a
+multiclass case through the full vector and sum absolute class values into the
+checksum. See the adapter README for the native-library build and the
+`catboost-portable` archive workaround.
 
 ### Fair comparison
 

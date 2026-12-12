@@ -56,7 +56,9 @@ LD_LIBRARY_PATH="$CATBOOST_LIB" ./target/release/catboost-sys-bench \
 ```
 
 `catboost-sys` and `catboost-rs` load `libcatboostmodel.so` from
-`$CATBOOST_LIB`. `catboost-rust`'s build script copies its downloaded library
+`$CATBOOST_LIB`. `catboost-rs` and `catboost-portable` return one value per row,
+so their adapters reject a multiclass model; `catboost-sys` and `catboost-rust`
+expose the whole vector and sum every class. `catboost-rust`'s build script copies its downloaded library
 to `target/release`, so run it with `LD_LIBRARY_PATH=target/release` unless the
 loader finds that copy already. The binaries are `bench` targets, not part of
 the product, and `ci/local-gates.sh` does not build them.
