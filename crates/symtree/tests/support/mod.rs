@@ -16,8 +16,14 @@ use std::path::{Path, PathBuf};
 
 use symtree::{FeatureKind, Features};
 
-/// The golden corpus pinned by the prediction contract.
-pub(crate) const CORPUS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../corpus/v1");
+/// The corpus root: a generated version corpus when `SYMTREE_CORPUS` is set,
+/// otherwise the golden corpus pinned by the prediction contract.
+pub(crate) fn corpus_root() -> PathBuf {
+    std::env::var_os("SYMTREE_CORPUS").map_or_else(
+        || PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../corpus/v1")),
+        PathBuf::from,
+    )
+}
 
 /// Tolerances recorded in `[tolerance]`.
 pub(crate) struct Tolerances {
@@ -37,15 +43,24 @@ pub(crate) struct Manifest {
     pub(crate) tolerances: Tolerances,
 }
 
-/// Case directories, sorted so a failure order is stable.
+/// Case directories, sorted so a failure order is stable. `SYMTREE_CASE`
+/// narrows the run to one case of a generated version corpus.
 pub(crate) fn case_directories() -> Vec<PathBuf> {
-    let mut cases: Vec<PathBuf> = fs::read_dir(CORPUS)
+    let root = corpus_root();
+    let mut cases: Vec<PathBuf> = fs::read_dir(&root)
         .expect("corpus directory is readable")
         .map(|entry| entry.expect("directory entry is readable").path())
         .filter(|path| path.is_dir())
         .collect();
     cases.sort();
-    assert!(!cases.is_empty(), "corpus is empty: {CORPUS}");
+    if let Some(name) = std::env::var_os("SYMTREE_CASE") {
+        let name = name.to_string_lossy();
+        cases.retain(|path| {
+            path.file_name().and_then(|value| value.to_str()) == Some(name.as_ref())
+        });
+        assert!(!cases.is_empty(), "case {name} is not in {}", root.display());
+    }
+    assert!(!cases.is_empty(), "corpus is empty: {}", root.display());
     cases
 }
 

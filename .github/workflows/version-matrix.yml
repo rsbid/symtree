@@ -1,0 +1,34 @@
+name: version-matrix
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly, Monday 04:00 UTC: re-verify the supported CatBoost versions.
+    - cron: "0 4 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  matrix:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run the CatBoost version matrix
+        run: python scripts/version_matrix.py --python python --venv /tmp/version-matrix-venv
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: version-matrix
+          path: ci/version-matrix/results/
+          if-no-files-found: error

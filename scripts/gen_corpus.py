@@ -9,6 +9,7 @@ selected in each tree.
 Usage:
     python3 scripts/gen_corpus.py
     python3 scripts/gen_corpus.py --case cat-ctr --case cat-onehot
+    python3 scripts/gen_corpus.py --output target/version-matrix/1.2.11
     python3 scripts/gen_corpus.py --force-version
 
 The script is deterministic: fixed seed, one thread, no bootstrap. The
@@ -1033,8 +1034,8 @@ def write_manifest(
     (case_dir / "manifest.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def generate(case: Case) -> None:
-    case_dir = CORPUS / case.name
+def generate(case: Case, corpus: Path) -> None:
+    case_dir = corpus / case.name
     case_dir.mkdir(parents=True, exist_ok=True)
     x_train, y_train, held_features, _ = build_data(case)
     model = train(case, x_train, y_train)
@@ -1110,6 +1111,13 @@ def main() -> int:
         metavar="NAME",
         help="generate only this case (repeatable); default is every case",
     )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=CORPUS,
+        metavar="DIR",
+        help=f"corpus directory to write (default: {CORPUS})",
+    )
     arguments = parser.parse_args()
     if catboost.__version__ != EXPECTED_CATBOOST and not arguments.force_version:
         print(
@@ -1127,10 +1135,11 @@ def main() -> int:
             print(f"unknown case(s): {', '.join(sorted(unknown))}", file=sys.stderr)
             return 1
         selected = [case for case in CASES if case.name in wanted]
-    CORPUS.mkdir(parents=True, exist_ok=True)
+    corpus = arguments.output.resolve()
+    corpus.mkdir(parents=True, exist_ok=True)
     for case in selected:
-        generate(case)
-    print(f"corpus written to {CORPUS}")
+        generate(case, corpus)
+    print(f"corpus written to {corpus}")
     return 0
 
 

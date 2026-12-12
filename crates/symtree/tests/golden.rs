@@ -44,7 +44,7 @@ fn golden_corpus_matches_the_reference() {
 /// model only to `.cbm`, so this case has no JSON export.
 #[test]
 fn feature_names_are_read_from_a_real_container() {
-    let directory = Path::new(support::CORPUS).join("named-features");
+    let directory = support::corpus_root().join("named-features");
     let model = Model::from_path(directory.join("model.cbm")).expect("named model loads");
     let expected = ["age", "income", "city", "review", "score"];
     assert_eq!(model.features().len(), expected.len(), "feature count");

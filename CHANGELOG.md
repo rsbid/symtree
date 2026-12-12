@@ -7,6 +7,16 @@ All notable changes to this project are documented here. The format follows
 Predictions are part of the public contract: a change that moves the number produced for an
 existing model is a minor release before 1.0, with a `BREAKING CHANGE:` note.
 
+## [Unreleased]
+
+### Added
+
+- a CatBoost version parity matrix: `scripts/version_matrix.py` trains every golden case with each
+  release in `ci/version-matrix/versions.toml` (starting at the `1.2.10` baseline), runs the golden
+  and cross-format tests against that generated corpus and writes the per-case result under
+  `ci/version-matrix/results/`; the integration tests accept `SYMTREE_CORPUS` and `SYMTREE_CASE`, so
+  a version corpus is scored without touching `corpus/v1`; predictions are unchanged.
+
 ## [0.2.0] - 2026-12-12
 
 Multiclass inference and the `sym` command line. Every model that loaded in `0.1.1` produces the
