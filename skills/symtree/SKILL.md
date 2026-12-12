@@ -49,7 +49,8 @@ fn main() -> Result<(), symtree::Error> {
   truncating the vector; do not pick a class by hand from a truncated score.
 - Score batches with `predict_many`, not a loop of `predict`, when the row count is large. In a
   service, keep one `model.batch()?` handle and use its `*_into(rows, &mut out)` methods: the plan
-  and scratch buffers are reused, so a steady call does not allocate.
+  and scratch buffers are reused, so a steady float or categorical call does not allocate (a text
+  model still allocates its tokenizer buffers per row).
 - Do not enable any feature flags: the crate has none that change behaviour.
 - Do not parse or post-process the model file yourself; `Model::from_path` is the supported entry
   point.

@@ -83,8 +83,9 @@ losses by design. A scalar call on a model with more than one output value retur
 methods.
 
 For a long-running service, keep one `Model::batch()` handle and call its `*_into` methods: the
-split plan and the scratch buffers are built once, and a steady call writes into the caller's
-vector without allocating. The convenience `*_many` methods use the same plan from 64 rows on.
+split plan and the scratch buffers are built once, and a steady float or categorical call writes
+into the caller's vector without allocating (a text model still allocates its tokenizer buffers per
+row). The convenience `*_many` methods use the same plan from 64 rows on.
 
 A model with categorical features takes a `Features` row, built in the model's flat feature order:
 
@@ -185,9 +186,10 @@ with the environment and the frequency samples in the `.toml` next to it; the co
 
 The tables below are the **0.2.0** run. The current tree adds a reusable batch scorer
 (`Model::batch`): the row-only work — float bins, category hashes, CTR projections and table
-lookups — is computed once per row, shared split conditions are deduplicated, and every tree reads
-that row block instead of repeating the work per split. `ci/bench` already measures that path; the
-published batch column will be refreshed with the next pinned run.
+lookups — is computed once per row, shared split conditions are deduplicated, and rows are scored
+in blocks with the tree loop outside so a tree's leaf block is read once per block instead of once
+per row. `ci/bench` already measures that path; the published batch column will be refreshed with
+the next pinned run.
 
 Nanoseconds per row on a 12th Gen Intel Core i9-12900H pinned to one core at 2.5 GHz (governor
 `performance`, `intel_pstate/no_turbo=1`, 208 samples averaging 2421 MHz), CatBoost 1.2.10,
@@ -277,9 +279,10 @@ the same per-row kernel and allocated only the result vector, so its batch time 
 percent of its single-row time; CatBoost's batch applier walks contiguous arrays and computes
 categorical combinations once per batch. The gap was 1.5–10.4x on float, 4.6–17.5x on categorical,
 0.92–2.2x on text and 3.9–5.1x on multiclass. The plan-backed `Batch` addresses the categorical
-part: on the same corpus the categorical batch speedup is 1.4–5.0x over the 0.2.0 kernel, while
-float-only models and `many-trees` are unchanged until rows are blocked and leaf blocks are reused
-across rows. Python-CatBoost stays closer to the C API: its batch median is 0.81x the C++ one,
+part and the many-tree model: on the same corpus the batch speedup over the 0.2.0 kernel is
+2.5–9.3x on categorical cases and 2.5x on `many-trees`, while float models whose leaves stay in
+cache keep the per-row kernel (`float-shallow`, `float-deep`, `float-regression`) and their batch
+time is unchanged. A blocked float run was slower for that small-leaf group, so the kernel stays. Python-CatBoost stays closer to the C API: its batch median is 0.81x the C++ one,
 because the binding keeps the whole batch inside the native applier.
 
 The wrappers sit between. `catboost-sys` and `catboost-rust` add 22–32% to a single call over the

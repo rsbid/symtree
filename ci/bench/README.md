@@ -60,18 +60,20 @@ silently changes the row cycle and the checksum.
   the vector equivalent, over the whole batch;
 - **allocation**: allocation events and requested bytes for one single-row call
   and for one steady batch call; a scalar call allocates nothing, a steady
-  `Batch` call allocates nothing either, and the legacy `*_many` path allocates
-  its result vector plus the plan scratch;
+  float or categorical `Batch` call allocates nothing either (a text model
+  still allocates its tokenizer buffers per row), and the legacy `*_many` path
+  allocates its result vector plus the plan scratch;
 - **p99**: computed over the repeated runs, not over individual calls, so the
   timer overhead does not dominate;
 - **checksum**: the sum of all predictions, printed so the work cannot be
   optimized away.
 
 `speedup = per_row / batch`. A float-only model whose kernel fits the stack
-buffer keeps the same per-row kernel, so its speedup stays near 1.0. A
-categorical, text or multiclass model batches the row-only work once per row
-(binarization, CTR projections and lookups) and reuses it in every tree, so its
-speedup is visibly above 1.0.
+buffer and whose leaves stay in cache keeps the same per-row kernel, so its
+speedup stays near 1.0. A categorical, text or large-leaf model batches the
+row-only work once per row (binarization, CTR projections and lookups) and then
+scores rows in blocks with the tree loop outside, so a tree's leaf block is read
+once per block; its speedup is visibly above 1.0.
 
 ## Comparing with CatBoost and FFI
 
