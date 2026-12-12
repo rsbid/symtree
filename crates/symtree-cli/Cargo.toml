@@ -5,8 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
+publish = true
+readme = "../../README.md"
 description = "Command-line interface for symtree: predict, inspect, hash and bench CatBoost models"
+keywords = ["catboost", "machine-learning", "inference", "cli"]
+categories = ["command-line-utilities", "science"]
 
 [lints]
 workspace = true
