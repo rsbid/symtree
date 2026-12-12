@@ -155,12 +155,14 @@ fn assert_bits(name: &str, label: &str, left: &[f64], right: &[f64]) {
 
 #[test]
 fn the_dispatch_threshold_keeps_bits_identical() {
-    for case in ["float-deep", "cat-ctr", "multiclass-ovr"] {
+    for case in ["float-deep", "cat-ctr", "multiclass-ovr", "many-trees"] {
         let directory = support::corpus_root().join(case);
         let model = Model::from_path(directory.join("model.cbm")).expect("corpus model loads");
         let rows = read_rows(&directory.join("rows.tsv"), model.features().kinds());
-        for length in [1, 63, 64, 65, 130] {
-            compare_repeated(case, &model, &rows, length);
+        let lengths: &[usize] =
+            if case == "many-trees" { &[1, 63, 64, 65, 130, 1000] } else { &[1, 63, 64, 65, 130] };
+        for length in lengths {
+            compare_repeated(case, &model, &rows, *length);
         }
     }
 }

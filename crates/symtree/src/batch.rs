@@ -1,18 +1,20 @@
 //! A reusable batch scorer.
 //!
-//! The per-row kernel evaluates every split of every tree: a CTR projection is
-//! re-hashed and a CTR table re-searched for every tree that uses the same
-//! feature, and a float feature is narrowed to `f32` once per split. A batch
-//! has a better order: the split kinds that depend only on the row are computed
-//! once per row into a compact block, and every tree then reads that block.
+//! The per-row kernel evaluates every split of every tree. A batch can do the
+//! tree-independent work once per row — float bins, category hashes, CTR
+//! projections and table lookups — and it can order the remaining work so that
+//! one tree's leaf block is read once per row block instead of once per row.
 //!
-//! The plan is built once per [`Batch`] from the validated model. The scratch
-//! buffers grow on the first call and are reused afterwards, so a steady batch
-//! call allocates only what the caller adds to the output vector.
+//! [`Batch`] builds a plan once: each distinct split condition becomes a
+//! predicate, predicates are deduplicated (CatBoost shares splits between
+//! trees), and the tree splits are stored as predicate indices. Rows are scored
+//! in blocks. Inside a block the predicates are computed column by column, one
+//! byte per row, and the tree loop is "tree outside, rows inside": a tree's
+//! leaf block is loaded once and reused by every row of the block.
 //!
 //! The arithmetic is unchanged: the same CTR table and formula, the same `f32`
 //! narrowing and strict comparison, and each row is still summed over the trees
-//! in model order. Only work that does not depend on the tree is moved.
+//! in model order. Only the loop order and the redundant work are different.
 
 use crate::error::{Error, FormatError, ShapeError};
 use crate::features::Features;
@@ -28,6 +30,19 @@ use crate::types::{FeatureIndex, NanMode, narrow_to_f32};
 /// more than it saves.
 pub(crate) const BATCH_MIN_ROWS: usize = 64;
 
+/// Largest row block; more rows do not improve the leaf reuse.
+const BLOCK_MAX: usize = 8192;
+
+/// Byte budget for the predicate columns of one block.
+const BITS_BUDGET: usize = 256 * 1024;
+
+/// Byte budget for the per-row sums of one block (the caller's output slice).
+const SUMS_BUDGET: usize = 1024 * 1024;
+
+/// Leaf values larger than this no longer fit a small cache, so the per-row
+/// kernel refetches them for every row and the blocked path pays off.
+const LEAF_BUDGET: usize = 256 * 1024;
+
 impl Model {
     /// A reusable batch scorer for this model.
     ///
@@ -42,6 +57,23 @@ impl Model {
     /// planned, which the readers reject before this call.
     pub fn batch(&self) -> Result<Batch<'_>, Error> {
         Batch::new(self)
+    }
+
+    /// Whether the blocked path is expected to beat the per-row kernel.
+    ///
+    /// A float-only model whose kernel fits the stack bins and whose leaves
+    /// stay in cache keeps the kernel: the leaves are cheap to refetch and the
+    /// block only adds predicate bookkeeping. Any category or text feature, a
+    /// model without a fast kernel, or a leaf array larger than the cache
+    /// budget uses the blocked path.
+    #[must_use]
+    pub(crate) fn uses_blocked_batch(&self) -> bool {
+        let kernel_fits =
+            self.float_kernel.as_ref().is_some_and(|kernel| kernel.slot_count() <= STACK_BINS);
+        !kernel_fits
+            || self.features().has_categories()
+            || self.features().has_text()
+            || self.leaf_bytes() > LEAF_BUDGET
     }
 }
 
@@ -67,11 +99,18 @@ pub struct Batch<'model> {
     model: &'model Model,
     plan: Plan,
     scratch: Scratch,
+    kernel: Option<&'model FloatKernel>,
+    /// Whether float rows should use the blocked plan. A small float model
+    /// keeps the per-row kernel; a large leaf array or any category/text
+    /// feature uses the block.
+    blocked: bool,
 }
 
 impl<'model> Batch<'model> {
     fn new(model: &'model Model) -> Result<Self, Error> {
-        Ok(Self { model, plan: Plan::build(model)?, scratch: Scratch::default() })
+        let kernel = model.float_kernel.as_ref().filter(|kernel| kernel.slot_count() <= STACK_BINS);
+        let blocked = model.uses_blocked_batch();
+        Ok(Self { model, plan: Plan::build(model)?, scratch: Scratch::default(), kernel, blocked })
     }
 
     /// Score float rows and append one value per row to `scores`.
@@ -88,14 +127,7 @@ impl<'model> Batch<'model> {
         self.model.require_scalar()?;
         scores.clear();
         scores.resize(rows.len(), 0.0_f64);
-        let model = self.model;
-        for (index, values) in rows.iter().enumerate() {
-            model.check_float_row(values)?;
-            let raw = self.raw_scalar_float(values)?;
-            let target = scores.get_mut(index).ok_or(FormatError::TreeShape)?;
-            *target = model.scale_and_bias().apply(raw);
-        }
-        Ok(())
+        self.score_float(rows, scores.as_mut_slice(), 1)
     }
 
     /// Score mixed rows and append one value per row to `scores`.
@@ -113,14 +145,7 @@ impl<'model> Batch<'model> {
         self.model.require_scalar()?;
         scores.clear();
         scores.resize(rows.len(), 0.0_f64);
-        let model = self.model;
-        for (index, values) in rows.iter().enumerate() {
-            model.check_feature_row(values)?;
-            let raw = self.raw_scalar_features(values)?;
-            let target = scores.get_mut(index).ok_or(FormatError::TreeShape)?;
-            *target = model.scale_and_bias().apply(raw);
-        }
-        Ok(())
+        self.score_features(rows, scores.as_mut_slice(), 1)
     }
 
     /// Score float rows and append one row-major vector per row to `scores`.
@@ -138,15 +163,8 @@ impl<'model> Batch<'model> {
         scores: &mut Vec<f64>,
     ) -> Result<(), Error> {
         let dimension = self.model.dimension();
-        self.resize_vectors(rows.len(), scores)?;
-        let model = self.model;
-        for (index, values) in rows.iter().enumerate() {
-            model.check_float_row(values)?;
-            let target = vector_slice(scores, index, dimension)?;
-            self.raw_vector_float(values, target)?;
-            model.scale_and_bias().apply_into(target)?;
-        }
-        Ok(())
+        resize_vectors(self.model, rows.len(), scores)?;
+        self.score_float(rows, scores.as_mut_slice(), dimension)
     }
 
     /// Score mixed rows and append one row-major vector per row to `scores`.
@@ -162,66 +180,186 @@ impl<'model> Batch<'model> {
         scores: &mut Vec<f64>,
     ) -> Result<(), Error> {
         let dimension = self.model.dimension();
-        self.resize_vectors(rows.len(), scores)?;
+        resize_vectors(self.model, rows.len(), scores)?;
+        self.score_features(rows, scores.as_mut_slice(), dimension)
+    }
+
+    fn score_float(
+        &mut self,
+        rows: &[&[f64]],
+        scores: &mut [f64],
+        dimension: usize,
+    ) -> Result<(), Error> {
+        if scores.len() != rows.len().checked_mul(dimension).ok_or(FormatError::LimitExceeded)? {
+            return Err(FormatError::TreeShape.into());
+        }
+        if !self.blocked {
+            return self.score_float_kernel(rows, scores, dimension);
+        }
+        let stride = self.begin_blocks(dimension, rows.len())?;
         let model = self.model;
+        for (start, end) in blocks(rows.len(), stride) {
+            let target = scores
+                .get_mut(start.saturating_mul(dimension)..end.saturating_mul(dimension))
+                .ok_or(FormatError::TreeShape)?;
+            let block = rows.get(start..end).ok_or(FormatError::TreeShape)?;
+            for (offset, values) in block.iter().enumerate() {
+                model.check_float_row(values)?;
+                let position = BlockPosition { index: offset, stride };
+                self.prepare_row(&FloatRow::new(values), position)?;
+            }
+            self.accumulate_block(&mut BlockTarget {
+                output: target,
+                dimension,
+                len: end - start,
+                stride,
+            })?;
+            apply_scale_and_bias(model, target, dimension)?;
+        }
+        Ok(())
+    }
+
+    /// The per-row kernel for a float model whose leaves stay in cache; it
+    /// reuses one bin buffer and writes into the caller's output.
+    fn score_float_kernel(
+        &mut self,
+        rows: &[&[f64]],
+        scores: &mut [f64],
+        dimension: usize,
+    ) -> Result<(), Error> {
+        let model = self.model;
+        let Some(kernel) = self.kernel else {
+            return Err(FormatError::TreeShape.into());
+        };
+        self.scratch.bins.resize(kernel.slot_count(), 0);
         for (index, values) in rows.iter().enumerate() {
-            model.check_feature_row(values)?;
-            let target = vector_slice(scores, index, dimension)?;
-            self.raw_vector_features(values, target)?;
+            model.check_float_row(values)?;
+            if dimension == 1 {
+                let raw = kernel.sum(values, model.leaves(), &mut self.scratch.bins)?;
+                let target = scores.get_mut(index).ok_or(FormatError::TreeShape)?;
+                *target = model.scale_and_bias().apply(raw);
+                continue;
+            }
+            let start = index.checked_mul(dimension).ok_or(FormatError::TreeShape)?;
+            let end = start.checked_add(dimension).ok_or(FormatError::TreeShape)?;
+            let target = scores.get_mut(start..end).ok_or(FormatError::TreeShape)?;
+            target.fill(0.0_f64);
+            kernel.fill_bins(values, &mut self.scratch.bins)?;
+            kernel.sum_vector(&self.scratch.bins, model.leaves(), target)?;
             model.scale_and_bias().apply_into(target)?;
         }
         Ok(())
     }
 
-    fn resize_vectors(&self, rows: usize, scores: &mut Vec<f64>) -> Result<(), Error> {
-        let total = rows.checked_mul(self.model.dimension()).ok_or(FormatError::LimitExceeded)?;
-        scores.clear();
-        scores.resize(total, 0.0_f64);
+    fn score_features(
+        &mut self,
+        rows: &[Features],
+        scores: &mut [f64],
+        dimension: usize,
+    ) -> Result<(), Error> {
+        if scores.len() != rows.len().checked_mul(dimension).ok_or(FormatError::LimitExceeded)? {
+            return Err(FormatError::TreeShape.into());
+        }
+        let stride = self.begin_blocks(dimension, rows.len())?;
+        let model = self.model;
+        for (start, end) in blocks(rows.len(), stride) {
+            let target = scores
+                .get_mut(start.saturating_mul(dimension)..end.saturating_mul(dimension))
+                .ok_or(FormatError::TreeShape)?;
+            let block = rows.get(start..end).ok_or(FormatError::TreeShape)?;
+            for (offset, values) in block.iter().enumerate() {
+                model.check_feature_row(values)?;
+                let position = BlockPosition { index: offset, stride };
+                self.prepare_row(&FeatureRow::new(values), position)?;
+            }
+            self.accumulate_block(&mut BlockTarget {
+                output: target,
+                dimension,
+                len: end - start,
+                stride,
+            })?;
+            apply_scale_and_bias(model, target, dimension)?;
+        }
         Ok(())
     }
 
-    fn raw_scalar_float(&mut self, values: &[f64]) -> Result<f64, Error> {
+    /// Size the scratch for one block and return the stride every row uses.
+    fn begin_blocks(&mut self, dimension: usize, rows: usize) -> Result<usize, Error> {
+        let stride = block_rows(self.plan.predicates.len(), dimension, rows);
+        let predicates = self.plan.predicates.len();
+        let bits = predicates.checked_mul(stride).ok_or(FormatError::LimitExceeded)?;
+        self.scratch.bits.clear();
+        self.scratch.bits.resize(bits, 0);
+        self.scratch.indexes.clear();
+        self.scratch.indexes.resize(stride, 0);
+        Ok(stride)
+    }
+
+    /// Evaluate every predicate for one row and write its column byte.
+    fn prepare_row(&mut self, row: &impl Row, position: BlockPosition) -> Result<(), Error> {
+        prepare_floats(&self.plan, &mut self.scratch, row)?;
+        prepare_categories(&self.plan, &mut self.scratch, row)?;
+        prepare_ctr(self.model, &self.plan, &mut self.scratch, row)?;
+        self.model.text_outputs(row, &mut self.scratch.estimated)?;
+        write_bits(&self.plan, &mut self.scratch, position)
+    }
+
+    /// Sum one block "tree outside, rows inside": a tree's leaf block is read
+    /// once for the whole block, and every row still accumulates trees in order.
+    fn accumulate_block(&mut self, block: &mut BlockTarget<'_>) -> Result<(), Error> {
         let model = self.model;
-        if let Some(kernel) = fast_kernel(model) {
-            self.scratch.bins.resize(kernel.slot_count(), 0);
-            return kernel.sum(values, model.leaves(), &mut self.scratch.bins);
+        let plan = &self.plan;
+        let Scratch { bits, indexes, .. } = &mut self.scratch;
+        let indexes = indexes.get_mut(..block.len).ok_or(FormatError::TreeShape)?;
+        let mut columns = Columns { bits: bits.as_slice(), indexes, stride: block.stride };
+        let leaves = model.leaves();
+        for tree in 0..model.trees() {
+            columns.tree(plan, tree)?;
+            let leaf_values = leaves.tree(tree).ok_or(FormatError::TreeShape)?;
+            gather(leaf_values, &*columns.indexes, &mut *block.output, block.dimension)?;
         }
-        prepare(model, &self.plan, &mut self.scratch, &FloatRow::new(values))?;
-        sum_scalar(model, &self.plan, &self.scratch)
-    }
-
-    fn raw_scalar_features(&mut self, values: &Features) -> Result<f64, Error> {
-        prepare(self.model, &self.plan, &mut self.scratch, &FeatureRow::new(values))?;
-        sum_scalar(self.model, &self.plan, &self.scratch)
-    }
-
-    fn raw_vector_float(&mut self, values: &[f64], output: &mut [f64]) -> Result<(), Error> {
-        let model = self.model;
-        if let Some(kernel) = fast_kernel(model) {
-            self.scratch.bins.resize(kernel.slot_count(), 0);
-            kernel.fill_bins(values, &mut self.scratch.bins)?;
-            return kernel.sum_vector(&self.scratch.bins, model.leaves(), output);
-        }
-        prepare(model, &self.plan, &mut self.scratch, &FloatRow::new(values))?;
-        output.fill(0.0_f64);
-        sum_vector(model, &self.plan, &self.scratch, output)
-    }
-
-    fn raw_vector_features(&mut self, values: &Features, output: &mut [f64]) -> Result<(), Error> {
-        prepare(self.model, &self.plan, &mut self.scratch, &FeatureRow::new(values))?;
-        output.fill(0.0_f64);
-        sum_vector(self.model, &self.plan, &self.scratch, output)
+        Ok(())
     }
 }
 
-fn vector_slice(scores: &mut [f64], index: usize, dimension: usize) -> Result<&mut [f64], Error> {
-    let start = index.checked_mul(dimension).ok_or(FormatError::TreeShape)?;
-    let end = start.checked_add(dimension).ok_or(FormatError::TreeShape)?;
-    scores.get_mut(start..end).ok_or_else(|| FormatError::TreeShape.into())
+fn resize_vectors(model: &Model, rows: usize, scores: &mut Vec<f64>) -> Result<(), Error> {
+    let total = rows.checked_mul(model.dimension()).ok_or(FormatError::LimitExceeded)?;
+    scores.clear();
+    scores.resize(total, 0.0_f64);
+    Ok(())
 }
 
-fn fast_kernel(model: &Model) -> Option<&FloatKernel> {
-    model.float_kernel.as_ref().filter(|kernel| kernel.slot_count() <= STACK_BINS)
+/// The post-processing is the same two-step `scale * raw + bias` as the
+/// single-row path; it runs once per block, after the tree order is complete.
+fn apply_scale_and_bias(model: &Model, target: &mut [f64], dimension: usize) -> Result<(), Error> {
+    if dimension == 1 {
+        for value in target {
+            *value = model.scale_and_bias().apply(*value);
+        }
+        return Ok(());
+    }
+    for row in target.chunks_mut(dimension) {
+        model.scale_and_bias().apply_into(row)?;
+    }
+    Ok(())
+}
+
+/// The row ranges of one batch, each at most `stride` rows long.
+fn blocks(rows: usize, stride: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..rows).step_by(stride.max(1)).map(move |start| {
+        let end = start.saturating_add(stride).min(rows);
+        (start, end)
+    })
+}
+
+/// Rows per block: bounded by the predicate columns and by the sums.
+fn block_rows(predicates: usize, dimension: usize, rows: usize) -> usize {
+    if rows == 0 {
+        return 1;
+    }
+    let by_bits = BITS_BUDGET.checked_div(predicates).unwrap_or(BLOCK_MAX);
+    let by_sums = SUMS_BUDGET / size_of::<f64>().saturating_mul(dimension.max(1));
+    by_bits.min(by_sums).clamp(1, BLOCK_MAX).min(rows)
 }
 
 /// A float feature and its `NaN` treatment: one bin per row.
@@ -517,7 +655,7 @@ fn predicate(model: &Model, plan: &Plan, split: Split) -> Result<Predicate, Erro
     }
 }
 
-/// The row block every tree reads.
+/// The row-local values and the columnar predicate block.
 #[derive(Debug, Default)]
 struct Scratch {
     bins: Vec<u32>,
@@ -526,38 +664,32 @@ struct Scratch {
     buckets: Vec<Option<u32>>,
     ctr_values: Vec<f32>,
     estimated: Vec<f32>,
+    /// Predicate columns: `bits[predicate * stride + row]`.
     bits: Vec<u8>,
+    /// One leaf index per row of the current block.
+    indexes: Vec<u32>,
 }
 
-fn prepare(model: &Model, plan: &Plan, scratch: &mut Scratch, row: &impl Row) -> Result<(), Error> {
-    prepare_floats(plan, scratch, row)?;
-    prepare_categories(plan, scratch, row)?;
-    prepare_ctr(model, plan, scratch, row)?;
-    model.text_outputs(row, &mut scratch.estimated)?;
-    prepare_bits(plan, scratch)
+/// One row's place in the block: its index and the column stride.
+#[derive(Debug, Clone, Copy)]
+struct BlockPosition {
+    index: usize,
+    stride: usize,
 }
 
-/// Evaluate every distinct predicate once; the tree loop only reads bits.
-fn prepare_bits(plan: &Plan, scratch: &mut Scratch) -> Result<(), Error> {
-    let Scratch { bins, cat_hashes, ctr_values, estimated, bits, .. } = scratch;
-    bits.resize(plan.predicates.len(), 0);
-    for (predicate, bit) in plan.predicates.iter().zip(bits.iter_mut()) {
-        *bit = u8::from(match *predicate {
-            Predicate::Float { slot, threshold } => {
-                *bins.get(slot).ok_or(FormatError::TreeShape)? > threshold
-            }
-            Predicate::OneHot { slot, value } => {
-                *cat_hashes.get(slot).ok_or(FormatError::TreeShape)? == value
-            }
-            Predicate::Ctr { value, border } => {
-                *ctr_values.get(value).ok_or(FormatError::TreeShape)? > f32::from_bits(border)
-            }
-            Predicate::Estimated { slot, border } => {
-                *estimated.get(slot).ok_or(FormatError::TreeShape)? > f32::from_bits(border)
-            }
-        });
-    }
-    Ok(())
+/// The output slice of one block and the shape it describes.
+struct BlockTarget<'output> {
+    output: &'output mut [f64],
+    dimension: usize,
+    len: usize,
+    stride: usize,
+}
+
+/// The predicate columns of one block and the leaf indices being assembled.
+struct Columns<'columns> {
+    bits: &'columns [u8],
+    indexes: &'columns mut [u32],
+    stride: usize,
 }
 
 fn prepare_floats(plan: &Plan, scratch: &mut Scratch, row: &impl Row) -> Result<(), Error> {
@@ -604,6 +736,31 @@ fn prepare_ctr(
     Ok(())
 }
 
+/// Evaluate every distinct predicate for one row and write the column byte.
+fn write_bits(plan: &Plan, scratch: &mut Scratch, position: BlockPosition) -> Result<(), Error> {
+    let Scratch { bins, cat_hashes, ctr_values, estimated, bits, .. } = scratch;
+    let mut offset = position.index;
+    for predicate in &plan.predicates {
+        let bit = u8::from(match *predicate {
+            Predicate::Float { slot, threshold } => {
+                *bins.get(slot).ok_or(FormatError::TreeShape)? > threshold
+            }
+            Predicate::OneHot { slot, value } => {
+                *cat_hashes.get(slot).ok_or(FormatError::TreeShape)? == value
+            }
+            Predicate::Ctr { value, border } => {
+                *ctr_values.get(value).ok_or(FormatError::TreeShape)? > f32::from_bits(border)
+            }
+            Predicate::Estimated { slot, border } => {
+                *estimated.get(slot).ok_or(FormatError::TreeShape)? > f32::from_bits(border)
+            }
+        });
+        *bits.get_mut(offset).ok_or(FormatError::TreeShape)? = bit;
+        offset = offset.checked_add(position.stride).ok_or(FormatError::LimitExceeded)?;
+    }
+    Ok(())
+}
+
 fn binarize(value: f64, slot: &FloatSlot) -> Result<u32, Error> {
     let below = if value.is_nan() {
         match slot.nan_mode {
@@ -618,53 +775,49 @@ fn binarize(value: f64, slot: &FloatSlot) -> Result<u32, Error> {
     u32::try_from(below).map_err(|_error| FormatError::LimitExceeded.into())
 }
 
-fn leaf_index(plan: &Plan, scratch: &Scratch, tree: usize) -> Result<usize, Error> {
-    let start = *plan.tree_offsets.get(tree).ok_or(FormatError::TreeShape)?;
-    let next = tree.checked_add(1).ok_or(FormatError::TreeShape)?;
-    let end = *plan.tree_offsets.get(next).ok_or(FormatError::TreeShape)?;
-    let splits = plan.splits.get(start..end).ok_or(FormatError::TreeShape)?;
-    let bits = scratch.bits.as_slice();
-    let mut index = 0_usize;
-    for (position, predicate) in splits.iter().enumerate() {
-        if *bits.get(*predicate).ok_or(FormatError::TreeShape)? != 0 {
-            index |= 1_usize << position;
+impl Columns<'_> {
+    /// Assemble one tree's leaf index for every row of the block.
+    fn tree(&mut self, plan: &Plan, tree: usize) -> Result<(), Error> {
+        self.indexes.fill(0);
+        let start = *plan.tree_offsets.get(tree).ok_or(FormatError::TreeShape)?;
+        let next = tree.checked_add(1).ok_or(FormatError::TreeShape)?;
+        let end = *plan.tree_offsets.get(next).ok_or(FormatError::TreeShape)?;
+        let splits = plan.splits.get(start..end).ok_or(FormatError::TreeShape)?;
+        for (position, predicate) in splits.iter().enumerate() {
+            let column = predicate.checked_mul(self.stride).ok_or(FormatError::LimitExceeded)?;
+            let column_end =
+                column.checked_add(self.indexes.len()).ok_or(FormatError::LimitExceeded)?;
+            let column = self.bits.get(column..column_end).ok_or(FormatError::TreeShape)?;
+            for (slot, bit) in self.indexes.iter_mut().zip(column) {
+                *slot |= u32::from(*bit) << position;
+            }
         }
+        Ok(())
     }
-    Ok(index)
 }
 
-fn sum_scalar(model: &Model, plan: &Plan, scratch: &Scratch) -> Result<f64, Error> {
-    let leaves = model.leaves();
-    let mut raw = 0.0_f64;
-    for tree_index in 0..model.trees() {
-        let index = leaf_index(plan, scratch, tree_index)?;
-        let tree_leaves = leaves.tree(tree_index).ok_or(FormatError::TreeShape)?;
-        raw += *tree_leaves.get(index).ok_or(FormatError::TreeShape)?;
-    }
-    Ok(raw)
-}
-
-fn sum_vector(
-    model: &Model,
-    plan: &Plan,
-    scratch: &Scratch,
+fn gather(
+    leaf_values: &[f64],
+    indexes: &[u32],
     output: &mut [f64],
+    dimension: usize,
 ) -> Result<(), Error> {
-    let dimension = output.len();
-    if dimension != model.dimension() {
-        return Err(FormatError::TreeShape.into());
+    if dimension == 1 {
+        for (sum, index) in output.iter_mut().zip(indexes) {
+            let leaf = usize::try_from(*index).map_err(|_error| FormatError::TreeShape)?;
+            *sum += *leaf_values.get(leaf).ok_or(FormatError::TreeShape)?;
+        }
+        return Ok(());
     }
-    let leaves = model.leaves();
-    for tree_index in 0..model.trees() {
-        let index = leaf_index(plan, scratch, tree_index)?;
-        let start = index.checked_mul(dimension).ok_or(FormatError::TreeShape)?;
-        let end = start.checked_add(dimension).ok_or(FormatError::TreeShape)?;
-        let block = leaves
-            .tree(tree_index)
-            .ok_or(FormatError::TreeShape)?
-            .get(start..end)
-            .ok_or(FormatError::TreeShape)?;
-        for (slot, value) in output.iter_mut().zip(block) {
+    for (row, index) in indexes.iter().enumerate() {
+        let leaf = usize::try_from(*index).map_err(|_error| FormatError::TreeShape)?;
+        let base = leaf.checked_mul(dimension).ok_or(FormatError::LimitExceeded)?;
+        let end = base.checked_add(dimension).ok_or(FormatError::LimitExceeded)?;
+        let values = leaf_values.get(base..end).ok_or(FormatError::TreeShape)?;
+        let start = row.checked_mul(dimension).ok_or(FormatError::LimitExceeded)?;
+        let stop = start.checked_add(dimension).ok_or(FormatError::LimitExceeded)?;
+        let target = output.get_mut(start..stop).ok_or(FormatError::TreeShape)?;
+        for (slot, value) in target.iter_mut().zip(values) {
             *slot += *value;
         }
     }
@@ -679,6 +832,7 @@ mod tests {
         reason = "test literals are inferred from the API and a panic is a failed test"
     )]
 
+    use super::{BLOCK_MAX, block_rows, blocks};
     use crate::ctr::{CtrFeature, CtrTable, CtrType, CtrValues, Projection};
     use crate::features::Features;
     use crate::hash::{category_hash, combine, sign_extend};
@@ -821,5 +975,24 @@ mod tests {
             single.to_bits(),
             "the shared plan changes the CTR value"
         );
+    }
+
+    #[test]
+    fn the_block_size_respects_both_budgets() {
+        assert_eq!(block_rows(460, 1, 100_000), 569, "bits budget wins");
+        assert_eq!(block_rows(10, 10_000, 100_000), 13, "sums budget wins");
+        assert_eq!(block_rows(0, 1, 100_000), BLOCK_MAX, "no predicates means the cap");
+        assert_eq!(block_rows(460, 1, 100), 100, "never beyond the batch");
+        assert_eq!(block_rows(460, 1, 0), 1, "an empty batch still has one row slot");
+    }
+
+    #[test]
+    fn every_row_belongs_to_exactly_one_block() {
+        let mut seen = Vec::new();
+        for (start, end) in blocks(1000, 128) {
+            seen.extend(start..end);
+        }
+        assert_eq!(seen, (0..1000).collect::<Vec<_>>());
+        assert_eq!(blocks(0, 128).count(), 0);
     }
 }

@@ -203,6 +203,13 @@ impl Model {
     pub(crate) fn ctr_table(&self, index: usize) -> Result<&CtrTable, FormatError> {
         self.ctr_tables.get(index).ok_or(FormatError::TreeShape)
     }
+
+    /// Bytes of the flat leaf array; the batch path uses it to decide whether
+    /// a tree's leaves are cheap to refetch for every row.
+    #[must_use]
+    pub(crate) fn leaf_bytes(&self) -> usize {
+        self.leaf_values.len().saturating_mul(size_of::<f64>())
+    }
 }
 
 /// The validated pieces a reader assembles into a [`Model`].
