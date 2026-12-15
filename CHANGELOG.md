@@ -7,9 +7,11 @@ All notable changes to this project are documented here. The format follows
 Predictions are part of the public contract: a change that moves the number produced for an
 existing model is a minor release before 1.0, with a `BREAKING CHANGE:` note.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-15
 
-Working version: 0.3.0.
+Batch scoring, a CatBoost version parity matrix, and corrected `MultiLogloss` parity. The batch
+path is bit-identical to single-row calls; `MultiLogloss` now applies independent sigmoids, and a
+multiclass class layout that would need outputs inserted or reordered is rejected at load.
 
 ### Breaking changes
 
