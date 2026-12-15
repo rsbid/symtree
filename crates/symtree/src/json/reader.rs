@@ -12,8 +12,8 @@ use crate::ctr::{CtrBaseKey, CtrTable, CtrType, CtrValues};
 use crate::error::{Error, FormatError, UnsupportedError};
 use crate::json::value::{Value, optional_field, parse, required_field};
 use crate::limits::{
-    MAX_BORDERS, MAX_CATEGORICAL_VALUES, MAX_CTR_BUCKETS, MAX_CTR_TABLES, MAX_DEPTH, MAX_FEATURES,
-    MAX_TREES,
+    MAX_APPROX_DIMENSION, MAX_BORDERS, MAX_CATEGORICAL_VALUES, MAX_CTR_BUCKETS, MAX_CTR_TABLES,
+    MAX_DEPTH, MAX_FEATURES, MAX_TREES,
 };
 use crate::loss::Loss;
 use crate::model::{Model, ModelParts, ScaleAndBias, Split};
@@ -23,12 +23,21 @@ use crate::types::{Border, narrow_to_f32};
 pub(crate) fn read(text: &str) -> Result<Model, Error> {
     let document = parse(text)?;
     let root = document.as_object()?;
+    let model_info =
+        optional_field(root, "model_info").map(Value::as_object).transpose()?.unwrap_or_default();
+    let loss = parse_loss(model_info)?;
+    let scale_and_bias = parse_scale_and_bias(root)?;
+    let dimension = scale_and_bias.len();
+    if dimension > 1 {
+        let params = optional_field(model_info, "class_params")
+            .or_else(|| optional_field(model_info, "multiclass_params"));
+        if let Some(params) = params {
+            check_class_layout(params, dimension)?;
+        }
+    }
     let features_info = required_field(root, "features_info")?.as_object()?;
     reject_unsupported_features(features_info)?;
     let features = parse_features(features_info)?;
-    let loss = parse_loss(root)?;
-    let scale_and_bias = parse_scale_and_bias(root)?;
-    let dimension = scale_and_bias.len();
     let tables = parse_ctr_data(root)?;
     let layout = assemble::layout(&features, tables, None)?;
     let raw = parse_trees(root, &layout, dimension)?;
@@ -234,11 +243,7 @@ fn parse_nan_mode(treatment: &str) -> Result<crate::NanMode, UnsupportedError> {
     }
 }
 
-fn parse_loss(root: &[(String, Value)]) -> Result<Loss, Error> {
-    let Some(model_info) = optional_field(root, "model_info") else {
-        return Ok(Loss::Unknown);
-    };
-    let model_info = model_info.as_object()?;
+fn parse_loss(model_info: &[(String, Value)]) -> Result<Loss, Error> {
     let Some(params) = optional_field(model_info, "params") else {
         return Ok(Loss::Unknown);
     };
@@ -264,6 +269,33 @@ pub(crate) fn loss_from_params(params: &[(String, Value)]) -> Result<Loss, Error
     Ok(Loss::Unknown)
 }
 
+/// CatBoost can expand or reorder the output using this metadata. Only layouts
+/// whose external positions already match the internal vector are supported.
+pub(crate) fn check_class_layout(params: &Value, dimension: usize) -> Result<(), Error> {
+    let params = params.as_object()?;
+    let count = optional_field(params, "classes_count").map(Value::as_usize).transpose()?;
+    let names = optional_field(params, "class_names").map(Value::as_array).transpose()?;
+    let positions = required_field(params, "class_to_label")?.as_array()?;
+    let specified_count = count.unwrap_or_default().max(names.unwrap_or_default().len());
+    if positions.len() != dimension || (specified_count != 0 && specified_count != dimension) {
+        return Err(UnsupportedError::ClassLayout.into());
+    }
+    // Without declared classes, these numbers are labels in output order,
+    // not external positions.
+    if specified_count == 0 {
+        for position in positions {
+            let _label = position.as_f64()?;
+        }
+        return Ok(());
+    }
+    for (index, position) in positions.iter().enumerate() {
+        if position.as_usize()? != index {
+            return Err(UnsupportedError::ClassLayout.into());
+        }
+    }
+    Ok(())
+}
+
 fn parse_scale_and_bias(root: &[(String, Value)]) -> Result<ScaleAndBias, Error> {
     let value = required_field(root, "scale_and_bias")?.as_array()?;
     let scale = value.first().ok_or(FormatError::UnexpectedType)?.as_f64()?;
@@ -271,6 +303,9 @@ fn parse_scale_and_bias(root: &[(String, Value)]) -> Result<ScaleAndBias, Error>
     match bias {
         Value::Number { value: number, .. } => Ok(ScaleAndBias::new(scale, *number)?),
         Value::Array(values) => {
+            if values.len() > MAX_APPROX_DIMENSION {
+                return Err(FormatError::LimitExceeded.into());
+            }
             let mut vector = Vec::with_capacity(values.len());
             for entry in values {
                 vector.push(entry.as_f64()?);
@@ -542,6 +577,7 @@ mod tests {
     use crate::ctr::{CtrMean, CtrType, CtrValues};
     use crate::error::{Error, FormatError, UnsupportedError};
     use crate::json::value::parse;
+    use crate::limits::MAX_APPROX_DIMENSION;
     use crate::loss::Loss;
     use crate::types::FeatureKind;
 
@@ -678,11 +714,11 @@ mod tests {
         let model = model(&text);
         assert_eq!(model.loss(), Loss::MultiClass);
         assert_eq!(model.dimension(), 3);
-        assert_eq!(model.bias(), &[0.0, 0.0, 0.0]);
+        assert_eq!(model.bias().values(), &[0.0, 0.0, 0.0]);
         assert_eq!(model.predict_vector(&[0.0]).expect("row is valid"), vec![-1.0, 0.0, 1.0]);
         assert_eq!(model.predict_vector(&[1.0]).expect("row is valid"), vec![1.0, 0.0, -1.0]);
         let verdict = model.verdict_vector(&[1.0]).expect("row is valid");
-        assert_eq!(verdict.argmax(), Some(0));
+        assert_eq!(verdict.argmax().map(crate::OutputIndex::get), Some(0));
         let probability = verdict.probability().expect("MultiClass has a probability");
         assert!((probability.iter().sum::<f64>() - 1.0).abs() < 1.0e-15);
         assert!(matches!(
@@ -795,6 +831,37 @@ mod tests {
     fn a_bias_vector_must_match_the_leaf_dimension() {
         let text = MINIMAL.replace("[1, [0]]", "[1, [0, 0]]");
         assert!(matches!(read(&text), Err(Error::Format(FormatError::TreeShape))));
+    }
+
+    #[test]
+    fn the_json_dimension_limit_is_inclusive_and_precedes_bias_decoding() {
+        let values = vec!["0"; MAX_APPROX_DIMENSION].join(",");
+        let text = MINIMAL
+            .replace("\"Logloss\"", "\"MultiClass\"")
+            .replace("[-1.0, 1.0]", &format!("[{values},{values}]"))
+            .replace("[1, [0]]", &format!("[1, [{values}]]"));
+        assert_eq!(model(&text).dimension(), MAX_APPROX_DIMENSION);
+        let oversized = text.replace(&format!("[1, [{values}]]"), &format!("[1, [null,{values}]]"));
+        assert!(matches!(read(&oversized), Err(Error::Format(FormatError::LimitExceeded))));
+    }
+
+    #[test]
+    fn a_multiclass_model_with_missing_classes_is_rejected() {
+        let text = MINIMAL
+            .replace("\"Logloss\"", "\"MultiClass\"")
+            .replace("[-1.0, 1.0]", "[-1.0, 1.0, 1.0, -1.0]")
+            .replace("[1, [0]]", "[1, [0, 0]]")
+            .replace(
+                r#""model_info": {"params""#,
+                r#""model_info": {
+                "class_params": {"classes_count": 3, "class_names": [], "class_to_label": [0, 2]},
+                "params""#,
+            );
+        for export in [&text, &text.replace("\"class_params\"", "\"multiclass_params\"")] {
+            assert!(matches!(read(export), Err(Error::Unsupported(UnsupportedError::ClassLayout))));
+        }
+        let inferred = text.replace("\"classes_count\": 3", "\"classes_count\": 0");
+        assert_eq!(model(&inferred).dimension(), 2);
     }
 
     #[test]

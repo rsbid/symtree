@@ -103,8 +103,8 @@ fn inspect(path: &Path, out: &mut impl Write) -> Result<(), CliError> {
             None => line(out, format_args!("feature {index}: {kind}"))?,
         }
     }
-    line(out, format_args!("scale: {}", model.scale()))?;
-    line(out, format_args!("bias: {}", Joined(model.bias())))?;
+    line(out, format_args!("scale: {}", model.scale().get()))?;
+    line(out, format_args!("bias: {}", Joined(model.bias().values())))?;
     Ok(())
 }
 

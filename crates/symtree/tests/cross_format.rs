@@ -15,7 +15,7 @@ use symtree::Model;
 
 #[test]
 fn cbm_matches_json_on_the_corpus() {
-    for case in support::case_directories() {
+    for case in support::corpus::case_directories() {
         check_case(&case);
     }
 }

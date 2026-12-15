@@ -64,7 +64,7 @@ impl Model {
     /// Returns [`Error::Format`] for an unknown signature, invalid UTF-8, a
     /// truncated or trailing input or a malformed model, and
     /// [`Error::Unsupported`] when the model is well formed but uses a feature
-    /// type, tree structure, container version or loss this API does not support.
+    /// type, tree structure, container version, class layout or loss this API does not support.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
         if bytes.starts_with(b"CBM1") {
             return cbm::read(bytes);
@@ -83,7 +83,7 @@ impl Model {
     ///
     /// Returns [`Error::Format`] when the JSON is malformed, a required key is
     /// absent, a tree is inconsistent or a model value is non-finite, and
-    /// [`Error::Unsupported`] for an unsupported feature type, CTR type or loss.
+    /// [`Error::Unsupported`] for an unsupported feature type, CTR type, class layout or loss.
     pub fn from_json(text: &str) -> Result<Self, Error> {
         json::read(text)
     }
@@ -112,16 +112,16 @@ impl Model {
 
     /// The scale applied after the tree sum.
     #[must_use]
-    pub const fn scale(&self) -> f64 {
-        self.scale_and_bias.scale()
+    pub const fn scale(&self) -> Scale {
+        self.scale_and_bias.scale
     }
 
     /// The bias applied after the scale, one value per prediction value.
     ///
     /// The slice length is [`Model::dimension`].
     #[must_use]
-    pub fn bias(&self) -> &[f64] {
-        self.scale_and_bias.bias()
+    pub const fn bias(&self) -> &Bias {
+        &self.scale_and_bias.bias
     }
 
     /// The feature map: expected length and the kind of every feature.
@@ -202,6 +202,13 @@ impl Model {
 
     pub(crate) fn ctr_table(&self, index: usize) -> Result<&CtrTable, FormatError> {
         self.ctr_tables.get(index).ok_or(FormatError::TreeShape)
+    }
+
+    /// Bytes of the flat leaf array; the batch path uses it to decide whether
+    /// a tree's leaves are cheap to refetch for every row.
+    #[must_use]
+    pub(crate) fn leaf_bytes(&self) -> usize {
+        self.leaf_values.len().saturating_mul(size_of::<f64>())
     }
 }
 
@@ -291,17 +298,30 @@ impl VectorVerdict {
 
     /// The index of the largest raw value.
     ///
-    /// The first maximum wins, matching CatBoost's `Class` prediction. Returns
-    /// `None` only for an empty vector, which a loaded model never produces.
+    /// The first maximum wins. This is the position in the output vector, not
+    /// a model label or a multi-label class decision. Returns `None` only for an
+    /// empty vector, which a loaded model never produces.
     #[must_use]
-    pub fn argmax(&self) -> Option<usize> {
+    pub fn argmax(&self) -> Option<OutputIndex> {
         let mut winner = None;
         for (index, value) in self.raw.iter().enumerate() {
             if winner.is_none_or(|(_, best)| *value > best) {
                 winner = Some((index, *value));
             }
         }
-        winner.map(|(index, _value)| index)
+        winner.map(|(index, _value)| OutputIndex(index))
+    }
+}
+
+/// A zero-based position in a model's output vector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OutputIndex(usize);
+
+impl OutputIndex {
+    /// The position as a slice index.
+    #[must_use]
+    pub const fn get(self) -> usize {
+        self.0
     }
 }
 
@@ -310,14 +330,18 @@ impl VectorVerdict {
 pub struct FeatureMap {
     kinds: Vec<FeatureKind>,
     names: Vec<Option<String>>,
+    /// Cached because every float call needs it; a linear scan of `kinds` on
+    /// each row is measurable in a batch.
+    first_non_float: Option<usize>,
 }
 
 impl FeatureMap {
     /// Build the map from one slot per feature, so the kind list and the name
     /// list cannot disagree in length.
     pub(crate) fn new(slots: Vec<(FeatureKind, Option<String>)>) -> Self {
-        let (kinds, names) = slots.into_iter().unzip();
-        Self { kinds, names }
+        let (kinds, names): (Vec<FeatureKind>, Vec<Option<String>>) = slots.into_iter().unzip();
+        let first_non_float = kinds.iter().position(|kind| !matches!(kind, FeatureKind::Float(_)));
+        Self { kinds, names, first_non_float }
     }
 
     /// Number of features the model expects in a row.
@@ -397,8 +421,8 @@ impl FeatureMap {
 
     /// The first feature that is not a float, used to reject `predict(&[f64])`.
     #[must_use]
-    pub(crate) fn first_non_float(&self) -> Option<usize> {
-        self.kinds.iter().position(|kind| !matches!(kind, FeatureKind::Float(_)))
+    pub(crate) const fn first_non_float(&self) -> Option<usize> {
+        self.first_non_float
     }
 
     fn indices_where<'map>(
@@ -556,11 +580,35 @@ impl Split {
     }
 }
 
+/// The finite multiplier applied to a model's tree sum.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Scale(f64);
+
+impl Scale {
+    /// The multiplier as an `f64`.
+    #[must_use]
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+}
+
+/// The finite offsets applied after scaling, one per output value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bias(Vec<f64>);
+
+impl Bias {
+    /// The offsets in model output order.
+    #[must_use]
+    pub fn values(&self) -> &[f64] {
+        &self.0
+    }
+}
+
 /// The post-processing applied after the tree sum, one bias per output value.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ScaleAndBias {
-    scale: f64,
-    bias: Vec<f64>,
+    scale: Scale,
+    bias: Bias,
 }
 
 impl ScaleAndBias {
@@ -575,35 +623,27 @@ impl ScaleAndBias {
         if bias.len() > MAX_APPROX_DIMENSION {
             return Err(FormatError::LimitExceeded);
         }
-        Ok(Self { scale, bias })
+        Ok(Self { scale: Scale(scale), bias: Bias(bias) })
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.bias.len()
-    }
-
-    pub(crate) const fn scale(&self) -> f64 {
-        self.scale
-    }
-
-    pub(crate) fn bias(&self) -> &[f64] {
-        &self.bias
+        self.bias.values().len()
     }
 
     #[must_use]
     pub(crate) fn apply(&self, raw: f64) -> f64 {
         // FMA would change the last bits; CatBoost applies scale and bias as two
         // operations, so the two-step form is deliberate.
-        self.bias.first().map_or(raw, |bias| self.scale * raw + bias)
+        self.bias.values().first().map_or(raw, |bias| self.scale.get() * raw + bias)
     }
 
     /// Apply the scale and one bias per value to a full prediction vector.
     pub(crate) fn apply_into(&self, raw: &mut [f64]) -> Result<(), FormatError> {
-        if raw.len() != self.bias.len() {
+        if raw.len() != self.len() {
             return Err(FormatError::TreeShape);
         }
-        for (value, bias) in raw.iter_mut().zip(&self.bias) {
-            *value = self.scale * *value + bias;
+        for (value, bias) in raw.iter_mut().zip(self.bias.values()) {
+            *value = self.scale.get() * *value + bias;
         }
         Ok(())
     }

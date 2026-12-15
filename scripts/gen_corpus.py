@@ -9,6 +9,7 @@ selected in each tree.
 Usage:
     python3 scripts/gen_corpus.py
     python3 scripts/gen_corpus.py --case cat-ctr --case cat-onehot
+    python3 scripts/gen_corpus.py --output target/version-matrix/1.2.11
     python3 scripts/gen_corpus.py --force-version
 
 The script is deterministic: fixed seed, one thread, no bootstrap. The
@@ -37,6 +38,7 @@ PROBABILITY_ABS = 1e-9
 
 ROOT = Path(__file__).resolve().parent.parent
 CORPUS = ROOT / "corpus" / "v1"
+CORPUS_V2 = ROOT / "corpus" / "v2"
 
 
 def tokenizer_options(lowercasing: bool = False, split_by_set: bool = False) -> dict:
@@ -226,11 +228,11 @@ class Case:
 
     @property
     def classification(self) -> bool:
-        return self.loss in {"Logloss", "CrossEntropy", "MultiClass", "MultiClassOneVsAll"}
+        return self.multiclass or self.loss in {"Logloss", "CrossEntropy", "MultiLogloss"}
 
     @property
     def dimension(self) -> int:
-        return self.classes if self.multiclass else 1
+        return self.classes if self.multiclass or self.loss == "MultiLogloss" else 1
 
     @property
     def flat_features(self) -> int:
@@ -326,6 +328,17 @@ CASES = (
         max_ctr_complexity=1,
         probe_limit=12,
         seed=109,
+    ),
+    Case(
+        "multi-logloss",
+        "MultiLogloss",
+        depth=2,
+        iterations=5,
+        features=2,
+        train_rows=64,
+        rows=8,
+        probe_limit=4,
+        seed=113,
     ),
     Case(
         "cat-onehot",
@@ -766,7 +779,11 @@ def build_data(case: Case) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarr
             if "blue" in lowered:
                 signal[row] -= 0.4
     signal += rng.normal(scale=0.15, size=total)
-    if case.multiclass:
+    if case.loss == "MultiLogloss":
+        # Two independent binary targets; some rows belong to both or neither.
+        target = np.column_stack((signal > np.median(signal), clean[:, 0] > 0.0))
+        target = target.astype(np.int32)
+    elif case.multiclass:
         edges = np.quantile(signal, np.linspace(0.0, 1.0, case.classes + 1)[1:-1])
         target = np.digitize(signal, edges).astype(np.int32)
     elif case.classification:
@@ -1033,8 +1050,8 @@ def write_manifest(
     (case_dir / "manifest.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def generate(case: Case) -> None:
-    case_dir = CORPUS / case.name
+def generate(case: Case, corpus: Path) -> None:
+    case_dir = corpus / case.name
     case_dir.mkdir(parents=True, exist_ok=True)
     x_train, y_train, held_features, _ = build_data(case)
     model = train(case, x_train, y_train)
@@ -1054,7 +1071,7 @@ def generate(case: Case) -> None:
     leaves = np.asarray(model.calc_leaf_indexes(matrix), dtype=np.int64)
     if leaves.ndim == 1:
         leaves = leaves.reshape(len(rows), -1)
-    if case.multiclass:
+    if case.dimension > 1:
         probabilities = np.asarray(
             model.predict(matrix, prediction_type="Probability"), dtype=np.float64
         ).reshape(len(rows), case.dimension)
@@ -1073,7 +1090,7 @@ def generate(case: Case) -> None:
         for index, raw_values in enumerate(raw):
             if probabilities is None:
                 probability = "-"
-            elif case.multiclass:
+            elif case.dimension > 1:
                 probability = ",".join(
                     format_float(float(value)) for value in probabilities[index]
                 )
@@ -1110,6 +1127,12 @@ def main() -> int:
         metavar="NAME",
         help="generate only this case (repeatable); default is every case",
     )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        metavar="DIR",
+        help="write all selected cases to DIR instead of their versioned corpus directories",
+    )
     arguments = parser.parse_args()
     if catboost.__version__ != EXPECTED_CATBOOST and not arguments.force_version:
         print(
@@ -1127,10 +1150,10 @@ def main() -> int:
             print(f"unknown case(s): {', '.join(sorted(unknown))}", file=sys.stderr)
             return 1
         selected = [case for case in CASES if case.name in wanted]
-    CORPUS.mkdir(parents=True, exist_ok=True)
     for case in selected:
-        generate(case)
-    print(f"corpus written to {CORPUS}")
+        corpus = arguments.output or (CORPUS_V2 if case.loss == "MultiLogloss" else CORPUS)
+        corpus = corpus.resolve()
+        generate(case, corpus)
     return 0
 
 

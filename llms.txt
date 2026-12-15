@@ -57,6 +57,14 @@ let row = Features::new().float(0.5).text("red apple");
 let score: f64 = model.predict_features(&row)?;
 ```
 
+For a large batch, keep one `model.batch()?` handle and call its reusable scoring methods:
+`predict_many(rows, &mut out)`, `predict_many_features(rows, &mut out)`,
+`predict_vector_many(rows, &mut out)` and `predict_vector_many_features(rows, &mut out)`. The split
+plan and the scratch buffers are reused, and a steady float or categorical call allocates nothing
+(a text model still allocates its tokenizer buffers per row); predictions are bit-identical to the
+single-row methods. The convenience `predict_many` / `predict_many_features`
+methods use the same plan from 64 rows.
+
 ## Supported now
 
 - CatBoost `.cbm` (`CBM1`);
@@ -66,7 +74,7 @@ let score: f64 = model.predict_features(&row)?;
   `FloatTargetMeanValue`, `Counter`, `FeatureFreq`), including combinations and float splits in a
   projection;
 - `Logloss`, `CrossEntropy`, `RMSE`, `MAE`, `Quantile`, `MAPE`, `MultiClass`,
-  `MultiClassOneVsAll` (the last two through the vector API);
+  `MultiClassOneVsAll`, `MultiLogloss` (the last three through the vector API);
 - text features from `.cbm`: `ByDelimiter` tokenization; `Word` dictionaries of order 1 to 5,
   including `skip_step` and end-of-sentence insertion; `Letter` n-gram dictionaries with the
   end-of-word policy; and the `BoW`, `NaiveBayes` or `BM25` calcers;
@@ -74,7 +82,9 @@ let score: f64 = model.predict_features(&row)?;
 - the `sym` command line: `predict`, `inspect`, `hash` and `bench` (`cargo install --path
   crates/symtree-cli`).
 
-Not yet: embedding features; text models that need `BySense`, lemmatization or a BPE dictionary. These are rejected with a typed error at load, not silently ignored. CatBoost writes
+Not yet: multiclass models that need output positions inserted or reordered; embedding features;
+text models that need `BySense`, lemmatization or a BPE dictionary. These are rejected with a typed
+error at load. CatBoost writes
 text models only to `.cbm`, so there is no JSON cross-check for them.
 
 ## Docs

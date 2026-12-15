@@ -7,6 +7,55 @@ All notable changes to this project are documented here. The format follows
 Predictions are part of the public contract: a change that moves the number produced for an
 existing model is a minor release before 1.0, with a `BREAKING CHANGE:` note.
 
+## [Unreleased]
+
+Working version: 0.3.0.
+
+### Breaking changes
+
+- BREAKING CHANGE: `MultiLogloss`/`MultiLogLoss` now report `Loss::MultiLogloss` and apply an
+  independent sigmoid to each raw output. Raw scores are unchanged. The CatBoost 1.2.10 golden
+  for both formats is in `corpus/v2`; all `corpus/v1` fixtures are retained byte-for-byte.
+- BREAKING CHANGE: both model readers reject multiclass models whose external class layout
+  differs from the internal output positions, with `UnsupportedError::ClassLayout`.
+- BREAKING CHANGE: `Model::scale`, `Model::bias` and `VectorVerdict::argmax` return `Scale`,
+  `&Bias` and `Option<OutputIndex>` respectively. Use `Scale::get`, `Bias::values` and
+  `OutputIndex::get` to access the underlying values.
+
+### Fixed
+
+- `sym predict` scores an empty categorical field on a line of its own.
+- The version matrix reports custom `--results` paths without changing its exit status.
+- The JSON reader enforces the output dimension limit before allocating the bias vector.
+
+### Added
+
+- `Model::batch` and `Batch`: a reusable batch scorer with `predict_many`,
+  `predict_many_features`, `predict_vector_many` and `predict_vector_many_features`, each writing
+  into a caller-owned `Vec`. The split plan and the scratch buffers are built once; a steady float
+  or categorical call allocates nothing (a text model still allocates its tokenizer buffers per
+  row). Predictions are bit-identical to the single-row methods;
+- a CatBoost version parity matrix: `scripts/version_matrix.py` trains every golden case with each
+  release in `ci/version-matrix/versions.toml` (starting at the `1.2.10` baseline), runs the golden
+  and cross-format tests against that generated corpus and writes the per-case result under
+  `ci/version-matrix/results/`; the integration tests accept `SYMTREE_CORPUS` and `SYMTREE_CASE`, so
+  a version corpus is scored without touching `corpus/v1`; predictions are unchanged.
+
+### Changed
+
+- Batch scoring computes the row-only work once per row instead of once per split: float features
+  are binarized per slot, category hashes are read per feature, and each distinct CTR projection,
+  table lookup and CTR value is evaluated once and shared by every tree. Shared split conditions
+  are deduplicated. Rows are scored in blocks with the tree loop outside the row loop, so a tree's
+  leaf block is read once per block instead of once per row; that is what moves the 1000-tree
+  `many-trees` case. A float-only model whose leaves stay in a small cache keeps the per-row
+  kernel, because a blocked run measured slower for that group. `predict_many`,
+  `predict_many_features`, `predict_vector_many` and `predict_vector_many_features` use this plan
+  from 64 rows on; `predict`/`predict_features` are unchanged. Predictions are bit-identical, so
+  `corpus/v1` is untouched;
+- raw predictions no longer compute the classification link function they discard, which also
+  speeds up a single `predict_features` call on a categorical or text model.
+
 ## [0.2.0] - 2026-12-12
 
 Multiclass inference and the `sym` command line. Every model that loaded in `0.1.1` produces the

@@ -3,7 +3,7 @@
 //! CatBoost stores the loss name in the model metadata. A scalar loss applies a
 //! sigmoid for classification and nothing for regression. A multiclass loss
 //! produces one value per class: `MultiClass` is a softmax over the raw vector
-//! and `MultiClassOneVsAll` is a per-class sigmoid, exactly like the reference
+//! and `MultiClassOneVsAll` and `MultiLogloss` use independent sigmoids, like the reference
 //! `predict(..., prediction_type="Probability")`.
 
 use crate::error::FormatError;
@@ -19,6 +19,8 @@ pub enum Loss {
     MultiClass,
     /// One-vs-all multiclass logloss; the probability is a per-class sigmoid.
     MultiClassOneVsAll,
+    /// Multi-label logloss; each target gets an independent sigmoid probability.
+    MultiLogloss,
     /// Root mean squared error; the raw value is the prediction.
     Rmse,
     /// Mean absolute error; the raw value is the prediction.
@@ -40,6 +42,7 @@ impl Loss {
             Self::CrossEntropy => "CrossEntropy",
             Self::MultiClass => "MultiClass",
             Self::MultiClassOneVsAll => "MultiClassOneVsAll",
+            Self::MultiLogloss => "MultiLogloss",
             Self::Rmse => "RMSE",
             Self::Mae => "MAE",
             Self::Quantile => "Quantile",
@@ -55,8 +58,9 @@ impl Loss {
         match base {
             "Logloss" | "LogLoss" => Self::Logloss,
             "CrossEntropy" => Self::CrossEntropy,
-            "MultiClass" | "MultiLogloss" | "MultiLogLoss" => Self::MultiClass,
+            "MultiClass" => Self::MultiClass,
             "MultiClassOneVsAll" => Self::MultiClassOneVsAll,
+            "MultiLogloss" | "MultiLogLoss" => Self::MultiLogloss,
             "RMSE" | "Rmse" => Self::Rmse,
             "MAE" | "Mae" => Self::Mae,
             "Quantile" => Self::Quantile,
@@ -65,10 +69,10 @@ impl Loss {
         }
     }
 
-    /// Whether the loss predicts a vector with one probability per class.
+    /// Whether the loss supports a vector of class or target probabilities.
     #[must_use]
     pub const fn is_multiclass(self) -> bool {
-        matches!(self, Self::MultiClass | Self::MultiClassOneVsAll)
+        matches!(self, Self::MultiClass | Self::MultiClassOneVsAll | Self::MultiLogloss)
     }
 
     /// Apply the scalar link function. `None` means "this loss has no scalar
@@ -78,6 +82,7 @@ impl Loss {
             Self::Logloss | Self::CrossEntropy => Some(sigmoid(raw)),
             Self::MultiClass
             | Self::MultiClassOneVsAll
+            | Self::MultiLogloss
             | Self::Rmse
             | Self::Mae
             | Self::Quantile
@@ -94,11 +99,10 @@ impl Loss {
     /// probability. Softmax can fail when the raw vector is not finite.
     pub(crate) fn vector_probability(self, raw: &[f64]) -> Result<Option<Vec<f64>>, FormatError> {
         match self {
-            Self::Logloss | Self::CrossEntropy => {
+            Self::Logloss | Self::CrossEntropy | Self::MultiClassOneVsAll | Self::MultiLogloss => {
                 Ok(Some(raw.iter().map(|value| sigmoid(*value)).collect()))
             }
             Self::MultiClass => Ok(Some(softmax(raw)?)),
-            Self::MultiClassOneVsAll => Ok(Some(raw.iter().map(|value| sigmoid(*value)).collect())),
             Self::Rmse | Self::Mae | Self::Quantile | Self::Mape | Self::Unknown => Ok(None),
         }
     }
@@ -161,7 +165,8 @@ mod tests {
         assert_eq!(Loss::from_name("Logloss"), Loss::Logloss);
         assert_eq!(Loss::from_name("CrossEntropy"), Loss::CrossEntropy);
         assert_eq!(Loss::from_name("MultiClass"), Loss::MultiClass);
-        assert_eq!(Loss::from_name("MultiLogloss"), Loss::MultiClass);
+        assert_eq!(Loss::from_name("MultiLogloss"), Loss::MultiLogloss);
+        assert_eq!(Loss::from_name("MultiLogLoss"), Loss::MultiLogloss);
         assert_eq!(Loss::from_name("MultiClassOneVsAll"), Loss::MultiClassOneVsAll);
         assert_eq!(Loss::from_name("RMSE"), Loss::Rmse);
         assert_eq!(Loss::from_name("Quantile:alpha=0.9"), Loss::Quantile);
@@ -176,6 +181,7 @@ mod tests {
             Loss::CrossEntropy,
             Loss::MultiClass,
             Loss::MultiClassOneVsAll,
+            Loss::MultiLogloss,
             Loss::Rmse,
             Loss::Mae,
             Loss::Quantile,
@@ -191,6 +197,7 @@ mod tests {
     fn only_the_multiclass_losses_are_vector_losses() {
         assert!(Loss::MultiClass.is_multiclass());
         assert!(Loss::MultiClassOneVsAll.is_multiclass());
+        assert!(Loss::MultiLogloss.is_multiclass());
         for loss in [
             Loss::Logloss,
             Loss::CrossEntropy,
@@ -210,6 +217,7 @@ mod tests {
         assert!(Loss::CrossEntropy.probability(0.0).is_some());
         assert!(Loss::MultiClass.probability(0.0).is_none());
         assert!(Loss::MultiClassOneVsAll.probability(0.0).is_none());
+        assert!(Loss::MultiLogloss.probability(0.0).is_none());
         assert!(Loss::Rmse.probability(0.0).is_none());
         assert!(Loss::Mae.probability(0.0).is_none());
         assert!(Loss::Quantile.probability(0.0).is_none());

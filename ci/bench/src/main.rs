@@ -15,7 +15,7 @@ use std::io::Write;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use symtree::Model;
+use symtree::{Batch, Model};
 
 use crate::cli::{Args, Format};
 use crate::corpus::{Case, SourceRows};
@@ -109,15 +109,6 @@ impl<'model> Scores<'model> {
         }
     }
 
-    fn float_many(&self, rows: &[&[f64]]) -> Result<f64, symtree::Error> {
-        match self {
-            Self::Scalar(model) => Ok(model.predict_many(rows)?.iter().sum()),
-            Self::Vector(model) => {
-                Ok(model.predict_vector_many(rows)?.iter().flatten().map(|v| v.abs()).sum())
-            }
-        }
-    }
-
     fn mixed(&self, row: &symtree::Features) -> Result<f64, symtree::Error> {
         match self {
             Self::Scalar(model) => model.predict_features(row),
@@ -127,15 +118,41 @@ impl<'model> Scores<'model> {
         }
     }
 
-    fn mixed_many(&self, rows: &[symtree::Features]) -> Result<f64, symtree::Error> {
+    /// The batch call under test: the reusable [`Batch`] writes into a caller
+    /// buffer, so a steady call allocates nothing.
+    fn float_many_into(
+        &self,
+        batch: &mut Batch<'_>,
+        rows: &[&[f64]],
+        flat: &mut Vec<f64>,
+    ) -> Result<f64, symtree::Error> {
         match self {
-            Self::Scalar(model) => Ok(model.predict_many_features(rows)?.iter().sum()),
-            Self::Vector(model) => Ok(model
-                .predict_vector_many_features(rows)?
-                .iter()
-                .flatten()
-                .map(|v| v.abs())
-                .sum()),
+            Self::Scalar(_model) => {
+                batch.predict_many(rows, flat)?;
+                Ok(flat.iter().sum())
+            }
+            Self::Vector(_model) => {
+                batch.predict_vector_many(rows, flat)?;
+                Ok(flat.iter().map(|value| value.abs()).sum())
+            }
+        }
+    }
+
+    fn mixed_many_into(
+        &self,
+        batch: &mut Batch<'_>,
+        rows: &[symtree::Features],
+        flat: &mut Vec<f64>,
+    ) -> Result<f64, symtree::Error> {
+        match self {
+            Self::Scalar(_model) => {
+                batch.predict_many_features(rows, flat)?;
+                Ok(flat.iter().sum())
+            }
+            Self::Vector(_model) => {
+                batch.predict_vector_many_features(rows, flat)?;
+                Ok(flat.iter().map(|value| value.abs()).sum())
+            }
         }
     }
 }
@@ -151,13 +168,15 @@ fn measure_float(
     let first = refs.first().copied().ok_or("a benchmark case must have at least one row")?;
     let warm_rows = (rows.len() * args.warmup_percent / 100).max(1);
     let warm = refs.get(..warm_rows).ok_or("warmup exceeds the batch")?;
+    let mut batch = context.model.batch()?;
+    let mut flat = Vec::new();
 
     let mut checksum = 0.0;
     for _ in 0..2 {
         for row in warm {
             checksum += scores.float(row)?;
         }
-        checksum += scores.float_many(warm)?;
+        checksum += scores.float_many_into(&mut batch, warm, &mut flat)?;
     }
 
     let mut per_row = Vec::with_capacity(args.reps);
@@ -171,23 +190,24 @@ fn measure_float(
         checksum += local;
     }
 
-    let mut batch = Vec::with_capacity(args.reps);
+    let mut batch_samples = Vec::with_capacity(args.reps);
     for _ in 0..args.reps {
         let start = Instant::now();
-        let sum = scores.float_many(&refs)?;
-        batch.push(nanoseconds_per_row(start.elapsed(), rows.len()));
+        let sum = scores.float_many_into(&mut batch, &refs, &mut flat)?;
+        batch_samples.push(nanoseconds_per_row(start.elapsed(), rows.len()));
         checksum += sum;
     }
 
     let (single, predict_allocations) = alloc::measure(|| scores.float(first));
     checksum += single?;
-    let (all, batch_allocations) = alloc::measure(|| scores.float_many(&refs));
+    let (all, batch_allocations) =
+        alloc::measure(|| scores.float_many_into(&mut batch, &refs, &mut flat));
     checksum += all?;
     measurement(
         context.case,
         rows.len(),
         context.load_ms,
-        Samples { per_row, batch, predict_allocations, batch_allocations, checksum },
+        Samples { per_row, batch: batch_samples, predict_allocations, batch_allocations, checksum },
     )
 }
 
@@ -201,13 +221,15 @@ fn measure_mixed(
     let first = rows.first().ok_or("a benchmark case must have at least one row")?;
     let warm_rows = (rows.len() * args.warmup_percent / 100).max(1);
     let warm = rows.get(..warm_rows).ok_or("warmup exceeds the batch")?;
+    let mut batch = context.model.batch()?;
+    let mut flat = Vec::new();
 
     let mut checksum = 0.0;
     for _ in 0..2 {
         for row in warm {
             checksum += scores.mixed(row)?;
         }
-        checksum += scores.mixed_many(warm)?;
+        checksum += scores.mixed_many_into(&mut batch, warm, &mut flat)?;
     }
 
     let mut per_row = Vec::with_capacity(args.reps);
@@ -221,23 +243,24 @@ fn measure_mixed(
         checksum += local;
     }
 
-    let mut batch = Vec::with_capacity(args.reps);
+    let mut batch_samples = Vec::with_capacity(args.reps);
     for _ in 0..args.reps {
         let start = Instant::now();
-        let sum = scores.mixed_many(&rows)?;
-        batch.push(nanoseconds_per_row(start.elapsed(), rows.len()));
+        let sum = scores.mixed_many_into(&mut batch, &rows, &mut flat)?;
+        batch_samples.push(nanoseconds_per_row(start.elapsed(), rows.len()));
         checksum += sum;
     }
 
     let (single, predict_allocations) = alloc::measure(|| scores.mixed(first));
     checksum += single?;
-    let (all, batch_allocations) = alloc::measure(|| scores.mixed_many(&rows));
+    let (all, batch_allocations) =
+        alloc::measure(|| scores.mixed_many_into(&mut batch, &rows, &mut flat));
     checksum += all?;
     measurement(
         context.case,
         rows.len(),
         context.load_ms,
-        Samples { per_row, batch, predict_allocations, batch_allocations, checksum },
+        Samples { per_row, batch: batch_samples, predict_allocations, batch_allocations, checksum },
     )
 }
 
@@ -328,8 +351,10 @@ mod tests {
             .flatten()
             .map(|v| v.abs())
             .sum();
+        let mut batch = model.batch().expect("the plan builds");
+        let mut flat = Vec::new();
         assert_eq!(
-            scores.float_many(&rows).expect("the rows score").to_bits(),
+            scores.float_many_into(&mut batch, &rows, &mut flat).expect("the rows score").to_bits(),
             expected.to_bits(),
             "the batch sums every class"
         );

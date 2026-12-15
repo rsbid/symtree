@@ -7,24 +7,16 @@
 #![expect(clippy::expect_used, clippy::panic, reason = "in tests a panic is a failed test")]
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+#[path = "support/corpus.rs"]
+mod corpus;
+
+use corpus::case_directories;
 use symtree::Model;
 
-const CORPUS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../corpus/v1");
 const JSON_PREFIX_SAMPLES: usize = 32;
 const BYTE_FLIP_SAMPLES: usize = 32;
-
-fn case_directories() -> Vec<PathBuf> {
-    let mut cases: Vec<PathBuf> = fs::read_dir(CORPUS)
-        .expect("corpus directory is readable")
-        .map(|entry| entry.expect("directory entry is readable").path())
-        .filter(|path| path.is_dir())
-        .collect();
-    cases.sort();
-    assert!(!cases.is_empty(), "corpus is empty: {CORPUS}");
-    cases
-}
 
 #[test]
 fn every_container_prefix_is_a_typed_error() {

@@ -1,0 +1,8 @@
+# CatBoost versions this crate claims to support, oldest first.
+#
+# The baseline is the version that generated corpus/v1 and the number the
+# committed golden contract is pinned to. Append a newer version only after
+# `python3 scripts/version_matrix.py` reports every case green; the script
+# refuses a list that does not contain the baseline.
+versions = ["1.2.10"]
+baseline = "1.2.10"

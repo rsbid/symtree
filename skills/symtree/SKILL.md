@@ -43,11 +43,16 @@ fn main() -> Result<(), symtree::Error> {
   `CityHash` version 1 at the boundary, and the text string is tokenized by the model.
 - For a probability, use `model.verdict(&features)?.probability()`; it is `None` for regression
   losses by design.
-- A `MultiClass`/`MultiClassOneVsAll` model produces one value per class. Use
+- A `MultiClass`/`MultiClassOneVsAll` model produces one value per class; `MultiLogloss` produces
+  one value per target with independent sigmoid probabilities. Use
   `model.predict_vector(&features)?`, `model.verdict_vector(&features)?.probability()` or
-  `.argmax()` (first maximum wins). The scalar calls return `ShapeError::ScalarOutput` instead of
-  truncating the vector; do not pick a class by hand from a truncated score.
-- Score batches with `predict_many`, not a loop of `predict`, when the row count is large.
+  `.argmax()` (first maximum wins; `OutputIndex::get` gives the slice index). For a model with
+  more than one output the scalar calls return `ShapeError::ScalarOutput`.
+- Score batches with `predict_many`, not a loop of `predict`, when the row count is large. In a
+  service, keep one `model.batch()?` handle and pass `&mut out` to `predict_many`,
+  `predict_many_features`, `predict_vector_many` or `predict_vector_many_features`: the plan
+  and scratch buffers are reused, so a steady float or categorical call does not allocate (a text
+  model still allocates its tokenizer buffers per row).
 - Do not enable any feature flags: the crate has none that change behaviour.
 - Do not parse or post-process the model file yourself; `Model::from_path` is the supported entry
   point.

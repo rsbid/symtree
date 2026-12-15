@@ -65,6 +65,8 @@ pub enum UnsupportedError {
     FeatureType,
     /// A loss whose output shape this API does not expose.
     Loss,
+    /// The external class positions differ from the model's internal output positions.
+    ClassLayout,
     /// A CTR feature or table.
     CtrType,
     /// A tree structure other than an oblivious tree.
@@ -130,6 +132,7 @@ impl fmt::Display for UnsupportedError {
         match self {
             Self::FeatureType => formatter.write_str("unsupported feature or split type"),
             Self::Loss => formatter.write_str("unsupported loss function"),
+            Self::ClassLayout => formatter.write_str("unsupported class layout"),
             Self::CtrType => formatter.write_str("unsupported CTR feature"),
             Self::TreeType => formatter.write_str("unsupported tree structure"),
             Self::TextProcessing => formatter.write_str("unsupported text processing"),
@@ -242,6 +245,7 @@ mod tests {
         let variants = [
             UnsupportedError::FeatureType,
             UnsupportedError::Loss,
+            UnsupportedError::ClassLayout,
             UnsupportedError::CtrType,
             UnsupportedError::TreeType,
             UnsupportedError::TextProcessing,

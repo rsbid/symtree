@@ -23,9 +23,6 @@ pub(crate) fn predict(args: &PredictArgs, out: &mut impl Write) -> Result<(), Cl
     for (offset, row_text) in lines.enumerate() {
         let number = offset + 1 + skipped;
         let content = row_text.strip_suffix('\r').unwrap_or(row_text);
-        if content.is_empty() {
-            continue;
-        }
         let row = parse_row(&model, content, number, args.format)?;
         let verdict = model
             .verdict_vector_features(&row)

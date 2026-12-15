@@ -17,9 +17,9 @@ fi
 
 status=0
 count=0
-for manifest in corpus/v1/*/manifest.toml; do
+for manifest in corpus/v{1,2}/*/manifest.toml; do
   if [[ ! -f "$manifest" ]]; then
-    echo "corpus/v1 contains no manifest.toml" >&2
+    echo "$(dirname "$(dirname "$manifest")") contains no manifest.toml" >&2
     exit 1
   fi
   case_dir=$(dirname "$manifest")

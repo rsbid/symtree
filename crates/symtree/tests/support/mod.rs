@@ -12,12 +12,11 @@
 )]
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use symtree::{FeatureKind, Features};
 
-/// The golden corpus pinned by the prediction contract.
-pub(crate) const CORPUS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../corpus/v1");
+pub(crate) mod corpus;
 
 /// Tolerances recorded in `[tolerance]`.
 pub(crate) struct Tolerances {
@@ -35,18 +34,6 @@ pub(crate) struct Manifest {
     pub(crate) loss: String,
     pub(crate) json: bool,
     pub(crate) tolerances: Tolerances,
-}
-
-/// Case directories, sorted so a failure order is stable.
-pub(crate) fn case_directories() -> Vec<PathBuf> {
-    let mut cases: Vec<PathBuf> = fs::read_dir(CORPUS)
-        .expect("corpus directory is readable")
-        .map(|entry| entry.expect("directory entry is readable").path())
-        .filter(|path| path.is_dir())
-        .collect();
-    cases.sort();
-    assert!(!cases.is_empty(), "corpus is empty: {CORPUS}");
-    cases
 }
 
 /// Read `[case]`, `[tolerance]` and the parts of `[files]` the tests pin.

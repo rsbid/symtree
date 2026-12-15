@@ -4,6 +4,7 @@
 //! exactly like CatBoost. It borrows the model and the row and allocates
 //! nothing.
 
+use crate::batch::BATCH_MIN_ROWS;
 use crate::error::{Error, FormatError, ShapeError};
 use crate::features::{FeatureValue, Features};
 use crate::float_kernel::STACK_BINS;
@@ -31,7 +32,8 @@ impl Model {
         if let Some(raw) = self.fast_raw(features)? {
             return Ok(self.scale_and_bias().apply(raw));
         }
-        Ok(self.verdict_for(&row, &[])?.raw())
+        let raw = self.sum_trees(&row, &[])?;
+        Ok(self.scale_and_bias().apply(raw))
     }
 
     /// Score one float feature vector and expose the probability when the loss
@@ -58,6 +60,12 @@ impl Model {
     /// [`Model::predict`]; the rows before it have already been computed.
     pub fn predict_many(&self, rows: &[&[f64]]) -> Result<Vec<f64>, Error> {
         self.require_scalar()?;
+        if rows.len() >= BATCH_MIN_ROWS && self.uses_blocked_batch() {
+            let mut batch = self.batch()?;
+            let mut scores = Vec::with_capacity(rows.len());
+            batch.predict_many(rows, &mut scores)?;
+            return Ok(scores);
+        }
         if let Some(scores) = self.predict_many_fast(rows)? {
             return Ok(scores);
         }
@@ -110,7 +118,8 @@ impl Model {
         let row = self.feature_row(features)?;
         let mut estimated = Vec::new();
         self.text_outputs(&row, &mut estimated)?;
-        Ok(self.verdict_for(&row, &estimated)?.raw())
+        let raw = self.sum_trees(&row, &estimated)?;
+        Ok(self.scale_and_bias().apply(raw))
     }
 
     /// Score one mixed row and expose the probability when the loss has a link
@@ -135,12 +144,19 @@ impl Model {
     /// [`Model::predict_features`].
     pub fn predict_many_features(&self, rows: &[Features]) -> Result<Vec<f64>, Error> {
         self.require_scalar()?;
+        if rows.len() >= BATCH_MIN_ROWS {
+            let mut batch = self.batch()?;
+            let mut scores = Vec::with_capacity(rows.len());
+            batch.predict_many_features(rows, &mut scores)?;
+            return Ok(scores);
+        }
         let mut scores = Vec::with_capacity(rows.len());
         let mut estimated = Vec::new();
         for values in rows {
             let row = self.feature_row(values)?;
             self.text_outputs(&row, &mut estimated)?;
-            scores.push(self.verdict_for(&row, &estimated)?.raw());
+            let raw = self.sum_trees(&row, &estimated)?;
+            scores.push(self.scale_and_bias().apply(raw));
         }
         Ok(scores)
     }
@@ -227,6 +243,12 @@ impl Model {
     /// The row that fails is reported with the same shape errors as
     /// [`Model::predict_vector`].
     pub fn predict_vector_many(&self, rows: &[&[f64]]) -> Result<Vec<Vec<f64>>, Error> {
+        if rows.len() >= BATCH_MIN_ROWS {
+            let mut batch = self.batch()?;
+            let mut flat = Vec::new();
+            batch.predict_vector_many(rows, &mut flat)?;
+            return Ok(flat.chunks(self.dimension()).map(<[f64]>::to_vec).collect());
+        }
         let mut scores = Vec::with_capacity(rows.len());
         for row in rows {
             scores.push(self.predict_vector(row)?);
@@ -241,6 +263,12 @@ impl Model {
     /// The row that fails is reported with the same shape errors as
     /// [`Model::predict_vector_features`].
     pub fn predict_vector_many_features(&self, rows: &[Features]) -> Result<Vec<Vec<f64>>, Error> {
+        if rows.len() >= BATCH_MIN_ROWS {
+            let mut batch = self.batch()?;
+            let mut flat = Vec::new();
+            batch.predict_vector_many_features(rows, &mut flat)?;
+            return Ok(flat.chunks(self.dimension()).map(<[f64]>::to_vec).collect());
+        }
         let mut scores = Vec::with_capacity(rows.len());
         for values in rows {
             scores.push(self.predict_vector_features(values)?);
@@ -249,7 +277,7 @@ impl Model {
     }
 
     /// Reject a scalar call on a model with more than one output value.
-    const fn require_scalar(&self) -> Result<(), ShapeError> {
+    pub(crate) const fn require_scalar(&self) -> Result<(), ShapeError> {
         if self.dimension() == 1 {
             Ok(())
         } else {
@@ -262,10 +290,28 @@ impl Model {
         Ok(FloatRow::new(values))
     }
 
-    fn check_float_row(&self, values: &[f64]) -> Result<(), ShapeError> {
+    pub(crate) fn check_float_row(&self, values: &[f64]) -> Result<(), ShapeError> {
         check_length(values.len(), self.features().len())?;
         if let Some(index) = self.features().first_non_float() {
             return Err(ShapeError::FeatureType { index });
+        }
+        Ok(())
+    }
+
+    /// Validate a mixed row against the feature map without borrowing the row.
+    pub(crate) fn check_feature_row(&self, values: &Features) -> Result<(), ShapeError> {
+        check_length(values.len(), self.features().len())?;
+        for (index, kind) in self.features().kinds().iter().enumerate() {
+            let value = values.get(index).ok_or(ShapeError::FeatureType { index })?;
+            let matches = matches!(
+                (kind, value),
+                (FeatureKind::Float(_), FeatureValue::Float(_))
+                    | (FeatureKind::Category, FeatureValue::Category { .. })
+                    | (FeatureKind::Text, FeatureValue::Text(_))
+            );
+            if !matches {
+                return Err(ShapeError::FeatureType { index });
+            }
         }
         Ok(())
     }
@@ -300,23 +346,11 @@ impl Model {
         &self,
         values: &'values Features,
     ) -> Result<FeatureRow<'values>, ShapeError> {
-        check_length(values.len(), self.features().len())?;
-        for (index, kind) in self.features().kinds().iter().enumerate() {
-            let value = values.get(index).ok_or(ShapeError::FeatureType { index })?;
-            let matches = matches!(
-                (kind, value),
-                (FeatureKind::Float(_), FeatureValue::Float(_))
-                    | (FeatureKind::Category, FeatureValue::Category { .. })
-                    | (FeatureKind::Text, FeatureValue::Text(_))
-            );
-            if !matches {
-                return Err(ShapeError::FeatureType { index });
-            }
-        }
+        self.check_feature_row(values)?;
         Ok(FeatureRow::new(values))
     }
 
-    fn text_outputs(&self, row: &impl Row, output: &mut Vec<f32>) -> Result<(), Error> {
+    pub(crate) fn text_outputs(&self, row: &impl Row, output: &mut Vec<f32>) -> Result<(), Error> {
         if let Some(text) = &self.text {
             text.compute(row, output)
         } else {
@@ -540,14 +574,14 @@ mod tests {
     fn a_multiclass_vector_uses_the_leaf_major_layout_and_scale_bias() {
         let model = multiclass(3, Loss::MultiClass);
         assert_eq!(model.dimension(), 3);
-        assert_eq!(model.bias(), &[0.5, 0.5, 0.5]);
+        assert_eq!(model.bias().values(), &[0.5, 0.5, 0.5]);
         assert_eq!(model.predict_vector(&[0.0]).expect("row is valid"), vec![2.5, 4.5, 6.5]);
         assert_eq!(model.predict_vector(&[1.0]).expect("row is valid"), vec![20.5, 40.5, 60.5]);
         let verdict = model.verdict_vector(&[0.0]).expect("row is valid");
         assert_eq!(verdict.raw(), &[2.5, 4.5, 6.5]);
         let probability = verdict.probability().expect("MultiClass has a probability");
         assert!((probability.iter().sum::<f64>() - 1.0).abs() < 1.0e-15);
-        assert_eq!(verdict.argmax(), Some(2));
+        assert_eq!(verdict.argmax().map(crate::OutputIndex::get), Some(2));
     }
 
     #[test]
@@ -616,7 +650,7 @@ mod tests {
     #[test]
     fn a_vector_verdict_takes_the_first_maximum() {
         let verdict = crate::VectorVerdict::new(vec![1.0, 3.0, 3.0], None);
-        assert_eq!(verdict.argmax(), Some(1));
+        assert_eq!(verdict.argmax().map(crate::OutputIndex::get), Some(1));
         assert!(!verdict.is_empty());
         assert_eq!(verdict.len(), 3);
         assert_eq!(crate::VectorVerdict::new(Vec::new(), None).argmax(), None);
