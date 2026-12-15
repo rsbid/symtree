@@ -7,33 +7,16 @@
 #![expect(clippy::expect_used, clippy::panic, reason = "in tests a panic is a failed test")]
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+#[path = "support/corpus.rs"]
+mod corpus;
+
+use corpus::case_directories;
 use symtree::Model;
 
 const JSON_PREFIX_SAMPLES: usize = 32;
 const BYTE_FLIP_SAMPLES: usize = 32;
-
-/// The corpus root: a generated version corpus when `SYMTREE_CORPUS` is set,
-/// otherwise the golden corpus pinned by the prediction contract.
-fn corpus_root() -> PathBuf {
-    std::env::var_os("SYMTREE_CORPUS").map_or_else(
-        || PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../corpus/v1")),
-        PathBuf::from,
-    )
-}
-
-fn case_directories() -> Vec<PathBuf> {
-    let root = corpus_root();
-    let mut cases: Vec<PathBuf> = fs::read_dir(&root)
-        .expect("corpus directory is readable")
-        .map(|entry| entry.expect("directory entry is readable").path())
-        .filter(|path| path.is_dir())
-        .collect();
-    cases.sort();
-    assert!(!cases.is_empty(), "corpus is empty: {}", root.display());
-    cases
-}
 
 #[test]
 fn every_container_prefix_is_a_typed_error() {

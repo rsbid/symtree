@@ -895,15 +895,18 @@ mod tests {
     fn the_batch_keeps_the_f32_boundary_and_nan_modes() {
         let next = f32::from_bits(0.5_f32.to_bits() + 1);
         let midpoint = f64::from(next).midpoint(0.5);
-        let split = Split::float(feature(0), border(0.5), NanMode::Max);
-        let model = float_model(NanMode::Max, vec![split], vec![1.0, 2.0]);
-        for value in [0.0_f64, 0.5, midpoint, f64::from(next), f64::NAN] {
-            let mut generic = model.clone();
-            generic.float_kernel = None;
+        let rows =
+            [0.5, midpoint, f64::from(next), f64::NAN].map(|value| Features::new().float(value));
+        for (mode, nan_leaf) in [(NanMode::Min, 1.0_f64), (NanMode::Max, 2.0)] {
+            let split = Split::float(feature(0), border(0.5), mode);
+            let model = float_model(mode, vec![split], vec![1.0, 2.0]);
+            let mut batch = model.batch().expect("the plan builds");
+            let mut scores = Vec::new();
+            batch.predict_many_features(&rows, &mut scores).expect("the rows are valid");
             assert_eq!(
-                score(&model, &[value]).to_bits(),
-                generic.predict(&[value]).expect("the row is valid").to_bits(),
-                "value {value} diverged on the batch path"
+                scores.iter().map(|score| score.to_bits()).collect::<Vec<_>>(),
+                [1.0, 1.0, 2.0, nan_leaf].map(f64::to_bits),
+                "blocked predictions with {mode:?}"
             );
         }
     }
@@ -914,7 +917,9 @@ mod tests {
         let model = float_model(NanMode::Forbidden, vec![split], vec![1.0, 2.0]);
         let mut batch = model.batch().expect("the plan builds");
         let mut scores = Vec::new();
-        let error = batch.predict_many(&[&[f64::NAN]], &mut scores).expect_err("NaN is forbidden");
+        let error = batch
+            .predict_many_features(&[Features::new().float(f64::NAN)], &mut scores)
+            .expect_err("NaN is forbidden");
         assert!(matches!(error, crate::Error::Shape(crate::ShapeError::NanForbidden)));
     }
 

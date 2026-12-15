@@ -38,6 +38,7 @@ PROBABILITY_ABS = 1e-9
 
 ROOT = Path(__file__).resolve().parent.parent
 CORPUS = ROOT / "corpus" / "v1"
+CORPUS_V2 = ROOT / "corpus" / "v2"
 
 
 def tokenizer_options(lowercasing: bool = False, split_by_set: bool = False) -> dict:
@@ -227,11 +228,11 @@ class Case:
 
     @property
     def classification(self) -> bool:
-        return self.loss in {"Logloss", "CrossEntropy", "MultiClass", "MultiClassOneVsAll"}
+        return self.multiclass or self.loss in {"Logloss", "CrossEntropy", "MultiLogloss"}
 
     @property
     def dimension(self) -> int:
-        return self.classes if self.multiclass else 1
+        return self.classes if self.multiclass or self.loss == "MultiLogloss" else 1
 
     @property
     def flat_features(self) -> int:
@@ -327,6 +328,17 @@ CASES = (
         max_ctr_complexity=1,
         probe_limit=12,
         seed=109,
+    ),
+    Case(
+        "multi-logloss",
+        "MultiLogloss",
+        depth=2,
+        iterations=5,
+        features=2,
+        train_rows=64,
+        rows=8,
+        probe_limit=4,
+        seed=113,
     ),
     Case(
         "cat-onehot",
@@ -767,7 +779,11 @@ def build_data(case: Case) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarr
             if "blue" in lowered:
                 signal[row] -= 0.4
     signal += rng.normal(scale=0.15, size=total)
-    if case.multiclass:
+    if case.loss == "MultiLogloss":
+        # Two independent binary targets; some rows belong to both or neither.
+        target = np.column_stack((signal > np.median(signal), clean[:, 0] > 0.0))
+        target = target.astype(np.int32)
+    elif case.multiclass:
         edges = np.quantile(signal, np.linspace(0.0, 1.0, case.classes + 1)[1:-1])
         target = np.digitize(signal, edges).astype(np.int32)
     elif case.classification:
@@ -1055,7 +1071,7 @@ def generate(case: Case, corpus: Path) -> None:
     leaves = np.asarray(model.calc_leaf_indexes(matrix), dtype=np.int64)
     if leaves.ndim == 1:
         leaves = leaves.reshape(len(rows), -1)
-    if case.multiclass:
+    if case.dimension > 1:
         probabilities = np.asarray(
             model.predict(matrix, prediction_type="Probability"), dtype=np.float64
         ).reshape(len(rows), case.dimension)
@@ -1074,7 +1090,7 @@ def generate(case: Case, corpus: Path) -> None:
         for index, raw_values in enumerate(raw):
             if probabilities is None:
                 probability = "-"
-            elif case.multiclass:
+            elif case.dimension > 1:
                 probability = ",".join(
                     format_float(float(value)) for value in probabilities[index]
                 )
@@ -1114,9 +1130,8 @@ def main() -> int:
     parser.add_argument(
         "--output",
         type=Path,
-        default=CORPUS,
         metavar="DIR",
-        help=f"corpus directory to write (default: {CORPUS})",
+        help="write all selected cases to DIR instead of their versioned corpus directories",
     )
     arguments = parser.parse_args()
     if catboost.__version__ != EXPECTED_CATBOOST and not arguments.force_version:
@@ -1135,11 +1150,10 @@ def main() -> int:
             print(f"unknown case(s): {', '.join(sorted(unknown))}", file=sys.stderr)
             return 1
         selected = [case for case in CASES if case.name in wanted]
-    corpus = arguments.output.resolve()
-    corpus.mkdir(parents=True, exist_ok=True)
     for case in selected:
+        corpus = arguments.output or (CORPUS_V2 if case.loss == "MultiLogloss" else CORPUS)
+        corpus = corpus.resolve()
         generate(case, corpus)
-    print(f"corpus written to {corpus}")
     return 0
 
 

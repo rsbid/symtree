@@ -9,7 +9,7 @@
 //! this reader does not support is a typed error rather than a silent skip.
 //!
 //! The binary core holds the trees, the feature table and the CTR descriptors;
-//! the JSON metadata string in `InfoMap` supplies the loss name. That split is
+//! the JSON metadata strings in `InfoMap` supply the loss and class layout. That split is
 //! why the JSON parser is reused here instead of growing a second one.
 
 mod flatbuffers;
@@ -52,8 +52,14 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Model, Error> {
     check_version(buffer, root)?;
     let trees = buffer.table_field(root, 1)?.ok_or(FormatError::MissingField)?;
     let parts = read_part_ids(buffer, root)?;
-    let loss = parse_loss(find_params(buffer, root)?)?;
     let dimension = read_dimension(buffer, trees)?;
+    let info = read_model_info(buffer, root)?;
+    let loss = parse_loss(info.params)?;
+    if dimension > 1 {
+        if let Some(params) = info.class_params.or(info.multiclass_params) {
+            json::check_class_layout(&json::value::parse(params)?, dimension)?;
+        }
+    }
     reject_unsupported_tables(buffer, trees)?;
     let features = read_features(buffer, trees)?;
     let parts = read_tables(&parts, tail)?;
@@ -332,33 +338,41 @@ const fn u32_bits(value: i32) -> u32 {
     u32::from_le_bytes(value.to_le_bytes())
 }
 
-fn find_params(buffer: Buffer<'_>, root: Table) -> Result<Option<&str>, Error> {
+#[derive(Default)]
+struct ModelInfo<'input> {
+    params: Option<&'input str>,
+    class_params: Option<&'input str>,
+    multiclass_params: Option<&'input str>,
+}
+
+fn read_model_info(buffer: Buffer<'_>, root: Table) -> Result<ModelInfo<'_>, Error> {
+    let mut info = ModelInfo::default();
     let Some(vector) = buffer.vector(root, 2_usize, 4_usize)? else {
-        return Ok(None);
+        return Ok(info);
     };
-    let mut params = None;
     for index in 0_usize..vector.len() {
         let entry = buffer.table_element(vector, index)?;
         let key = buffer.string(entry, 0_usize)?.ok_or(FormatError::MissingField)?;
         let value = buffer.string(entry, 1_usize)?.ok_or(FormatError::MissingField)?;
-        insert_param(&mut params, key, value)?;
+        info.insert(key, value)?;
     }
-    Ok(params)
+    Ok(info)
 }
 
-/// Keep the first `params` entry; a repeated key is a malformed `InfoMap`.
-fn insert_param<'input>(
-    params: &mut Option<&'input str>,
-    key: &str,
-    value: &'input str,
-) -> Result<(), FormatError> {
-    if key == "params" {
-        if params.is_some() {
+impl<'input> ModelInfo<'input> {
+    fn insert(&mut self, key: &str, value: &'input str) -> Result<(), FormatError> {
+        let slot = match key {
+            "params" => &mut self.params,
+            "class_params" => &mut self.class_params,
+            "multiclass_params" => &mut self.multiclass_params,
+            _ => return Ok(()),
+        };
+        if slot.is_some() {
             return Err(FormatError::DuplicateKey);
         }
-        *params = Some(value);
+        *slot = Some(value);
+        Ok(())
     }
-    Ok(())
 }
 
 fn parse_loss(params: Option<&str>) -> Result<Loss, Error> {
@@ -827,15 +841,18 @@ mod tests {
 
     use super::flatbuffers::Buffer;
     use super::{
-        derive_offsets, feature_name, insert_param, nan_mode, read, read_tables,
+        ModelInfo, derive_offsets, feature_name, nan_mode, read, read_dimension, read_tables,
         reject_unsupported_tables,
     };
     use crate::error::{Error, FormatError, UnsupportedError};
+    use crate::limits::MAX_APPROX_DIMENSION;
     use crate::loss::Loss;
     use crate::types::NanMode;
 
     const FIXTURE: &str =
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../corpus/v1/float-shallow/model.cbm");
+    const MULTICLASS: &str =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../corpus/v1/multiclass/model.cbm");
 
     fn fixture() -> Vec<u8> {
         fs::read(FIXTURE).expect("fixture is readable")
@@ -1099,16 +1116,70 @@ mod tests {
     }
 
     #[test]
-    fn a_repeated_params_key_is_rejected() {
-        let mut params = None;
-        insert_param(&mut params, "other", "ignored").expect("an unrelated key is ignored");
-        assert_eq!(params, None);
-        insert_param(&mut params, "params", "{}").expect("the first entry is kept");
-        assert!(matches!(
-            insert_param(&mut params, "params", "{}"),
-            Err(FormatError::DuplicateKey)
-        ));
-        assert_eq!(params, Some("{}"));
+    fn a_repeated_metadata_key_is_rejected() {
+        let mut info = ModelInfo::default();
+        info.insert("other", "ignored").expect("an unrelated key is ignored");
+        assert_eq!(info.params, None);
+        assert_eq!(info.class_params, None);
+        assert_eq!(info.multiclass_params, None);
+        for key in ["params", "class_params", "multiclass_params"] {
+            info.insert(key, "{}").expect("the first entry is kept");
+            assert!(matches!(info.insert(key, "{}"), Err(FormatError::DuplicateKey)));
+        }
+    }
+
+    #[test]
+    fn a_non_identity_class_layout_is_rejected() {
+        for (original, changed) in [
+            (
+                b"{\"classes_count\":3,\"class_names\":[]".as_slice(),
+                b"{\"classes_count\":4,\"class_names\":[]".as_slice(),
+            ),
+            (b"\"class_to_label\":[0,1,2]", b"\"class_to_label\":[0,2,1]"),
+        ] {
+            let mut bytes = fs::read(MULTICLASS).expect("fixture is readable");
+            let offset = bytes
+                .windows(original.len())
+                .position(|window| window == original)
+                .expect("fixture contains class metadata");
+            bytes
+                .get_mut(offset..offset + original.len())
+                .expect("metadata fits")
+                .copy_from_slice(changed);
+            assert!(matches!(read(&bytes), Err(Error::Unsupported(UnsupportedError::ClassLayout))));
+        }
+    }
+
+    #[test]
+    fn the_cbm_dimension_limit_is_inclusive() {
+        let mut bytes = fs::read(MULTICLASS).expect("fixture is readable");
+        let buffer = Buffer::new(bytes.get(8_usize..).expect("core is present"));
+        let root = buffer.root().expect("root is valid");
+        let trees = buffer
+            .table_field(root, 1_usize)
+            .expect("trees are readable")
+            .expect("trees are present");
+        let field = buffer
+            .struct_field(trees, 0_usize, 4_usize)
+            .expect("dimension is readable")
+            .expect("dimension is present");
+        let offset = field.as_ptr().addr() - bytes.as_ptr().addr();
+        let max = i32::try_from(MAX_APPROX_DIMENSION).expect("limit fits the schema");
+        for dimension in [max, max + 1_i32] {
+            bytes
+                .get_mut(offset..offset + 4_usize)
+                .expect("dimension fits")
+                .copy_from_slice(&dimension.to_le_bytes());
+            if dimension == max {
+                let mutated = Buffer::new(bytes.get(8_usize..).expect("core is present"));
+                assert_eq!(
+                    read_dimension(mutated, trees).expect("the limit is inclusive"),
+                    MAX_APPROX_DIMENSION
+                );
+            } else {
+                assert!(matches!(read(&bytes), Err(Error::Format(FormatError::LimitExceeded))));
+            }
+        }
     }
 
     #[test]

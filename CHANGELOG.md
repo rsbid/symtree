@@ -9,6 +9,25 @@ existing model is a minor release before 1.0, with a `BREAKING CHANGE:` note.
 
 ## [Unreleased]
 
+Working version: 0.3.0.
+
+### Breaking changes
+
+- BREAKING CHANGE: `MultiLogloss`/`MultiLogLoss` now report `Loss::MultiLogloss` and apply an
+  independent sigmoid to each raw output. Raw scores are unchanged. The CatBoost 1.2.10 golden
+  for both formats is in `corpus/v2`; all `corpus/v1` fixtures are retained byte-for-byte.
+- BREAKING CHANGE: both model readers reject multiclass models whose external class layout
+  differs from the internal output positions, with `UnsupportedError::ClassLayout`.
+- BREAKING CHANGE: `Model::scale`, `Model::bias` and `VectorVerdict::argmax` return `Scale`,
+  `&Bias` and `Option<OutputIndex>` respectively. Use `Scale::get`, `Bias::values` and
+  `OutputIndex::get` to access the underlying values.
+
+### Fixed
+
+- `sym predict` scores an empty categorical field on a line of its own.
+- The version matrix reports custom `--results` paths without changing its exit status.
+- The JSON reader enforces the output dimension limit before allocating the bias vector.
+
 ### Added
 
 - `Model::batch` and `Batch`: a reusable batch scorer with `predict_many`,

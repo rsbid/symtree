@@ -109,6 +109,34 @@ fn a_header_is_skipped_and_csv_is_accepted() {
 }
 
 #[test]
+fn an_empty_category_produces_a_verdict_in_row_order() {
+    let model = temp_dir().join("one-category.json");
+    std::fs::write(&model, r#"{
+        "features_info": {"categorical_features": [
+            {"feature_index": 0, "flat_feature_index": 0, "values": [605890862]}
+        ]},
+        "oblivious_trees": [{
+            "splits": [
+                {"split_type": "OneHotFeature", "cat_feature_index": 0, "value": 605890862, "split_index": 0}
+            ],
+            "leaf_values": [-1, 1]
+        }],
+        "scale_and_bias": [1, [0]]
+    }"#).expect("the model writes");
+    let input = temp_dir().join("empty-category.tsv");
+    std::fs::write(&input, "Moscow\n\nMoscow\n").expect("the input writes");
+    let output = run(&[
+        "predict",
+        "--model",
+        model.to_str().expect("UTF-8"),
+        "--input",
+        input.to_str().expect("UTF-8"),
+    ]);
+    assert!(output.status.success(), "predict failed: {}", stderr(&output));
+    assert_eq!(stdout(&output), "1\t-\n-1\t-\n1\t-\n");
+}
+
+#[test]
 fn a_bad_row_names_its_line_and_exits_one() {
     let case = case_dir("multiclass");
     let input = temp_dir().join("bad-row.tsv");

@@ -13,8 +13,9 @@ mod support;
 use std::fs;
 use std::path::Path;
 
+use support::corpus::{case_directories, corpus_root};
 use support::{Manifest, RowValue, close, features, floats, read_rows};
-use symtree::{Error, Features, Model, ShapeError, VectorVerdict};
+use symtree::{Error, Features, Model, OutputIndex, ShapeError, VectorVerdict};
 
 /// One case directory with everything the gate compares against.
 struct Case {
@@ -33,7 +34,7 @@ struct Expected {
 
 #[test]
 fn golden_corpus_matches_the_reference() {
-    for case in support::case_directories() {
+    for case in case_directories() {
         check_case(&case);
     }
 }
@@ -44,7 +45,7 @@ fn golden_corpus_matches_the_reference() {
 /// model only to `.cbm`, so this case has no JSON export.
 #[test]
 fn feature_names_are_read_from_a_real_container() {
-    let directory = support::corpus_root().join("named-features");
+    let directory = corpus_root().join("named-features");
     let model = Model::from_path(directory.join("model.cbm")).expect("named model loads");
     let expected = ["age", "income", "city", "review", "score"];
     assert_eq!(model.features().len(), expected.len(), "feature count");
@@ -72,7 +73,7 @@ fn feature_names_are_read_from_a_real_container() {
 #[test]
 fn every_text_case_carries_the_text_part() {
     const TEXT_PART: &[u8] = b"text_process_v2\0";
-    for case in support::case_directories() {
+    for case in case_directories() {
         let cbm = Model::from_path(case.join("model.cbm")).expect("cbm loads");
         if cbm.features().text_features().next().is_none() {
             continue;
@@ -241,7 +242,7 @@ fn check_argmax(ctx: &RowContext<'_>, verdict: &VectorVerdict, expected_raw: &[f
     let RowContext { name, label, index: row_index, .. } = *ctx;
     let expected = argmax(expected_raw);
     assert_eq!(
-        verdict.argmax(),
+        verdict.argmax().map(OutputIndex::get),
         expected,
         "{name}/{label} row {row_index}: argmax differs from the reference"
     );

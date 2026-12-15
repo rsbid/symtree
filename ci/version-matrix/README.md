@@ -27,11 +27,12 @@ Useful flags:
 ```bash
 python3 scripts/version_matrix.py --versions 1.2.10   # one release only
 python3 scripts/version_matrix.py --venv /path/to/venv --no-install
+python3 scripts/version_matrix.py --results /path/to/results
 ```
 
 For every version the script:
 
-1. generates every case of `corpus/v1` into `target/version-matrix/<version>/` with
+1. generates every case of `corpus/v1` and `corpus/v2` into `target/version-matrix/<version>/` with
    `scripts/gen_corpus.py --output`, so the committed corpus is never modified;
 2. runs `cargo test -p symtree --test golden` and `--test cross_format` per case with
    `SYMTREE_CORPUS` pointing at that directory and `SYMTREE_CASE` at the case;

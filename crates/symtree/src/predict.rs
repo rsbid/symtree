@@ -574,14 +574,14 @@ mod tests {
     fn a_multiclass_vector_uses_the_leaf_major_layout_and_scale_bias() {
         let model = multiclass(3, Loss::MultiClass);
         assert_eq!(model.dimension(), 3);
-        assert_eq!(model.bias(), &[0.5, 0.5, 0.5]);
+        assert_eq!(model.bias().values(), &[0.5, 0.5, 0.5]);
         assert_eq!(model.predict_vector(&[0.0]).expect("row is valid"), vec![2.5, 4.5, 6.5]);
         assert_eq!(model.predict_vector(&[1.0]).expect("row is valid"), vec![20.5, 40.5, 60.5]);
         let verdict = model.verdict_vector(&[0.0]).expect("row is valid");
         assert_eq!(verdict.raw(), &[2.5, 4.5, 6.5]);
         let probability = verdict.probability().expect("MultiClass has a probability");
         assert!((probability.iter().sum::<f64>() - 1.0).abs() < 1.0e-15);
-        assert_eq!(verdict.argmax(), Some(2));
+        assert_eq!(verdict.argmax().map(crate::OutputIndex::get), Some(2));
     }
 
     #[test]
@@ -650,7 +650,7 @@ mod tests {
     #[test]
     fn a_vector_verdict_takes_the_first_maximum() {
         let verdict = crate::VectorVerdict::new(vec![1.0, 3.0, 3.0], None);
-        assert_eq!(verdict.argmax(), Some(1));
+        assert_eq!(verdict.argmax().map(crate::OutputIndex::get), Some(1));
         assert!(!verdict.is_empty());
         assert_eq!(verdict.len(), 3);
         assert_eq!(crate::VectorVerdict::new(Vec::new(), None).argmax(), None);

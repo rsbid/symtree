@@ -41,11 +41,9 @@ hash and text values prepared before the timed region. A multiclass model uses
 summed into the checksum.
 
 The per-row mode uses the single-call methods. The batch mode uses the reusable
-`Model::batch()` scorer and its `*_into` methods: the split plan and the scratch
-buffers are built before the timed region, and every timed call writes into the
-same caller-owned vector. That is the zero-allocation path a service should
-use; the convenience `*_many` methods are still timed at the allocation step,
-where they show the result vector they return.
+`Model::batch()` scorer and its caller-buffer methods. The split plan is built
+before timing, and every call writes into the same caller-owned vector. The
+allocation columns measure one single-row call and one batch after timing.
 
 An empty line in `rows.tsv` is a row whose only field is an empty string, not a
 line to skip: `text-only-bow` contains one, and dropping it in only one harness
@@ -59,10 +57,9 @@ silently changes the row cycle and the checksum.
 - **batch**: one `Batch::predict_many` / `Batch::predict_many_features` call, or
   the vector equivalent, over the whole batch;
 - **allocation**: allocation events and requested bytes for one single-row call
-  and for one steady batch call; a scalar call allocates nothing, a steady
-  float or categorical `Batch` call allocates nothing either (a text model
-  still allocates its tokenizer buffers per row), and the legacy `*_many` path
-  allocates its result vector plus the plan scratch;
+  and for one steady batch call; scalar float and categorical calls allocate
+  nothing, as do steady float or categorical `Batch` calls (a text model still
+  allocates its tokenizer buffers per row);
 - **p99**: computed over the repeated runs, not over individual calls, so the
   timer overhead does not dominate;
 - **checksum**: the sum of all predictions, printed so the work cannot be
@@ -123,10 +120,8 @@ It is measured in batch mode with `thread_count=1`; a per-row Python loop would
 measure the interpreter, not the model. Per-row columns are `nan` and
 allocation columns are `-` because neither is measured on that path.
 
-Float rows go through a plain numpy array. Categorical and text rows are packed
-into a `Pool` before the timed region, which excludes `Pool` construction from
-the Python number; `symtree`'s text tokenization is inside `predict_features`.
-The text comparison therefore favours Python, not `symtree`.
+Float rows go through a NumPy array. Categorical and text rows are packed into a
+`Pool` before the timed region, so the Python number excludes `Pool` construction.
 
 ### Rust FFI wrappers
 
@@ -147,17 +142,15 @@ checksum. See the adapter README for the native-library build and the
 - `thread_count=1` for CatBoost, matching the single-threaded symtree kernel;
 - model load is reported separately and excluded from prediction latency;
 - Python import, process start and model download are outside the timed region;
-- `symtree` hashes a category when `Features::cat` is built, before timing; the
-  C++ adapter passes category strings and CatBoost hashes them inside the timed
-  call. The C++ category per-row number is therefore an upper bound;
-- Python `Pool` is built before the timed region and pre-hashes categories and
-  pre-tokenizes text; its text batch number is a prepared-input lower bound;
-- the Rust text adapters (`catboost-sys`, `catboost-rust`) tokenize inside the
-  timed C API call, while `symtree` tokenizes before timing, so their text gap
-  is an upper bound on the real difference;
-- the published run pins every process with `taskset -c 2`, sets the governor
-  to `performance` and disables turbo; the `.toml` records the core and the
-  frequency samples;
+- `symtree` hashes categories when building `Features`, before timing; the
+  native adapters include hashing in their calls. `symtree` and the native
+  adapters include model text processing;
+- Python constructs its `Pool` before timing; the compared numbers measure the
+  inference APIs, not parsing or end-to-end ingestion;
+- symtree's batch timing includes consuming the outputs for its checksum; the
+  reference batch adapters consume them outside the timer;
+- all processes use `taskset -c 2`; the `.toml` records the governor, turbo
+  setting and sampled frequency for that run;
 - versions and hardware are recorded with the published numbers.
 
 An implementation that cannot be built on the machine is reported as `-` with
@@ -176,24 +169,34 @@ pair of files:
   toolchain versions, participants and the checksum check used to confirm that
   every implementation scored the same rows.
 
-The canonical run is `2026-12-11-i9-12900h-2p5ghz.*`: one pinned core, turbo
-off, seven participants.
+The run behind the current README is `2026-12-15-i9-12900h-2p5ghz.*`: one pinned
+logical CPU, 2.5 GHz cap, turbo disabled, seven participants across 31 cases.
+Older runs remain in `results/` under their original names.
 
 Results are artifacts, not gates: the gates check predictions against the
 golden corpus, while latency depends on the machine and is never a contract.
 Re-run all participants on one pinned core and concatenate them:
 
 ```bash
-taskset -c 2 ./ci/bench/run.sh --rows 100000 --reps 5 --format tsv > symtree.tsv
+corpus=$(mktemp -d)
+for manifest in "$PWD"/corpus/v{1,2}/*/manifest.toml; do
+    ln -s "$(dirname "$manifest")" "$corpus/"
+done
+taskset -c 2 ./ci/bench/run.sh --corpus "$corpus" \
+    --rows 100000 --reps 5 --format tsv > symtree.tsv
 # compile and run reference/capi_bench.cpp, reference/catboost_bench.py and
-# reference/ffi/*-bench per case, as shown above, appending each output to
+# reference/ffi/*-bench per case from "$corpus", pinned to the same CPU,
+# appending each output to
 # cpp.tsv, python.tsv and ffi.tsv
-{ head -n1 symtree.tsv; tail -n+2 symtree.tsv; cat cpp.tsv python.tsv ffi.tsv; } \
-    | LC_ALL=C sort -t $'\t' -k2,2 -k1,1 > results/<date>-<cpu>.tsv
+{
+    head -n1 symtree.tsv
+    { tail -n+2 symtree.tsv; cat cpp.tsv python.tsv ffi.tsv; } \
+        | LC_ALL=C sort -t $'\t' -k2,2 -k1,1
+} > comparison.tsv
 ```
 
 `symtree-bench` prints the header; the C++, Python and FFI adapters print data
 rows only, so the header is written once at the top. The `.toml` next to the TSV
-records the pinned core, governor and frequency samples; a run without them is
-an indicative laptop number, not the published comparison.
+records the pinned CPU, governor and frequency samples. Compare absolute times
+across runs only under comparable frequency settings.
 

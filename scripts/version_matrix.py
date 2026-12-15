@@ -3,8 +3,7 @@
 
 Each version is trained from scratch by `scripts/gen_corpus.py` into a scratch
 directory, then the Rust golden and cross-format tests score that corpus with
-`SYMTREE_CORPUS` pointing at it. `corpus/v1` is never touched: it is the
-contract for the baseline version and the fixtures committed to the repository.
+`SYMTREE_CORPUS` pointing at it. The committed corpora are never touched.
 
 The version list lives in `ci/version-matrix/versions.toml`. Adding a release
 is appending its number there after a green run; until then the crate does not
@@ -37,7 +36,7 @@ DEFAULT_VERSIONS = ROOT / "ci" / "version-matrix" / "versions.toml"
 DEFAULT_RESULTS = ROOT / "ci" / "version-matrix" / "results"
 DEFAULT_SCRATCH = ROOT / "target" / "version-matrix"
 DEFAULT_VENV = DEFAULT_SCRATCH / "venv"
-CORPUS = ROOT / "corpus" / "v1"
+CORPORA = (ROOT / "corpus" / "v1", ROOT / "corpus" / "v2")
 GENERATOR = ROOT / "scripts" / "gen_corpus.py"
 
 TSV_COLUMNS = (
@@ -172,18 +171,24 @@ def manifest_version(case_dir: Path) -> str:
     return match.group(1) if match else ""
 
 
-def corpus_cases() -> list[str]:
-    cases = sorted(path.name for path in CORPUS.iterdir() if path.is_dir())
+def corpus_cases() -> dict[str, Path]:
+    cases = {}
+    for corpus in CORPORA:
+        for path in sorted(corpus.iterdir()):
+            if path.is_dir():
+                if path.name in cases:
+                    raise SystemExit(f"duplicate corpus case: {path.name}")
+                cases[path.name] = path
     if not cases:
-        raise SystemExit(f"{CORPUS}: no cases")
+        raise SystemExit("no corpus cases")
     return cases
 
 
 def check_baseline(baseline: str) -> None:
-    mismatched = [case for case in corpus_cases() if manifest_version(CORPUS / case) != baseline]
+    mismatched = [name for name, path in corpus_cases().items() if manifest_version(path) != baseline]
     if mismatched:
         raise SystemExit(
-            f"corpus/v1 is not the {baseline} corpus; regenerate it or fix "
+            f"the committed corpus does not match CatBoost {baseline}; regenerate it or fix "
             f"ci/version-matrix/versions.toml (cases: {', '.join(mismatched)})"
         )
 
@@ -367,7 +372,7 @@ def main() -> int:
         )
         numpy = output([str(python), "-c", "import numpy; print(numpy.__version__)"])
         print(f"== catboost {version}", file=sys.stderr)
-        for case in corpus_cases():
+        for case in sorted(corpus_cases()):
             generation = generate(python, arguments.scratch, version, baseline, case)
             has_json = (arguments.scratch / version / case / "model.json").exists()
             if generation.ok:
@@ -433,8 +438,8 @@ def main() -> int:
             f"names {'ok' if names[version].ok else 'FAIL'}"
         )
     print()
-    print(f"raw: {tsv_path.relative_to(ROOT)}")
-    print(f"env: {environment_path.relative_to(ROOT)}")
+    print(f"raw: {tsv_path}")
+    print(f"env: {environment_path}")
     return 1 if failed else 0
 
 

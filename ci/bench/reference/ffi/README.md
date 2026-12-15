@@ -12,9 +12,9 @@ under one header.
 | `catboost-portable-bench` | `catboost-portable 0.1.2` | float, categorical |
 | `catboost-rust-bench` | `catboost-rust 0.4.0` | float, categorical, text |
 
-`catboost-rs` and `catboost-portable` have no text entry point, so the driver
-runs them only on cases without text features. `catboost-sys` and
-`catboost-rust` cover all 28 cases.
+`catboost-rs` and `catboost-portable` have no text entry point and return one
+value per row, so run them only on scalar cases without text. `catboost-sys`
+and `catboost-rust` cover the entire corpus.
 
 The adapters read `manifest.toml` next to `rows.tsv` for the categorical and
 text positions. Input preparation (splitting floats, categories and text,
@@ -66,8 +66,11 @@ the product, and `ci/local-gates.sh` does not build them.
 ## catboost-portable 0.1.2 does not link as published
 
 `catboost-portable-sys 0.1.2` ships `libs.tar` compressed with XZ but its build
-script decodes it with `zstd::Decoder` and ignores the error, so the link step
-fails with `unable to find library -lcatboostmodel`. To run the adapter:
+script decodes it with `zstd::Decoder` and ignores the error. The current
+comparison links against the shared CatBoost library supplied via `LIBRARY_PATH`
+in the build above and `LD_LIBRARY_PATH` at runtime. Without a shared library
+on the link path, the link step fails with `unable to find library -lcatboostmodel`.
+To use the bundled library instead:
 
 1. Start `cargo build --release`; it fails at the link step.
 2. Read the `catboost-portable-sys-*/out/libs` path from the error and extract
@@ -80,6 +83,3 @@ fails with `unable to find library -lcatboostmodel`. To run the adapter:
 
 3. Re-run `cargo build --release` and point `LD_LIBRARY_PATH` at that `libs`
    directory.
-
-The published table marks the result with this caveat; a build that needs a
-manual extraction is not reproducible with `cargo build` alone.

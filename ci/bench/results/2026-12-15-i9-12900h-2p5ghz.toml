@@ -1,0 +1,59 @@
+# Metadata for 2026-12-15-i9-12900h-2p5ghz.tsv.
+
+[run]
+date = "2026-12-15"
+base_commit = "1b0f1fc6858e0de8d691200d9e0d0ee5f27ea9e7"
+source = "symtree 0.3.0 working tree with the MultiLogloss and class-layout review fixes"
+symtree_binary_sha256 = "d8bc812f363b929a9435471fa1f9328cf2c4fa573d60c24f56fedb8b0356e24c"
+tsv_sha256 = "3b17994c9e51ca224abc6c3970d5fbf09dcf02ad9e27839d30e84266a4c73027"
+corpus = ["corpus/v1", "corpus/v2"]
+prediction = "raw"
+rows = 100000
+reps = 5
+warmup_percent = 10
+thread_count = 1
+pinned_logical_cpu = 2
+
+[frequency]
+driver = "intel_pstate"
+governor = "performance"
+no_turbo = true
+scaling_max_freq_khz = 2500000
+sample_interval_seconds = 1
+samples = 192
+samples_near_2500_mhz = 190
+sample_min_khz = 2453018
+sample_mean_khz = 2499363
+sample_median_khz = 2500000
+sample_max_khz = 2500050
+note = "All participants ran via taskset -c 2. Samples from cpu2/cpufreq/scaling_cur_freq include idle gaps; 2470000–2505000 kHz is counted as near the cap."
+
+[hardware]
+cpu = "12th Gen Intel(R) Core(TM) i9-12900H"
+logical_cpus = 20
+thread_siblings_list = "2-3"
+kernel = "7.3.8-arch1-1"
+
+[toolchain]
+rustc = "1.99.1 (58cf8f9c3 2026-10-13)"
+gcc = "16.2.1 (GCC)"
+catboost = "1.2.10"
+catboostmodel_sha256 = "de32f8e147ee8f969599a00b7145e8561b943e916b0132b811037f8f71952a0e"
+python = "3.14.10"
+numpy = "2.5.5"
+
+[participants]
+symtree = "0.3.0, release profile, single-row and reusable Batch APIs"
+catboost-cpp = "C API 1.2.10, built with g++ -O3 -std=c++17"
+python-catboost = "catboost 1.2.10, model.predict(prediction_type=RawFormulaVal, thread_count=1)"
+catboost-sys = "0.1.6, raw bindgen layer; full vector output"
+catboost-rs = "0.1.8, scalar cases without text"
+catboost-portable = "0.1.2, scalar cases without text; linked against the same shared library as the C API adapter"
+catboost-rust = "0.4.0, CATBOOST_VERSION=1.2.10; full vector output"
+
+[validation]
+coverage = "183 measurements across 31 cases: seven participants on 14 scalar cases without text; five on 14 text cases and three vector-output cases"
+checksums = "Compared against expected.tsv cycled to 100000 rows, with signed scalar values or sums of absolute vector values, accounting for each adapter's warmup, timed passes and allocation probes."
+tolerance = "1e-9 * max(1, abs(expected)); the C++ adapter prints three decimals and was allowed an additional absolute tolerance of 0.00051."
+largest_relative_error_rust_python = 5.015e-13
+largest_relative_error_c_api = 2.319e-09

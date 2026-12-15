@@ -24,7 +24,7 @@ const CONSISTENT: &str = "the test model is consistent";
 
 #[test]
 fn batch_matches_the_single_row_path_bit_for_bit() {
-    for directory in support::case_directories() {
+    for directory in support::corpus::case_directories() {
         check_case(&directory);
     }
 }
@@ -185,7 +185,7 @@ fn assert_bits(name: &str, label: &str, left: &[f64], right: &[f64]) {
 #[test]
 fn the_dispatch_threshold_keeps_bits_identical() {
     for case in ["float-deep", "cat-ctr", "multiclass-ovr", "many-trees"] {
-        let directory = support::corpus_root().join(case);
+        let directory = support::corpus::corpus_root().join(case);
         let model = Model::from_path(directory.join("model.cbm")).expect("corpus model loads");
         let rows = read_rows(&directory.join("rows.tsv"), model.features().kinds());
         let lengths: &[usize] =
@@ -244,7 +244,7 @@ fn compare_repeated(name: &str, model: &Model, rows: &[Vec<RowValue>], length: u
 
 #[test]
 fn a_bad_row_reports_the_same_error_as_a_single_call() {
-    let directory = support::corpus_root().join("cat-ctr");
+    let directory = support::corpus::corpus_root().join("cat-ctr");
     let model = Model::from_path(directory.join("model.cbm")).expect("corpus model loads");
     let rows = read_rows(&directory.join("rows.tsv"), model.features().kinds());
     let mut batch = model.batch().expect("the plan builds");
