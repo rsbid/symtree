@@ -226,7 +226,8 @@ impl CtrTable {
     /// # Errors
     ///
     /// Returns [`FormatError::DuplicateKey`] for a repeated hash,
-    /// [`FormatError::TreeShape`] when a bucket index has no blob entry, and
+    /// [`FormatError::TreeShape`] when a bucket index has no blob entry or a
+    /// history has fewer than two classes or a partial class row, and
     /// [`FormatError::NonFiniteValue`] for a non-finite mean sum.
     pub(crate) fn new(
         mut entries: Vec<(u64, u32)>,
@@ -262,7 +263,10 @@ impl CtrTable {
                     return Err(FormatError::TreeShape);
                 }
             }
-            CtrValues::History { counts, .. } => {
+            CtrValues::History { counts, classes } => {
+                if *classes < 2_usize || counts.len() % *classes != 0 {
+                    return Err(FormatError::TreeShape);
+                }
                 if counts.iter().any(|count| *count < 0_i32) {
                     return Err(FormatError::TreeShape);
                 }
@@ -271,28 +275,45 @@ impl CtrTable {
         Ok(Self { entries, values, counter_denominator })
     }
 
-    /// Validate that a feature's target border exists in this table.
+    /// Validate that a feature's CTR type and target border exist in this table.
     ///
     /// # Errors
     ///
-    /// Returns [`FormatError::TreeShape`] when a `Borders` or `Buckets` table has
-    /// no class with that index.
+    /// Returns [`FormatError::TreeShape`] when the table shape does not match
+    /// `ctr_type`, a `Borders` table has no border above `target_border`, or a
+    /// `Buckets` table has no bucket with that index.
     pub(crate) const fn validate_usage(
         &self,
-        _ctr_type: CtrType,
+        ctr_type: CtrType,
         target_border: usize,
     ) -> Result<(), FormatError> {
-        if let CtrValues::History { classes, .. } = &self.values {
-            if *classes == 0 || target_border >= *classes {
+        match (&self.values, ctr_type) {
+            (CtrValues::History { classes, .. }, CtrType::Borders) => {
+                if *classes < 2_usize || target_border >= classes.saturating_sub(1) {
+                    return Err(FormatError::TreeShape);
+                }
+            }
+            (CtrValues::History { classes, .. }, CtrType::Buckets) => {
+                if *classes < 2_usize || target_border >= *classes {
+                    return Err(FormatError::TreeShape);
+                }
+            }
+            (
+                CtrValues::Mean(_),
+                CtrType::BinarizedTargetMeanValue | CtrType::FloatTargetMeanValue,
+            )
+            | (CtrValues::Count(_), CtrType::Counter | CtrType::FeatureFreq) => {}
+            (CtrValues::History { .. } | CtrValues::Mean(_) | CtrValues::Count(_), _) => {
                 return Err(FormatError::TreeShape);
             }
         }
         Ok(())
     }
 
-    pub(crate) fn lookup(&self, hash: u64) -> Option<u32> {
+    pub(crate) fn lookup(&self, hash: u64) -> Option<usize> {
         let position = self.entries.binary_search_by_key(&hash, |(stored, _)| *stored).ok()?;
-        self.entries.get(position).map(|(_hash, index)| *index)
+        let (_hash, index) = self.entries.get(position)?;
+        usize::try_from(*index).ok()
     }
 
     /// Compute the feature value for `feature` and an optional bucket.
@@ -300,7 +321,7 @@ impl CtrTable {
         clippy::indexing_slicing,
         reason = "the table validates every bucket index against the blob length at load"
     )]
-    pub(crate) fn value(&self, feature: &CtrFeature, bucket: Option<u32>) -> f32 {
+    pub(crate) fn value(&self, feature: &CtrFeature, bucket: Option<usize>) -> f32 {
         let calc = |count: f32, total: f32| -> f32 {
             let ratio = (count + feature.prior_num) / (total + feature.prior_denom);
             (ratio + feature.shift) * feature.scale
@@ -312,7 +333,6 @@ impl CtrTable {
                 calc(0.0, 0.0)
             };
         };
-        let bucket = usize::try_from(bucket).unwrap_or(usize::MAX);
         match (&self.values, feature.ctr_type) {
             (CtrValues::Mean(values), _) => {
                 let mean = values[bucket];
@@ -340,10 +360,6 @@ impl CtrTable {
 
 /// The reference `Borders` statistic: the positive class is everything above
 /// the target border; two-class models keep the same rule with one border.
-#[expect(
-    clippy::indexing_slicing,
-    reason = "target border and class count are validated against the blob at load"
-)]
 fn border_counts(history: &[i32], target_border: usize) -> (i32, i32) {
     if history.len() > 2 {
         let mut good = 0_i32;
@@ -358,8 +374,8 @@ fn border_counts(history: &[i32], target_border: usize) -> (i32, i32) {
         total = total.saturating_add(good);
         (good, total)
     } else {
-        let negative = history[0];
-        let positive = history[1];
+        let negative = history.first().copied().unwrap_or(0_i32);
+        let positive = history.get(1_usize).copied().unwrap_or(0_i32);
         (positive, negative.saturating_add(positive))
     }
 }
@@ -563,5 +579,59 @@ mod tests {
             0,
         );
         assert!(matches!(result, Err(FormatError::NonFiniteValue)));
+    }
+
+    #[test]
+    fn a_history_table_needs_at_least_two_whole_classes() {
+        for (counts, classes) in [(vec![1_i32], 1_usize), (Vec::new(), 0), (vec![1, 2, 3], 2)] {
+            let result = CtrTable::new(Vec::new(), CtrValues::History { counts, classes }, 0);
+            assert!(matches!(result, Err(FormatError::TreeShape)));
+        }
+    }
+
+    #[test]
+    fn ctr_usage_bounds_the_target_border_by_table_type() {
+        let two_classes = CtrTable::new(
+            vec![(0_u64, 0_u32)],
+            CtrValues::History { counts: vec![1, 2], classes: 2 },
+            0,
+        )
+        .expect("the table is valid");
+        two_classes
+            .validate_usage(CtrType::Borders, 0)
+            .expect("border zero exists with two classes");
+        assert!(matches!(
+            two_classes.validate_usage(CtrType::Borders, 1),
+            Err(FormatError::TreeShape)
+        ));
+        two_classes
+            .validate_usage(CtrType::Buckets, 1)
+            .expect("bucket one exists with two classes");
+        assert!(matches!(
+            two_classes.validate_usage(CtrType::Buckets, 2),
+            Err(FormatError::TreeShape)
+        ));
+
+        let three_classes = CtrTable::new(
+            vec![(0_u64, 0_u32)],
+            CtrValues::History { counts: vec![1, 2, 3], classes: 3 },
+            0,
+        )
+        .expect("the table is valid");
+        three_classes
+            .validate_usage(CtrType::Borders, 1)
+            .expect("border one exists with three classes");
+        assert!(matches!(
+            three_classes.validate_usage(CtrType::Borders, 2),
+            Err(FormatError::TreeShape)
+        ));
+        three_classes
+            .validate_usage(CtrType::Buckets, 2)
+            .expect("bucket two exists with three classes");
+
+        let count = CtrTable::new(vec![(0_u64, 0_u32)], CtrValues::Count(vec![1]), 0)
+            .expect("the table is valid");
+        count.validate_usage(CtrType::Counter, 0).expect("counter has no border");
+        assert!(matches!(count.validate_usage(CtrType::Borders, 0), Err(FormatError::TreeShape)));
     }
 }

@@ -16,6 +16,7 @@ use std::borrow::Cow;
 use crate::error::{Error, FormatError, UnsupportedError};
 use crate::limits::{
     MAX_CALCER_OUTPUTS, MAX_DICTIONARY_BUCKETS, MAX_TEXT_CALCERS, MAX_TEXT_FEATURES,
+    MAX_TOKEN_COUNT,
 };
 use crate::row::Row;
 use crate::types::{FeatureIndex, narrow_to_f32};
@@ -669,6 +670,11 @@ impl NaiveBayes {
         {
             return Err(FormatError::UnexpectedType.into());
         }
+        if num_seen_tokens > MAX_TOKEN_COUNT
+            || class_total_tokens.iter().any(|count| *count > MAX_TOKEN_COUNT)
+        {
+            return Err(FormatError::LimitExceeded.into());
+        }
         Ok(Self {
             active,
             class_prior,
@@ -745,6 +751,11 @@ impl Bm25 {
             || class_count == 0
         {
             return Err(FormatError::UnexpectedType.into());
+        }
+        if total_tokens > MAX_TOKEN_COUNT
+            || class_total_tokens.iter().any(|count| *count > MAX_TOKEN_COUNT)
+        {
+            return Err(FormatError::LimitExceeded.into());
         }
         let classes = u32::try_from(class_count).map_err(|_error| FormatError::LimitExceeded)?;
         let mut truncated_inverse_class_frequency = Vec::with_capacity(class_count + 1);
@@ -1139,11 +1150,13 @@ mod tests {
     use std::borrow::Cow;
 
     use super::{
-        Calcer, DelimiterMode, Dictionary, DictionaryPolicies, DictionaryScratch, EmptyTokens,
-        Guid, Lowercasing, MAX_WORD_GRAM_ORDER, MultigramTables, NumberPolicy, TextBag, TextModel,
-        Tokenizer, TokenizerOptions, gram_hash, murmur_hash64, simple_lowercase,
+        Bm25, Calcer, DelimiterMode, Dictionary, DictionaryPolicies, DictionaryScratch,
+        EmptyTokens, Guid, Lowercasing, MAX_WORD_GRAM_ORDER, MultigramTables, NaiveBayes,
+        NumberPolicy, TextBag, TextModel, Tokenizer, TokenizerOptions, gram_hash, murmur_hash64,
+        simple_lowercase,
     };
-    use crate::error::{FormatError, UnsupportedError};
+    use crate::error::{Error, FormatError, UnsupportedError};
+    use crate::limits::MAX_TOKEN_COUNT;
 
     fn tokenizer() -> Tokenizer {
         Tokenizer::new(TokenizerOptions {
@@ -1448,7 +1461,7 @@ mod tests {
         };
         assert!(matches!(
             Dictionary::new_multigram(tables, 6, 0, policies(0, false)),
-            Err(crate::Error::Format(FormatError::UnexpectedType))
+            Err(Error::Format(FormatError::UnexpectedType))
         ));
     }
 
@@ -1456,7 +1469,7 @@ mod tests {
     fn a_letter_dictionary_rejects_gram_order_zero() {
         assert!(matches!(
             Dictionary::new_letter(vec![(u64::MAX, 0)], 0, 0, false),
-            Err(crate::Error::Format(FormatError::UnexpectedType))
+            Err(Error::Format(FormatError::UnexpectedType))
         ));
     }
 
@@ -1473,7 +1486,7 @@ mod tests {
     fn a_non_power_of_two_dictionary_is_rejected() {
         assert!(matches!(
             Dictionary::new_unigram(vec![(u64::MAX, 0); 3], 0, policies(0, false)),
-            Err(crate::Error::Format(FormatError::UnexpectedType))
+            Err(Error::Format(FormatError::UnexpectedType))
         ));
     }
 
@@ -1493,5 +1506,62 @@ mod tests {
         let model = TextModel::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), &[])
             .expect("empty model is valid");
         assert_eq!(model.total_outputs(), 0);
+    }
+
+    #[test]
+    fn text_calcers_reject_token_counts_beyond_f64_precision() {
+        let too_large = MAX_TOKEN_COUNT + 1;
+        assert!(matches!(
+            NaiveBayes::new(
+                Vec::new(),
+                1,
+                0.5_f64,
+                0.5_f64,
+                too_large,
+                vec![1],
+                vec![1],
+                vec![Vec::new()],
+            ),
+            Err(Error::Format(FormatError::LimitExceeded))
+        ));
+        assert!(matches!(
+            NaiveBayes::new(
+                Vec::new(),
+                1,
+                0.5_f64,
+                0.5_f64,
+                0,
+                vec![1],
+                vec![too_large],
+                vec![Vec::new()],
+            ),
+            Err(Error::Format(FormatError::LimitExceeded))
+        ));
+        assert!(matches!(
+            Bm25::new(
+                Vec::new(),
+                1,
+                1.5_f64,
+                0.75_f64,
+                0.001_f64,
+                too_large,
+                vec![1],
+                vec![Vec::new()],
+            ),
+            Err(Error::Format(FormatError::LimitExceeded))
+        ));
+        assert!(matches!(
+            Bm25::new(
+                Vec::new(),
+                1,
+                1.5_f64,
+                0.75_f64,
+                0.001_f64,
+                0,
+                vec![too_large],
+                vec![Vec::new()],
+            ),
+            Err(Error::Format(FormatError::LimitExceeded))
+        ));
     }
 }

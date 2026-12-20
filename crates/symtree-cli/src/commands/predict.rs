@@ -1,9 +1,9 @@
 //! `sym predict`: one model, a file of rows, one verdict per row.
 //!
-//! The output line matches the corpus format because that is what lets a user
-//! compare `sym predict` with `expected.tsv` directly: the raw values, a tab,
-//! then the probabilities (`-` when the loss has none). Multiple classes are
-//! comma separated, as in the corpus.
+//! Each output line has the corpus shape: the raw values, a tab, then the
+//! probabilities (`-` when the loss has none), with multiple classes comma
+//! separated. Values use Rust's shortest `f64` formatting, so compare them
+//! numerically rather than by a byte diff against `expected.tsv`.
 
 use std::borrow::Cow;
 use std::io::Write;

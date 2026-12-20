@@ -54,7 +54,7 @@ impl Loss {
     /// Resolve a CatBoost loss name, including parameter suffixes such as
     /// `Quantile:alpha=0.9`.
     pub(crate) fn from_name(name: &str) -> Self {
-        let base = name.split(':').next().unwrap_or(name);
+        let base = name.split_once(':').map_or(name, |(base, _suffix)| base);
         match base {
             "Logloss" | "LogLoss" => Self::Logloss,
             "CrossEntropy" => Self::CrossEntropy,

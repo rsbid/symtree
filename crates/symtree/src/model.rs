@@ -609,6 +609,7 @@ impl Bias {
 pub(crate) struct ScaleAndBias {
     scale: Scale,
     bias: Bias,
+    first_bias: f64,
 }
 
 impl ScaleAndBias {
@@ -617,13 +618,16 @@ impl ScaleAndBias {
     }
 
     pub(crate) fn with_bias(scale: f64, bias: Vec<f64>) -> Result<Self, FormatError> {
-        if !scale.is_finite() || bias.is_empty() || bias.iter().any(|value| !value.is_finite()) {
+        if !scale.is_finite() || bias.iter().any(|value| !value.is_finite()) {
             return Err(FormatError::NonFiniteValue);
         }
         if bias.len() > MAX_APPROX_DIMENSION {
             return Err(FormatError::LimitExceeded);
         }
-        Ok(Self { scale: Scale(scale), bias: Bias(bias) })
+        let Some(first_bias) = bias.first().copied() else {
+            return Err(FormatError::NonFiniteValue);
+        };
+        Ok(Self { scale: Scale(scale), bias: Bias(bias), first_bias })
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -631,10 +635,12 @@ impl ScaleAndBias {
     }
 
     #[must_use]
+    #[expect(
+        clippy::suboptimal_flops,
+        reason = "FMA changes the last bits; CatBoost applies scale and bias as two operations"
+    )]
     pub(crate) fn apply(&self, raw: f64) -> f64 {
-        // FMA would change the last bits; CatBoost applies scale and bias as two
-        // operations, so the two-step form is deliberate.
-        self.bias.values().first().map_or(raw, |bias| self.scale.get() * raw + bias)
+        self.scale.get() * raw + self.first_bias
     }
 
     /// Apply the scale and one bias per value to a full prediction vector.

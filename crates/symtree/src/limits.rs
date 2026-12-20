@@ -61,13 +61,16 @@ pub(crate) const MAX_CALCER_OUTPUTS: usize = 10_000_000;
 /// Maximum number of buckets in one text dictionary.
 pub(crate) const MAX_DICTIONARY_BUCKETS: usize = 10_000_000;
 
+/// Maximum token count `f64` represents exactly; text calcers reject larger counts.
+pub(crate) const MAX_TOKEN_COUNT: u64 = 1_u64 << 53;
+
 #[cfg(test)]
 mod tests {
     use super::{
         MAX_APPROX_DIMENSION, MAX_BORDERS, MAX_CALCER_OUTPUTS, MAX_CATEGORICAL_VALUES,
         MAX_CORE_BYTES, MAX_CTR_BUCKETS, MAX_CTR_TABLES, MAX_DEPTH, MAX_DICTIONARY_BUCKETS,
         MAX_FEATURES, MAX_FILE_BYTES, MAX_JSON_BYTES, MAX_JSON_DEPTH, MAX_JSON_NODES,
-        MAX_TEXT_CALCERS, MAX_TEXT_FEATURES, MAX_TREES,
+        MAX_TEXT_CALCERS, MAX_TEXT_FEATURES, MAX_TOKEN_COUNT, MAX_TREES,
     };
 
     #[test]
@@ -94,6 +97,7 @@ mod tests {
         for (actual, expected) in limits {
             assert_eq!(actual, expected);
         }
+        assert_eq!(MAX_TOKEN_COUNT, 1_u64 << 53_u32);
         assert_eq!(1_usize << MAX_DEPTH, 65_536);
     }
 

@@ -275,7 +275,7 @@ fn parse_blob(blob: &[u8], ctr_type: CtrType, classes: i32) -> Result<CtrValues,
         }
         return Ok(CtrValues::Count(values));
     }
-    if classes <= 0_i32 {
+    if classes < 2_i32 {
         return Err(FormatError::TreeShape.into());
     }
     let classes = usize::try_from(classes).map_err(|_error| FormatError::LimitExceeded)?;
@@ -841,9 +841,10 @@ mod tests {
 
     use super::flatbuffers::Buffer;
     use super::{
-        ModelInfo, derive_offsets, feature_name, nan_mode, read, read_dimension, read_tables,
-        reject_unsupported_tables,
+        ModelInfo, derive_offsets, feature_name, nan_mode, parse_blob, read, read_dimension,
+        read_tables, reject_unsupported_tables,
     };
+    use crate::ctr::CtrType;
     use crate::error::{Error, FormatError, UnsupportedError};
     use crate::limits::MAX_APPROX_DIMENSION;
     use crate::loss::Loss;
@@ -1203,5 +1204,16 @@ mod tests {
         let (_, tail) = super::split(&bytes).expect("fixture splits");
         assert!(tail.is_empty(), "the float fixture has no model parts");
         assert_eq!(read_tables(&[], tail).expect("no parts and no tail").ctr.len(), 0);
+    }
+
+    #[test]
+    fn a_history_blob_needs_at_least_two_classes() {
+        let blob = 0_i32.to_le_bytes();
+        for (ctr_type, classes) in [(CtrType::Borders, 1_i32), (CtrType::Buckets, 0_i32)] {
+            assert!(matches!(
+                parse_blob(&blob, ctr_type, classes),
+                Err(Error::Format(FormatError::TreeShape))
+            ));
+        }
     }
 }

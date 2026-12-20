@@ -661,7 +661,7 @@ struct Scratch {
     bins: Vec<u32>,
     cat_hashes: Vec<u32>,
     projection_hashes: Vec<u64>,
-    buckets: Vec<Option<u32>>,
+    buckets: Vec<Option<usize>>,
     ctr_values: Vec<f32>,
     estimated: Vec<f32>,
     /// Predicate columns: `bits[predicate * stride + row]`.
