@@ -7,6 +7,29 @@ All notable changes to this project are documented here. The format follows
 Predictions are part of the public contract: a change that moves the number produced for an
 existing model is a minor release before 1.0, with a `BREAKING CHANGE:` note.
 
+## [0.4.0] - 2026-12-20
+
+Malformed model validation. Valid-model predictions are unchanged and `corpus/v1` was not
+regenerated.
+
+### Breaking changes
+
+- BREAKING CHANGE: malformed history CTR tables that previously loaded are now rejected with
+  `FormatError::TreeShape`: a history needs at least two classes and a whole number of class rows,
+  a `Borders` target border must be below `classes - 1`, a `Buckets` target border must be below
+  `classes`, and the CTR type must match the table shape. This also removes a panic on a
+  one-class history.
+- BREAKING CHANGE: `NaiveBayes` and `BM25` text calcers reject token counts above `2^53` with
+  `FormatError::LimitExceeded`; such counts cannot be represented exactly by `f64`.
+
+### Changed
+
+- Both model readers and CTR table construction validate history CTR class counts and target-border
+  bounds at load time.
+- Dead fallback branches were removed from the loss, scale/bias and CTR code paths.
+- The `llms.txt` dependency example now pins `symtree = "0.4"`, and `sym predict` documentation
+  says to compare output values numerically rather than by a byte diff against `expected.tsv`.
+
 ## [0.3.0] - 2026-12-15
 
 Batch scoring, a CatBoost version parity matrix, and corrected `MultiLogloss` parity. The batch
