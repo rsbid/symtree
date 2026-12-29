@@ -7,6 +7,28 @@ All notable changes to this project are documented here. The format follows
 Predictions are part of the public contract: a change that moves the number produced for an
 existing model is a minor release before 1.0, with a `BREAKING CHANGE:` note.
 
+## [0.5.0] - 2026-12-29
+
+Malformed text calcer validation and documentation clarifications. Valid-model predictions are
+unchanged and `corpus/v1` was not regenerated.
+
+### Breaking changes
+
+- BREAKING CHANGE: `NaiveBayes` and `BM25` reject non-finite calculation parameters at load with
+  `FormatError::NonFiniteValue`: `class_prior` and `token_prior` for Naive Bayes, and `k`, `b` and
+  `truncate_border` for BM25. A non-finite parameter could silently change predictions.
+- BREAKING CHANGE: `NaiveBayes` and `BM25` reject active class indices at or above `num_classes`
+  at load with `FormatError::TreeShape`; such indices previously loaded and failed only when a row
+  was scored. A model that used to load is now rejected.
+
+### Changed
+
+- Regression tests cover non-finite calcer parameters, active class bounds, the inclusive `2^53`
+  token-count limit, and the generic `f32` split comparison.
+- Documentation clarifies the JSON export entry point, non-symmetric tree rejection, the
+  embedding error variant and the long-term CatBoost coverage goal.
+- The `llms.txt` dependency example now pins `symtree = "0.5"`.
+
 ## [0.4.0] - 2026-12-20
 
 Malformed model validation. Valid-model predictions are unchanged and `corpus/v1` was not
