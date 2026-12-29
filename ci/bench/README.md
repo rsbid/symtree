@@ -192,9 +192,9 @@ pair of files:
 
 The run behind the current README is `2026-12-29-i5-7600-2p5ghz.*`: one pinned
 logical CPU, `performance` governor with a 2.5 GHz cap and turbo disabled, a 30-second
-warmup and 299 frequency samples, seven participants across 31 cases. It predates the
-uniform checksum boundary, two-pass warmup and raw-repetition columns now emitted by
-the harness. Older runs remain in `results/` under their original names.
+warmup and 294 frequency samples, seven participants across 31 cases. It uses the uniform
+checksum boundary, two-pass warmup and raw-repetition columns emitted by the harness.
+Older runs remain in `results/` under their original names.
 
 Results are artifacts, not gates: the gates check predictions against the
 golden corpus, while latency depends on the machine and is never a contract.

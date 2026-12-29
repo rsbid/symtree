@@ -2,10 +2,10 @@
 
 [run]
 date = "2026-12-29"
-base_commit = "de0dbea0a00e122630e49273f4af73f84308f299"
-source = "symtree 0.5.0"
-symtree_binary_sha256 = "7b682c961419201fee4146ae270769d1c2ea2c326ff2062c6ca1608f8b90e72d"
-tsv_sha256 = "5a1ffe07464aaec9d5a228328322c770b8b8efd2943d51f19d9c8ba3ba38b591"
+base_commit = "58277044abe433ccd9cb72e50a071dbabc3f0585"
+source = "symtree 0.5.0 working tree with the compact float batch kernel"
+symtree_binary_sha256 = "baf04a47fa6c3a5aeb8fbb69fbc21b243fb3886b4a0f4c1c53c882db01203abe"
+tsv_sha256 = "fcba68d7c8bc1a756b1b686a57c68f6a9fd44f4063b2aeddd2b2264bcac26481"
 corpus = ["corpus/v1", "corpus/v2"]
 prediction = "raw"
 rows = 100000
@@ -20,12 +20,12 @@ governor = "performance"
 no_turbo = true
 scaling_max_freq_khz = 2500000
 sample_interval_seconds = 1
-samples = 299
-samples_near_2500_mhz = 299
-sample_min_khz = 2499959
-sample_mean_khz = 2499999
+samples = 294
+samples_near_2500_mhz = 294
+sample_min_khz = 2499996
+sample_mean_khz = 2500000
 sample_median_khz = 2500000
-sample_max_khz = 2500003
+sample_max_khz = 2500008
 note = "All participants ran via taskset -c 2 after a 30-second CPU2 warmup. CPU2 was capped at 2.5 GHz with the performance governor and turbo disabled; samples from cpu2/cpufreq/scaling_cur_freq include idle gaps."
 
 [hardware]
@@ -43,7 +43,7 @@ python = "3.14.10"
 numpy = "2.5.5"
 
 [participants]
-symtree = "0.5.0, release profile, single-row and reusable Batch APIs"
+symtree = "0.5.0 working tree, release profile, single-row and reusable Batch APIs with compact float batch"
 catboost-cpp = "C API 1.2.10, built with g++ -O3 -std=c++17"
 python-catboost = "catboost 1.2.10, model.predict(prediction_type=RawFormulaVal, thread_count=1)"
 catboost-sys = "0.1.6, raw bindgen layer; full vector output"
@@ -55,5 +55,5 @@ catboost-rust = "0.4.0, CATBOOST_VERSION=1.2.10; full vector output"
 coverage = "183 measurements across 31 cases: seven participants on 14 scalar cases without text; five on 14 text cases and three vector-output cases"
 checksums = "Compared against expected.tsv cycled to 100000 rows, with signed scalar values or sums of absolute vector values, accounting for each adapter's warmup, timed passes and allocation probes."
 tolerance = "1e-9 * max(1, abs(expected)); the C++ adapter prints three decimals and was allowed an additional absolute tolerance of 0.00051."
-largest_relative_error_rust_python = 5.0146e-13
-largest_relative_error_c_api = 2.31873e-09
+largest_relative_error_rust_python = 5.031e-13
+largest_relative_error_c_api = 2.002e-09
