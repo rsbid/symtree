@@ -138,13 +138,6 @@ def expected_checksum(
     return 2 * reps * full + 4 * warmed
 
 
-def median_candidates(values: list[float]) -> tuple[float, float]:
-    ordered = sorted(values)
-    average = statistics.median(ordered)
-    lower = ordered[(len(ordered) - 1) // 2]
-    return average, lower
-
-
 def percentile(values: list[float], percent: int) -> float:
     ordered = sorted(values)
     rank = max(1, (len(ordered) * percent + 99) // 100)
@@ -183,8 +176,7 @@ def check_timing(
     tolerance = 0.011
     if abs(low - min(samples)) > tolerance or abs(high - max(samples)) > tolerance:
         raise SystemExit(f"{label}: {prefix} min/max does not match its samples")
-    average, lower = median_candidates(samples)
-    if min(abs(median - average), abs(median - lower)) > tolerance:
+    if abs(median - statistics.median(samples)) > tolerance:
         raise SystemExit(f"{label}: {prefix} median does not match its samples")
     if abs(p99 - percentile(samples, 99)) > tolerance:
         raise SystemExit(f"{label}: {prefix} p99 does not match its samples")

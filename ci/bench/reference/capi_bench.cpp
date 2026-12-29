@@ -338,7 +338,16 @@ double percentile(std::vector<double> values, unsigned percent) {
 }
 
 double median(const std::vector<double>& values) {
-    return percentile(values, 50);
+    if (values.empty()) {
+        return 0.0;
+    }
+    std::vector<double> sorted = values;
+    std::sort(sorted.begin(), sorted.end());
+    const std::size_t middle = sorted.size() / 2;
+    if (sorted.size() % 2 == 1) {
+        return sorted[middle];
+    }
+    return (sorted[middle - 1] + sorted[middle]) / 2.0;
 }
 
 double minimum(const std::vector<double>& values) {
