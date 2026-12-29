@@ -104,7 +104,7 @@ pub(crate) const fn narrow_to_f32(value: f64) -> f32 {
 mod tests {
     #![expect(clippy::expect_used, reason = "in tests a panic is a failed test")]
 
-    use super::{Border, FeatureIndex, NanMode, narrow_to_f32};
+    use super::{Border, FeatureIndex, NanMode, float_goes_right, narrow_to_f32};
     use crate::error::FormatError;
 
     fn next_up(value: f32) -> f32 {
@@ -130,6 +130,17 @@ mod tests {
         );
         assert_eq!(narrow_to_f32(midpoint).to_bits(), lower.to_bits());
         assert_ne!(narrow_to_f32(midpoint).to_bits(), upper.to_bits());
+    }
+
+    #[test]
+    fn the_split_comparison_narrows_to_f32_first() {
+        let lower = 0.5_f32;
+        let upper = next_up(lower);
+        let midpoint = f64::from(upper).midpoint(f64::from(lower));
+        let border = Border::new(f64::from(lower)).expect("the border is finite");
+        assert!(!float_goes_right(f64::from(lower), NanMode::Min, border).expect("finite value"));
+        assert!(!float_goes_right(midpoint, NanMode::Min, border).expect("finite midpoint"));
+        assert!(float_goes_right(f64::from(upper), NanMode::Min, border).expect("finite value"));
     }
 
     #[test]

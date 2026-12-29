@@ -670,6 +670,12 @@ impl NaiveBayes {
         {
             return Err(FormatError::UnexpectedType.into());
         }
+        if !class_prior.is_finite() || !token_prior.is_finite() {
+            return Err(FormatError::NonFiniteValue.into());
+        }
+        if active.iter().any(|class| *class >= num_classes) {
+            return Err(FormatError::TreeShape.into());
+        }
         if num_seen_tokens > MAX_TOKEN_COUNT
             || class_total_tokens.iter().any(|count| *count > MAX_TOKEN_COUNT)
         {
@@ -751,6 +757,12 @@ impl Bm25 {
             || class_count == 0
         {
             return Err(FormatError::UnexpectedType.into());
+        }
+        if !k.is_finite() || !b.is_finite() || !truncate_border.is_finite() {
+            return Err(FormatError::NonFiniteValue.into());
+        }
+        if active.iter().any(|class| *class >= num_classes) {
+            return Err(FormatError::TreeShape.into());
         }
         if total_tokens > MAX_TOKEN_COUNT
             || class_total_tokens.iter().any(|count| *count > MAX_TOKEN_COUNT)
@@ -1506,6 +1518,116 @@ mod tests {
         let model = TextModel::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), &[])
             .expect("empty model is valid");
         assert_eq!(model.total_outputs(), 0);
+    }
+
+    #[test]
+    fn text_calcers_reject_non_finite_parameters() {
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(matches!(
+                NaiveBayes::new(
+                    Vec::new(),
+                    1,
+                    value,
+                    0.5_f64,
+                    0,
+                    vec![1],
+                    vec![1],
+                    vec![Vec::new()],
+                ),
+                Err(Error::Format(FormatError::NonFiniteValue))
+            ));
+            assert!(matches!(
+                NaiveBayes::new(
+                    Vec::new(),
+                    1,
+                    0.5_f64,
+                    value,
+                    0,
+                    vec![1],
+                    vec![1],
+                    vec![Vec::new()],
+                ),
+                Err(Error::Format(FormatError::NonFiniteValue))
+            ));
+            assert!(matches!(
+                Bm25::new(Vec::new(), 1, value, 0.75_f64, 0.001_f64, 0, vec![1], vec![Vec::new()],),
+                Err(Error::Format(FormatError::NonFiniteValue))
+            ));
+            assert!(matches!(
+                Bm25::new(Vec::new(), 1, 1.5_f64, value, 0.001_f64, 0, vec![1], vec![Vec::new()],),
+                Err(Error::Format(FormatError::NonFiniteValue))
+            ));
+            assert!(matches!(
+                Bm25::new(Vec::new(), 1, 1.5_f64, 0.75_f64, value, 0, vec![1], vec![Vec::new()],),
+                Err(Error::Format(FormatError::NonFiniteValue))
+            ));
+        }
+    }
+
+    #[test]
+    fn text_calcers_reject_active_classes_outside_the_model() {
+        let naive_bayes = |active: Vec<u32>| {
+            NaiveBayes::new(
+                active,
+                2,
+                0.5_f64,
+                0.5_f64,
+                0,
+                vec![1, 1],
+                vec![1, 1],
+                vec![Vec::new(), Vec::new()],
+            )
+        };
+        let _valid_naive_bayes = naive_bayes(vec![0, 1]).expect("classes zero and one exist");
+        assert!(matches!(naive_bayes(vec![2]), Err(Error::Format(FormatError::TreeShape))));
+
+        let bm25 = |active: Vec<u32>| {
+            Bm25::new(
+                active,
+                2,
+                1.5_f64,
+                0.75_f64,
+                0.001_f64,
+                0,
+                vec![1, 1],
+                vec![Vec::new(), Vec::new()],
+            )
+        };
+        let _valid_bm25 = bm25(vec![0, 1]).expect("classes zero and one exist");
+        assert!(matches!(bm25(vec![2]), Err(Error::Format(FormatError::TreeShape))));
+    }
+
+    #[test]
+    fn text_calcers_accept_token_counts_at_f64_precision_limit() {
+        let naive_bayes = |num_seen_tokens: u64, class_total_tokens: u64| {
+            NaiveBayes::new(
+                Vec::new(),
+                1,
+                0.5_f64,
+                0.5_f64,
+                num_seen_tokens,
+                vec![1],
+                vec![class_total_tokens],
+                vec![Vec::new()],
+            )
+        };
+        let _nb_seen_at_limit = naive_bayes(MAX_TOKEN_COUNT, 1).expect("the limit is inclusive");
+        let _nb_total_at_limit = naive_bayes(0, MAX_TOKEN_COUNT).expect("the limit is inclusive");
+
+        let bm25 = |total_tokens: u64, class_total_tokens: u64| {
+            Bm25::new(
+                Vec::new(),
+                1,
+                1.5_f64,
+                0.75_f64,
+                0.001_f64,
+                total_tokens,
+                vec![class_total_tokens],
+                vec![Vec::new()],
+            )
+        };
+        let _bm25_total_at_limit = bm25(MAX_TOKEN_COUNT, 1).expect("the limit is inclusive");
+        let _bm25_class_at_limit = bm25(0, MAX_TOKEN_COUNT).expect("the limit is inclusive");
     }
 
     #[test]

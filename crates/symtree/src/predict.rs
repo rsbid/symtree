@@ -684,10 +684,13 @@ mod tests {
 
     #[test]
     fn the_comparison_happens_after_narrowing_to_f32() {
-        let model = two_level(NanMode::Min);
+        let mut model = two_level(NanMode::Min);
         let next = f32::from_bits(0.5_f32.to_bits() + 1);
         let midpoint = f64::from(next).midpoint(0.5);
         assert_ne!(midpoint.to_bits(), 0.5_f64.to_bits(), "the probe must differ from the border");
+        assert_eq!(model.predict(&[midpoint, 0.0]).expect("row is valid"), 10.0);
+        assert_eq!(model.leaf_indexes(&[midpoint, 0.0]).expect("row is valid"), [0]);
+        model.float_kernel = None;
         assert_eq!(model.predict(&[midpoint, 0.0]).expect("row is valid"), 10.0);
     }
 
