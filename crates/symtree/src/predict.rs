@@ -60,7 +60,7 @@ impl Model {
     /// [`Model::predict`]; the rows before it have already been computed.
     pub fn predict_many(&self, rows: &[&[f64]]) -> Result<Vec<f64>, Error> {
         self.require_scalar()?;
-        if rows.len() >= BATCH_MIN_ROWS && self.uses_blocked_batch() {
+        if rows.len() >= BATCH_MIN_ROWS && (self.uses_blocked_batch() || self.uses_float_batch()) {
             let mut batch = self.batch()?;
             let mut scores = Vec::with_capacity(rows.len());
             batch.predict_many(rows, &mut scores)?;

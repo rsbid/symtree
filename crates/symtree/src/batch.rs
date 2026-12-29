@@ -18,6 +18,7 @@
 
 use crate::error::{Error, FormatError, ShapeError};
 use crate::features::Features;
+use crate::float_batch::FloatBatch;
 use crate::float_kernel::{FloatKernel, STACK_BINS};
 use crate::model::{Model, Split};
 use crate::row::{FeatureRow, FloatRow, Row};
@@ -75,6 +76,20 @@ impl Model {
             || self.features().has_text()
             || self.leaf_bytes() > LEAF_BUDGET
     }
+
+    /// Whether a float-only model may take the compact float batch kernel.
+    ///
+    /// The kernel builds its own plan from the float splits; this cheap check
+    /// lets the convenience batch methods choose the batch path without
+    /// building it twice.
+    #[must_use]
+    pub(crate) fn uses_float_batch(&self) -> bool {
+        self.features().first_non_float().is_none()
+            && self
+                .tree_slices()
+                .iter()
+                .all(|tree| tree.splits().len() <= crate::float_batch::MAX_DEPTH)
+    }
 }
 
 /// A reusable batch scorer with one plan and one set of scratch buffers.
@@ -100,6 +115,8 @@ pub struct Batch<'model> {
     plan: Plan,
     scratch: Scratch,
     kernel: Option<&'model FloatKernel>,
+    /// Compact byte-index kernel for float-only models whose trees fit.
+    compact: Option<FloatBatch<'model>>,
     /// Whether float rows should use the blocked plan. A small float model
     /// keeps the per-row kernel; a large leaf array or any category/text
     /// feature uses the block.
@@ -110,7 +127,15 @@ impl<'model> Batch<'model> {
     fn new(model: &'model Model) -> Result<Self, Error> {
         let kernel = model.float_kernel.as_ref().filter(|kernel| kernel.slot_count() <= STACK_BINS);
         let blocked = model.uses_blocked_batch();
-        Ok(Self { model, plan: Plan::build(model)?, scratch: Scratch::default(), kernel, blocked })
+        let compact = FloatBatch::new(model)?;
+        Ok(Self {
+            model,
+            plan: Plan::build(model)?,
+            scratch: Scratch::default(),
+            kernel,
+            compact,
+            blocked,
+        })
     }
 
     /// Score float rows and append one value per row to `scores`.
@@ -192,6 +217,9 @@ impl<'model> Batch<'model> {
     ) -> Result<(), Error> {
         if scores.len() != rows.len().checked_mul(dimension).ok_or(FormatError::LimitExceeded)? {
             return Err(FormatError::TreeShape.into());
+        }
+        if let Some(compact) = self.compact.as_mut() {
+            return compact.score(rows, scores, dimension);
         }
         if !self.blocked {
             return self.score_float_kernel(rows, scores, dimension);
