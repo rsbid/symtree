@@ -151,9 +151,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut output = vec![0.0; prepared.len() * dimension];
     let mut checksum = 0.0;
     for _ in 0..2 {
-        let warm_output = warm_count * dimension;
-        predict(model.0, warm, shape, &mut output[..warm_output])?;
-        checksum += common::sum_prediction(&output[..warm_output], dimension);
         for row in warm {
             predict(model.0, std::slice::from_ref(row), shape, &mut output[..dimension])?;
             checksum += common::sum_prediction(&output[..dimension], dimension);
@@ -172,12 +169,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         checksum += local;
     }
 
+    for _ in 0..2 {
+        let warm_output = warm_count * dimension;
+        predict(model.0, warm, shape, &mut output[..warm_output])?;
+        checksum += common::sum_prediction(&output[..warm_output], dimension);
+    }
+
     let mut batch = Vec::with_capacity(args.reps);
     for _ in 0..args.reps {
         let start = Instant::now();
         predict(model.0, &prepared, shape, &mut output)?;
-        batch.push(common::nanoseconds_per_row(start.elapsed(), prepared.len()));
         checksum += common::sum_prediction(&output, dimension);
+        batch.push(common::nanoseconds_per_row(start.elapsed(), prepared.len()));
     }
 
     common::print_row(

@@ -2,8 +2,9 @@
 //!
 //! The adapters intentionally do the same work as `ci/bench/reference/capi_bench.cpp`:
 //! read a corpus case, materialize `--rows` rows, measure model load, warm up, then
-//! time one-row and batch prediction. Only the prediction call itself sits inside
-//! the timer.
+//! time one-row and batch prediction. Every timed mode gets two warmup passes over
+//! the first `--warmup` percent of rows, and the prediction call plus the reduction
+//! of its outputs into the checksum sit inside the timer.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -149,6 +150,18 @@ pub fn percentile(values: &mut [f64], percent: usize) -> f64 {
     values[rank.min(values.len()) - 1]
 }
 
+pub fn minimum(values: &[f64]) -> f64 {
+    values.iter().copied().fold(f64::INFINITY, f64::min)
+}
+
+pub fn maximum(values: &[f64]) -> f64 {
+    values.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+}
+
+pub fn format_samples(values: &[f64]) -> String {
+    values.iter().map(|value| format!("{value:.3}")).collect::<Vec<_>>().join(";")
+}
+
 pub fn nanoseconds_per_row(elapsed: std::time::Duration, rows: usize) -> f64 {
     elapsed.as_secs_f64() * 1e9 / rows as f64
 }
@@ -193,6 +206,12 @@ pub fn print_row(
     load_ms: f64,
     mut timing: Timing,
 ) {
+    let per_row_samples = format_samples(&timing.per_row);
+    let batch_samples = format_samples(&timing.batch);
+    let per_row_min = minimum(&timing.per_row);
+    let per_row_max = maximum(&timing.per_row);
+    let batch_min = minimum(&timing.batch);
+    let batch_max = maximum(&timing.batch);
     let per_row = median(&mut timing.per_row);
     let per_row_p99 = percentile(&mut timing.per_row, 99);
     let batch = median(&mut timing.batch);
@@ -200,7 +219,7 @@ pub fn print_row(
     let speedup = if batch > 0.0 { per_row / batch } else { 0.0 };
     let rows_per_s = if batch > 0.0 { 1e9 / batch } else { 0.0 };
     println!(
-        "{implementation}\t{}\t{}\t{trees}\t{features}\t{}\t{load_ms:.3}\t{per_row:.3}\t{per_row_p99:.3}\t{batch:.3}\t{batch_p99:.3}\t{speedup:.3}\t{rows_per_s:.0}\t-\t-\t-\t-\t{:.12}",
+        "{implementation}\t{}\t{}\t{trees}\t{features}\t{}\t{load_ms:.3}\t{per_row:.3}\t{per_row_p99:.3}\t{batch:.3}\t{batch_p99:.3}\t{speedup:.3}\t{rows_per_s:.0}\t-\t-\t-\t-\t{per_row_min:.3}\t{per_row_max:.3}\t{per_row_samples}\t{batch_min:.3}\t{batch_max:.3}\t{batch_samples}\t{:.12}",
         args.case,
         args.depth,
         args.rows,

@@ -341,6 +341,26 @@ double median(const std::vector<double>& values) {
     return percentile(values, 50);
 }
 
+double minimum(const std::vector<double>& values) {
+    return *std::min_element(values.begin(), values.end());
+}
+
+double maximum(const std::vector<double>& values) {
+    return *std::max_element(values.begin(), values.end());
+}
+
+std::string join_samples(const std::vector<double>& values) {
+    std::ostringstream joined;
+    joined << std::fixed << std::setprecision(3);
+    for (std::size_t index = 0; index < values.size(); ++index) {
+        if (index > 0) {
+            joined << ';';
+        }
+        joined << values[index];
+    }
+    return joined.str();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -385,26 +405,28 @@ int main(int argc, char** argv) {
     double checksum = 0.0;
     const std::size_t warm_rows = std::max<std::size_t>(1, rows.size() * args.warmup_percent / 100);
     std::vector<double> output(rows.size() * dimension);
+    std::vector<double> score(dimension);
     for (int pass = 0; pass < 2; ++pass) {
-        check(
-            call_predict(
-                model,
-                warm_rows,
-                pointers.floats.data(),
-                float_count,
-                cat_count > 0 ? pointers.cats.data() : nullptr,
-                cat_count,
-                text_count > 0 ? pointers.texts.data() : nullptr,
-                text_count,
-                output.data(),
-                dimension),
-            "CalcModelPrediction warmup");
-        checksum += sum_prediction(output.data(), warm_rows * dimension, dimension);
+        for (std::size_t row = 0; row < warm_rows; ++row) {
+            check(
+                call_predict(
+                    model,
+                    1,
+                    &pointers.floats[row],
+                    float_count,
+                    cat_count > 0 ? &pointers.cats[row] : nullptr,
+                    cat_count,
+                    text_count > 0 ? &pointers.texts[row] : nullptr,
+                    text_count,
+                    score.data(),
+                    dimension),
+                "CalcModelPrediction single warmup");
+            checksum += sum_prediction(score.data(), dimension, dimension);
+        }
     }
 
     std::vector<double> per_row;
     per_row.reserve(args.reps);
-    std::vector<double> score(dimension);
     for (std::size_t repetition = 0; repetition < args.reps; ++repetition) {
         const auto start = std::chrono::steady_clock::now();
         double local = 0.0;
@@ -429,6 +451,23 @@ int main(int argc, char** argv) {
         checksum += local;
     }
 
+    for (int pass = 0; pass < 2; ++pass) {
+        check(
+            call_predict(
+                model,
+                warm_rows,
+                pointers.floats.data(),
+                float_count,
+                cat_count > 0 ? pointers.cats.data() : nullptr,
+                cat_count,
+                text_count > 0 ? pointers.texts.data() : nullptr,
+                text_count,
+                output.data(),
+                dimension),
+            "CalcModelPrediction batch warmup");
+        checksum += sum_prediction(output.data(), warm_rows * dimension, dimension);
+    }
+
     std::vector<double> batch;
     batch.reserve(args.reps);
     for (std::size_t repetition = 0; repetition < args.reps; ++repetition) {
@@ -446,9 +485,9 @@ int main(int argc, char** argv) {
                 output.data(),
                 dimension),
             "CalcModelPrediction batch");
+        checksum += sum_prediction(output.data(), output.size(), dimension);
         batch.push_back(
             nanoseconds_per_row(std::chrono::steady_clock::now() - start, rows.size()));
-        checksum += sum_prediction(output.data(), output.size(), dimension);
     }
 
     ModelCalcerDelete(model);
@@ -463,6 +502,8 @@ int main(int argc, char** argv) {
               << width << '\t' << rows.size() << '\t' << median(loads) << '\t' << per_row_ns
               << '\t' << percentile(per_row, 99) << '\t' << batch_ns << '\t'
               << percentile(batch, 99) << '\t' << speedup << '\t' << rows_per_s
-              << "\t-\t-\t-\t-\t" << checksum << '\n';
+              << "\t-\t-\t-\t-\t" << minimum(per_row) << '\t' << maximum(per_row) << '\t'
+              << join_samples(per_row) << '\t' << minimum(batch) << '\t' << maximum(batch)
+              << '\t' << join_samples(batch) << '\t' << checksum << '\n';
     return 0;
 }

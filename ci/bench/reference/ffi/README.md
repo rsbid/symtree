@@ -2,8 +2,10 @@
 
 Three crates.io wrappers and the raw bindgen layer, measured against the same
 corpus rows as `capi_bench.cpp`. Each binary prints one TSV data row with the
-same 18 columns as `symtree-bench --format tsv`, so the outputs concatenate
-under one header.
+same 24 columns as `symtree-bench --format tsv`, so the outputs concatenate
+under one header. Every measured mode gets two warmup passes over the first
+`--warmup` percent of rows, and the output checksum reduction sits inside the
+timed region.
 
 | Binary | Crate | Feature coverage |
 |---|---|---|
@@ -35,9 +37,12 @@ export CPATH=$(gcc -print-file-name=include)  # C headers for libclang
 export CATBOOST_LIB=/path/to/capi       # contains libcatboostmodel.so
 
 cd ci/bench/reference/ffi
-LIBRARY_PATH="$CATBOOST_LIB" CATBOOST_VERSION=1.2.10 \
-    cargo build --release --locked
+LIBRARY_PATH="$CATBOOST_LIB" CATBOOST_VERSION=1.2.10 ./build.sh
 ```
+
+`./build.sh` stages the workspace at a fixed per-user root and sets
+`--remap-path-prefix=<root>=/symtree`, so the checkout path cannot change
+crate metadata, sections or hot loops between builds.
 
 `Cargo.lock` pins the resolved versions, including the transitive
 `catboost-sys` and `catboost-portable-sys` builds, so a rebuild resolves the

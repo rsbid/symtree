@@ -37,9 +37,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let warm = prepared.get(..warm_count).ok_or("warmup exceeds the batch")?;
     let mut checksum = 0.0;
     for _ in 0..2 {
-        let floats: Vec<Vec<f32>> = warm.iter().map(|row| row.floats.clone()).collect();
-        let cats: Vec<Vec<String>> = warm.iter().map(|row| row.cats.clone()).collect();
-        checksum += model.calc_model_prediction(floats, cats)?.iter().sum::<f64>();
         for row in warm {
             let prediction =
                 model.calc_model_prediction(vec![row.floats.clone()], vec![row.cats.clone()])?;
@@ -63,14 +60,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         checksum += local;
     }
 
+    for _ in 0..2 {
+        let floats: Vec<Vec<f32>> = warm.iter().map(|row| row.floats.clone()).collect();
+        let cats: Vec<Vec<String>> = warm.iter().map(|row| row.cats.clone()).collect();
+        checksum += model.calc_model_prediction(floats, cats)?.iter().sum::<f64>();
+    }
+
     let mut batch = Vec::with_capacity(args.reps);
     for _ in 0..args.reps {
         let floats: Vec<Vec<f32>> = prepared.iter().map(|row| row.floats.clone()).collect();
         let cats: Vec<Vec<String>> = prepared.iter().map(|row| row.cats.clone()).collect();
         let start = Instant::now();
         let prediction = model.calc_model_prediction(floats, cats)?;
-        batch.push(common::nanoseconds_per_row(start.elapsed(), prepared.len()));
         checksum += prediction.iter().sum::<f64>();
+        batch.push(common::nanoseconds_per_row(start.elapsed(), prepared.len()));
     }
 
     common::print_row(

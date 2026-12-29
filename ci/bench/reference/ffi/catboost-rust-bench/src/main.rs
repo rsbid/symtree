@@ -65,12 +65,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let warm_count = (args.rows * args.warmup_percent / 100).max(1);
     let mut checksum = 0.0;
     for _ in 0..2 {
-        let prediction = model.predict(object_features(
-            &float_rows[..warm_count],
-            &cat_rows[..warm_count],
-            &text_rows[..warm_count],
-        ))?;
-        checksum += common::sum_prediction(&prediction, dimension);
         for index in 0..warm_count {
             let prediction = model.predict(object_features(
                 &float_rows[index..=index],
@@ -97,12 +91,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         checksum += local;
     }
 
+    for _ in 0..2 {
+        let prediction = model.predict(object_features(
+            &float_rows[..warm_count],
+            &cat_rows[..warm_count],
+            &text_rows[..warm_count],
+        ))?;
+        checksum += common::sum_prediction(&prediction, dimension);
+    }
+
     let mut batch = Vec::with_capacity(args.reps);
     for _ in 0..args.reps {
         let start = Instant::now();
         let prediction = model.predict(object_features(&float_rows, &cat_rows, &text_rows))?;
-        batch.push(common::nanoseconds_per_row(start.elapsed(), prepared.len()));
         checksum += common::sum_prediction(&prediction, dimension);
+        batch.push(common::nanoseconds_per_row(start.elapsed(), prepared.len()));
     }
 
     common::print_row(

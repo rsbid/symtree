@@ -4,7 +4,7 @@
 //! the same rule that keeps the product graph small keeps the measurement
 //! harness reproducible on a bare toolchain.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// How many rows one timed run scores.
 pub const DEFAULT_ROWS: usize = 100_000;
@@ -93,7 +93,11 @@ impl Args {
 }
 
 fn default_corpus() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/v1")
+    let from_root = PathBuf::from("corpus/v1");
+    if from_root.is_dir() {
+        return from_root;
+    }
+    PathBuf::from("../../corpus/v1")
 }
 
 fn next_value(
@@ -123,7 +127,7 @@ pub fn help() -> &'static str {
      Usage: symtree-bench [options]\n\
      \n\
      Options:\n\
-       --corpus DIR    corpus directory (default: ../../corpus/v1)\n\
+       --corpus DIR    corpus directory (default: corpus/v1 from the repo root)\n\
        --rows N        rows per timed run (default: 100000)\n\
        --reps N        timed runs per mode (default: 5)\n\
        --warmup PERCENT  warmup share of the batch (default: 10)\n\
@@ -153,6 +157,12 @@ mod tests {
         assert_eq!(args.warmup_percent, super::DEFAULT_WARMUP_PERCENT);
         assert!(args.cases.is_empty());
         assert_eq!(args.format, Format::Table);
+    }
+
+    #[test]
+    fn the_default_corpus_is_a_relative_path() {
+        let args = parse(&[]).expect("defaults parse");
+        assert!(!args.corpus.is_absolute());
     }
 
     #[test]

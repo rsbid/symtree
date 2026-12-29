@@ -7,8 +7,10 @@ measures the interpreter, not the model, and the C API harness already covers
 the per-row native cost.
 
 Float rows go through a plain numpy array; a model with categorical or text
-features is packed into a `Pool` before the timed region. The output is the same
-TSV header as `symtree-bench --format tsv`, so the files can be concatenated.
+features is packed into a `Pool` before the timed region. The batch mode gets
+two warmup calls, and the output checksum reduction sits inside the timer. The
+output is the same TSV header as `symtree-bench --format tsv`, so the files can
+be concatenated.
 
 Requires `catboost` and `numpy` in the active Python environment.
 """
@@ -86,6 +88,10 @@ def percentile(values: list[float], percent: int) -> float:
     return ordered[min(rank, len(ordered)) - 1]
 
 
+def format_samples(values: list[float]) -> str:
+    return ";".join(f"{value:.3f}" for value in values)
+
+
 def main() -> int:
     args = parse_args()
     try:
@@ -129,15 +135,17 @@ def main() -> int:
         text_features=text_indices or None,
     ) if cat_indices or text_indices else inputs[:warm_rows]
 
-    pred = model.predict(warm_pool, prediction_type="RawFormulaVal", thread_count=1)
-    checksum = score_sum(pred)
+    checksum = 0.0
+    for _ in range(2):
+        pred = model.predict(warm_pool, prediction_type="RawFormulaVal", thread_count=1)
+        checksum += score_sum(pred)
 
     samples: list[float] = []
     for _ in range(args.reps):
         start = time.perf_counter_ns()
         pred = model.predict(inputs, prediction_type="RawFormulaVal", thread_count=1)
-        samples.append((time.perf_counter_ns() - start) / args.rows)
         checksum += score_sum(pred)
+        samples.append((time.perf_counter_ns() - start) / args.rows)
 
     per_row_ns = statistics.median(samples)
     print(
@@ -152,14 +160,20 @@ def main() -> int:
                 f"{statistics.median(loads):.3f}",
                 "nan",
                 "nan",
-                f"{per_row_ns:.1f}",
-                f"{percentile(samples, 99):.1f}",
+                f"{per_row_ns:.3f}",
+                f"{percentile(samples, 99):.3f}",
                 "nan",
                 f"{1e9 / per_row_ns:.0f}" if per_row_ns > 0 else "nan",
                 "-",
                 "-",
                 "-",
                 "-",
+                "nan",
+                "nan",
+                "nan",
+                f"{min(samples):.3f}",
+                f"{max(samples):.3f}",
+                format_samples(samples),
                 f"{checksum:.9f}",
             ]
         )

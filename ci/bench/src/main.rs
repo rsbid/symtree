@@ -176,7 +176,6 @@ fn measure_float(
         for row in warm {
             checksum += scores.float(row)?;
         }
-        checksum += scores.float_many_into(&mut batch, warm, &mut flat)?;
     }
 
     let mut per_row = Vec::with_capacity(args.reps);
@@ -188,6 +187,10 @@ fn measure_float(
         }
         per_row.push(nanoseconds_per_row(start.elapsed(), rows.len()));
         checksum += local;
+    }
+
+    for _ in 0..2 {
+        checksum += scores.float_many_into(&mut batch, warm, &mut flat)?;
     }
 
     let mut batch_samples = Vec::with_capacity(args.reps);
@@ -229,7 +232,6 @@ fn measure_mixed(
         for row in warm {
             checksum += scores.mixed(row)?;
         }
-        checksum += scores.mixed_many_into(&mut batch, warm, &mut flat)?;
     }
 
     let mut per_row = Vec::with_capacity(args.reps);
@@ -241,6 +243,10 @@ fn measure_mixed(
         }
         per_row.push(nanoseconds_per_row(start.elapsed(), rows.len()));
         checksum += local;
+    }
+
+    for _ in 0..2 {
+        checksum += scores.mixed_many_into(&mut batch, warm, &mut flat)?;
     }
 
     let mut batch_samples = Vec::with_capacity(args.reps);
@@ -293,6 +299,12 @@ fn measurement(
         per_row_p99_ns: stats::percentile(&samples.per_row, 99).ok_or("no per-row samples")?,
         batch_ns,
         batch_p99_ns: stats::percentile(&samples.batch, 99).ok_or("no batch samples")?,
+        per_row_min_ns: stats::minimum(&samples.per_row).ok_or("no per-row samples")?,
+        per_row_max_ns: stats::maximum(&samples.per_row).ok_or("no per-row samples")?,
+        per_row_samples_ns: samples.per_row,
+        batch_min_ns: stats::minimum(&samples.batch).ok_or("no batch samples")?,
+        batch_max_ns: stats::maximum(&samples.batch).ok_or("no batch samples")?,
+        batch_samples_ns: samples.batch,
         speedup,
         rows_per_s: if batch_ns > 0.0 { 1e9 / batch_ns } else { 0.0 },
         predict_allocations: samples.predict_allocations.allocations,

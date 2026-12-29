@@ -33,6 +33,18 @@ pub struct Measurement {
     pub batch_ns: f64,
     /// p99 batch latency per row over repeated runs, nanoseconds.
     pub batch_p99_ns: f64,
+    /// Fastest per-row repetition, nanoseconds per row.
+    pub per_row_min_ns: f64,
+    /// Slowest per-row repetition, nanoseconds per row.
+    pub per_row_max_ns: f64,
+    /// Every per-row repetition, in run order.
+    pub per_row_samples_ns: Vec<f64>,
+    /// Fastest batch repetition, nanoseconds per row.
+    pub batch_min_ns: f64,
+    /// Slowest batch repetition, nanoseconds per row.
+    pub batch_max_ns: f64,
+    /// Every batch repetition, in run order.
+    pub batch_samples_ns: Vec<f64>,
     /// `per_row_ns / batch_ns`; above one means the batch path is faster.
     pub speedup: f64,
     /// Batch throughput, rows per second.
@@ -66,33 +78,37 @@ pub fn write(measurements: &[Measurement], format: Format) -> io::Result<()> {
 fn table(output: &mut impl Write, measurements: &[Measurement]) -> io::Result<()> {
     writeln!(
         output,
-        "{:<13} {:>5} {:>5} {:>8} {:>9} {:>11} {:>11} {:>7} {:>11} {:>8}",
+        "{:<13} {:>5} {:>5} {:>8} {:>9} {:>11} {:>17} {:>11} {:>17} {:>7} {:>11}",
         "case",
         "depth",
         "trees",
         "features",
         "load_ms",
         "row_ns",
+        "row_range",
         "batch_ns",
+        "batch_range",
         "speedup",
-        "rows/s",
-        "p99_ns"
+        "rows/s"
     )?;
     for item in measurements {
         let depth = item.depth.map_or_else(|| "-".to_owned(), |value| value.to_string());
+        let row_range = format!("{:.1}..{:.1}", item.per_row_min_ns, item.per_row_max_ns);
+        let batch_range = format!("{:.1}..{:.1}", item.batch_min_ns, item.batch_max_ns);
         writeln!(
             output,
-            "{:<13} {:>5} {:>5} {:>8} {:>9.3} {:>11.1} {:>11.1} {:>7.2} {:>11.0} {:>8.1}",
+            "{:<13} {:>5} {:>5} {:>8} {:>9.3} {:>11.3} {:>17} {:>11.3} {:>17} {:>7.3} {:>11.0}",
             item.case,
             depth,
             item.trees,
             item.features,
             item.load_ms,
             item.per_row_ns,
+            row_range,
             item.batch_ns,
+            batch_range,
             item.speedup,
             item.rows_per_s,
-            item.batch_p99_ns,
         )?;
     }
     writeln!(
@@ -109,13 +125,14 @@ fn tsv(output: &mut impl Write, measurements: &[Measurement]) -> io::Result<()> 
         output,
         "impl\tcase\tdepth\ttrees\tfeatures\trows\tload_ms\tper_row_median_ns\tper_row_p99_ns\t\
          batch_median_ns\tbatch_p99_ns\tspeedup\trows_per_s\tpredict_allocs\tpredict_bytes\t\
-         batch_allocs\tbatch_bytes\tchecksum"
+         batch_allocs\tbatch_bytes\tper_row_min_ns\tper_row_max_ns\tper_row_samples_ns\t\
+         batch_min_ns\tbatch_max_ns\tbatch_samples_ns\tchecksum"
     )?;
     for item in measurements {
         let depth = item.depth.map_or_else(|| "-".to_owned(), |value| value.to_string());
         writeln!(
             output,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{:.1}\t{:.1}\t{:.1}\t{:.1}\t{:.3}\t{:.0}\t{}\t{}\t{}\t{}\t{:.9}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.0}\t{}\t{}\t{}\t{}\t{:.3}\t{:.3}\t{}\t{:.3}\t{:.3}\t{}\t{:.9}",
             item.implementation,
             item.case,
             depth,
@@ -133,10 +150,20 @@ fn tsv(output: &mut impl Write, measurements: &[Measurement]) -> io::Result<()> 
             item.predict_bytes,
             item.batch_allocations,
             item.batch_bytes,
+            item.per_row_min_ns,
+            item.per_row_max_ns,
+            samples(&item.per_row_samples_ns),
+            item.batch_min_ns,
+            item.batch_max_ns,
+            samples(&item.batch_samples_ns),
             item.checksum,
         )?;
     }
     Ok(())
+}
+
+fn samples(values: &[f64]) -> String {
+    values.iter().map(|value| format!("{value:.3}")).collect::<Vec<_>>().join(";")
 }
 
 enum AllocationKind {
@@ -184,6 +211,12 @@ mod tests {
             per_row_p99_ns: 11.0,
             batch_ns: 9.0,
             batch_p99_ns: 10.0,
+            per_row_min_ns: 9.5,
+            per_row_max_ns: 11.5,
+            per_row_samples_ns: vec![10.0, 11.0, 9.5, 11.5, 10.5],
+            batch_min_ns: 8.5,
+            batch_max_ns: 10.5,
+            batch_samples_ns: vec![9.0, 10.0, 8.5, 10.5, 9.5],
             speedup: 1.11,
             rows_per_s: 111_111.0,
             predict_allocations: 0,
@@ -203,6 +236,7 @@ mod tests {
         let header = lines.next().expect("header");
         assert!(header.starts_with("impl\tcase\tdepth"));
         assert!(header.contains("batch_median_ns"));
+        assert!(header.contains("per_row_samples_ns"));
         assert_eq!(lines.count(), 1);
     }
 }

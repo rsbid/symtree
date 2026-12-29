@@ -7,7 +7,9 @@ it.
 
 The harness has no dependency other than `symtree`. Timings use
 `std::time::Instant`, allocation counts come from a global allocator wrapper,
-and the statistics are a median plus a nearest-rank p99 over repeated runs.
+and the statistics are a median, a nearest-rank p99, the min/max range and the
+full list of repetitions. With fewer than 100 repetitions p99 is the maximum,
+so the committed raw samples are the record for spread and tail analysis.
 
 ## Run
 
@@ -18,15 +20,24 @@ and the statistics are a median plus a nearest-rank p99 over repeated runs.
 or directly:
 
 ```bash
-cargo run --release --manifest-path ci/bench/Cargo.toml -- \
-    --rows 100000 --reps 5
+./ci/bench/build.sh
+./ci/bench/target/release/symtree-bench --rows 100000 --reps 5
 ```
+
+Published runs use `ci/bench/build.sh` (and `ci/bench/run.sh` for a direct run).
+Both stage the workspace at a fixed per-user temporary root and compile with
+`--remap-path-prefix=<root>=/symtree`; the same sources therefore produce a
+byte-identical release binary regardless of the checkout path. Without this,
+the checkout path changes `.rodata`, crate metadata and section alignment,
+which can move hot loops and change measured latency by more than 10%. The
+harness resolves its default corpus path at runtime so the checkout path is
+not embedded in the release binary.
 
 Options:
 
 | Option | Meaning |
 |---|---|
-| `--corpus DIR` | corpus directory, default `corpus/v1` relative to this workspace |
+| `--corpus DIR` | corpus directory, default `corpus/v1` from the repository root (or `../../corpus/v1` from this workspace) |
 | `--rows N` | rows in one timed run, default `100000`; the source rows are cycled |
 | `--reps N` | timed runs per mode, default `5` |
 | `--warmup PERCENT` | warmup share of the batch, default `10` |
@@ -61,9 +72,11 @@ silently changes the row cycle and the checksum.
   nothing, as do steady float or categorical `Batch` calls (a text model still
   allocates its tokenizer buffers per row);
 - **p99**: computed over the repeated runs, not over individual calls, so the
-  timer overhead does not dominate;
-- **checksum**: the sum of all predictions, printed so the work cannot be
-  optimized away.
+  timer overhead does not dominate; the TSV also carries every repetition and
+  its min/max, and the median with its min/max range is shown in table mode;
+- **checksum**: the sum of all predictions, included in the timed region so the
+  work cannot be optimized away and every participant pays the same output
+  consumption cost.
 
 `speedup = per_row / batch`. A float-only model whose kernel fits the stack
 buffer and whose leaves stay in cache keeps the same per-row kernel, so its
@@ -78,8 +91,8 @@ Every implementation emits the same TSV header (`--format tsv`), so results can
 be concatenated:
 
 ```bash
-cargo run --release --manifest-path ci/bench/Cargo.toml -- \
-    --format tsv > symtree.tsv
+./ci/bench/build.sh
+./ci/bench/target/release/symtree-bench --format tsv > symtree.tsv
 ```
 
 ### Native CatBoost C API
@@ -127,7 +140,7 @@ Float rows go through a NumPy array. Categorical and text rows are packed into a
 
 [`reference/ffi/`](reference/ffi/) holds four binaries: `catboost-sys 0.1.6`
 (the raw bindgen layer), `catboost-rs 0.1.8`, `catboost-portable 0.1.2` and
-`catboost-rust 0.4.0`. Each prints one data row with the same 18 columns, so it
+`catboost-rust 0.4.0`. Each prints one data row with the same 24 columns, so it
 appends to the same TSV. `catboost-rs` and `catboost-portable` have no text
 entry point and allocate one value per row, so the driver runs them only on
 one-value cases without text. `catboost-sys` and `catboost-rust` score a
@@ -138,7 +151,9 @@ checksum. See the adapter README for the native-library build and the
 ### Fair comparison
 
 - one model file and one row file per case;
-- the same batch size, warmup and repetition count;
+- the same batch size, warmup share and repetition count; each measured mode
+  gets two warmup passes over the first warmup share of rows, except Python,
+  which has no per-row mode;
 - `thread_count=1` for CatBoost, matching the single-threaded symtree kernel;
 - model load is reported separately and excluded from prediction latency;
 - Python import, process start and model download are outside the timed region;
@@ -147,10 +162,16 @@ checksum. See the adapter README for the native-library build and the
   adapters include model text processing;
 - Python constructs its `Pool` before timing; the compared numbers measure the
   inference APIs, not parsing or end-to-end ingestion;
-- symtree's batch timing includes consuming the outputs for its checksum; the
-  reference batch adapters consume them outside the timer;
+- every participant reduces its outputs into the checksum inside the timed
+  region, in both measured modes;
+- the full TSV schema records every repetition plus min/max and the median for
+  each mode; `python-catboost` has `nan` in its per-row columns;
 - all processes use `taskset -c 2`; the `.toml` records the governor, turbo
   setting and sampled frequency for that run;
+- Rust benchmark binaries are built through `ci/bench/build.sh` (and
+  `ci/bench/reference/ffi/build.sh`) from a fixed staging root with
+  `--remap-path-prefix=<root>=/symtree`, so checkout paths do not change code
+  layout or the binary hash;
 - versions and hardware are recorded with the published numbers.
 
 An implementation that cannot be built on the machine is reported as `-` with
@@ -171,33 +192,28 @@ pair of files:
 
 The run behind the current README is `2026-12-29-i5-7600-2p5ghz.*`: one pinned
 logical CPU, `performance` governor with a 2.5 GHz cap and turbo disabled, a 30-second
-warmup and 299 frequency samples, seven participants across 31 cases. Older runs remain
-in `results/` under their original names.
+warmup and 299 frequency samples, seven participants across 31 cases. It predates the
+uniform checksum boundary, two-pass warmup and raw-repetition columns now emitted by
+the harness. Older runs remain in `results/` under their original names.
 
 Results are artifacts, not gates: the gates check predictions against the
 golden corpus, while latency depends on the machine and is never a contract.
-Re-run all participants on one pinned core and concatenate them:
+Run every participant and validate the combined TSV with one command:
 
 ```bash
-corpus=$(mktemp -d)
-for manifest in "$PWD"/corpus/v{1,2}/*/manifest.toml; do
-    ln -s "$(dirname "$manifest")" "$corpus/"
-done
-taskset -c 2 ./ci/bench/run.sh --corpus "$corpus" \
-    --rows 100000 --reps 5 --format tsv > symtree.tsv
-# compile and run reference/capi_bench.cpp, reference/catboost_bench.py and
-# reference/ffi/*-bench per case from "$corpus", pinned to the same CPU,
-# appending each output to
-# cpp.tsv, python.tsv and ffi.tsv
-{
-    head -n1 symtree.tsv
-    { tail -n+2 symtree.tsv; cat cpp.tsv python.tsv ffi.tsv; } \
-        | LC_ALL=C sort -t $'\t' -k2,2 -k1,1
-} > comparison.tsv
+export CATBOOST_INCLUDE=/path/to/capi  # contains c_api.h
+export CATBOOST_LIB=/path/to/capi      # contains libcatboostmodel.so
+export PYTHON=/path/to/venv/bin/python # catboost==1.2.10, numpy
+PIN_CPU=2 ./ci/bench/compare.sh
 ```
 
-`symtree-bench` prints the header; the C++, Python and FFI adapters print data
-rows only, so the header is written once at the top. The `.toml` next to the TSV
+`compare.sh` builds the Rust benchmark, the C++ adapter and the four FFI
+adapters (the FFI build also reads `LIBCLANG_PATH` and `CPATH` as described in
+`reference/ffi/README.md`), runs all 31 cases from `corpus/v1` and `corpus/v2` with the same
+`--rows`, `--reps` and `--warmup`, writes `comparison.tsv` under
+`CI_BENCH_OUT/run` (default `/tmp/symtree-bench-comparison/run`), and runs
+`ci/bench/validate.py` to check coverage, shapes, repetition statistics and
+every checksum against `expected.tsv`. The `.toml` next to a committed TSV
 records the pinned CPU, governor and frequency samples. Compare absolute times
 across runs only under comparable frequency settings.
 
