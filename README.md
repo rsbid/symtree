@@ -191,94 +191,94 @@ training timestamp, are not rewritten.
 [`ci/bench`](https://github.com/rsbid/symtree/tree/main/ci/bench) measures the core on the checked-in
 corpus and compares it with the native CatBoost C API, Python-CatBoost and four crates.io wrappers
 — `catboost-sys 0.1.6`, `catboost-rs 0.1.8`, `catboost-portable 0.1.2` and `catboost-rust 0.4.0` —
-on the same `.cbm` models and rows. This run measures the **0.3.0** working tree on all 31
-corpus cases, including `MultiLogloss`. Every participant scores raw outputs; probability links
-are outside the measurement. The symtree batch column uses a reusable `Model::batch()` scorer.
-See the [raw TSV](ci/bench/results/2026-12-15-i9-12900h-2p5ghz.tsv),
-[run metadata](ci/bench/results/2026-12-15-i9-12900h-2p5ghz.toml) and
+on the same `.cbm` models and rows. This run measures **0.5.0** on all 31 corpus cases,
+including `MultiLogloss`. Every participant scores raw outputs; probability links are outside
+the measurement. The symtree batch column uses a reusable `Model::batch()` scorer.
+See the [raw TSV](ci/bench/results/2026-12-29-i5-7600-2p5ghz.tsv),
+[run metadata](ci/bench/results/2026-12-29-i5-7600-2p5ghz.toml) and
 [benchmark commands](ci/bench/README.md).
 
 Numbers are median nanoseconds per row, rounded to the nearest integer; lower is better.
 CatBoost 1.2.10, 100,000 rows per repetition, five repetitions, `thread_count = 1`. Model load
-and warmup are excluded. All processes ran on logical CPU 2 of an Intel Core i9-12900H with
-the `performance` governor, turbo disabled and a 2.5 GHz frequency cap. Of 192 samples,
-190 were near 2.5 GHz; the sampling includes idle gaps.
+and warmup are excluded. All processes ran on logical CPU 2 of an Intel Core i5-7600 with
+the `performance` governor, turbo disabled and a 2.5 GHz frequency cap. All 299 samples were
+near 2.5 GHz; the sampling includes idle gaps.
 
 ### Single row
 
 | case | trees | symtree | C++ C API | catboost-sys | catboost-rs | catboost-portable | catboost-rust |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `cat-combo-ctr` | 50 | 2215 | 1773 | 2137 | 2192 | 2189 | 2289 |
-| `cat-ctr` | 40 | 1382 | 1293 | 1659 | 1719 | 1700 | 1824 |
-| `cat-ctr-buckets` | 40 | 1353 | 1444 | 1724 | 1752 | 1726 | 1919 |
-| `cat-ctr-mean` | 40 | 1235 | 1536 | 1537 | 1481 | 1462 | 1593 |
-| `cat-mixed` | 40 | 1112 | 1265 | 1616 | 1618 | 1596 | 1728 |
-| `cat-onehot` | 30 | 560 | 676 | 855 | 945 | 936 | 1136 |
-| `cat-only` | 30 | 1543 | 1348 | 1364 | 1327 | 1308 | 1494 |
-| `cat-regression` | 40 | 1144 | 1690 | 1593 | 1616 | 1607 | 1771 |
-| `float-deep` | 40 | 547 | 717 | 895 | 885 | 884 | 1010 |
-| `float-nan-max` | 25 | 214 | 383 | 549 | 542 | 543 | 663 |
-| `float-nan-min` | 25 | 208 | 375 | 540 | 536 | 528 | 652 |
-| `float-regression` | 30 | 327 | 499 | 675 | 669 | 664 | 779 |
-| `float-shallow` | 20 | 118 | 270 | 429 | 421 | 414 | 531 |
-| `many-trees` | 1000 | 7309 | 7358 | 7555 | 7545 | 7519 | 7641 |
-| `multi-logloss` | 5 | 63 | 212 | 357 | — | — | 456 |
-| `multiclass` | 40 | 358 | 570 | 710 | — | — | 816 |
-| `multiclass-ovr` | 40 | 614 | 554 | 636 | — | — | 738 |
-| `named-features` | 30 | 672 | 1380 | 1795 | — | — | 1901 |
-| `text-bigram-nb` | 70 | 1822 | 2207 | 2809 | — | — | 2662 |
-| `text-bm25` | 50 | 939 | 1257 | 1564 | — | — | 1635 |
-| `text-bow` | 30 | 693 | 1290 | 1609 | — | — | 1685 |
-| `text-letter2-bow` | 40 | 1193 | 1776 | 2139 | — | — | 2187 |
-| `text-letter2-eow-skip` | 40 | 1106 | 1583 | 1961 | — | — | 2028 |
-| `text-letter2-nb` | 70 | 2829 | 3491 | 4031 | — | — | 3929 |
-| `text-letter3-eow-bow` | 40 | 1148 | 1764 | 2125 | — | — | 2165 |
-| `text-lower-bow` | 30 | 944 | 1882 | 2074 | — | — | 2274 |
-| `text-mixed-bow` | 40 | 938 | 1444 | 1913 | — | — | 1924 |
-| `text-only-bow` | 30 | 620 | 1160 | 1471 | — | — | 1568 |
-| `text-word2-eos-insert` | 40 | 845 | 1368 | 1709 | — | — | 1766 |
-| `text-word3-bow` | 40 | 764 | 1219 | 1486 | — | — | 1618 |
-| `text-word5-skip-bow` | 40 | 1010 | 1289 | 1574 | — | — | 1745 |
+| `cat-combo-ctr` | 50 | 4099 | 2511 | 3125 | 3106 | 3093 | 3178 |
+| `cat-ctr` | 40 | 2929 | 1847 | 2344 | 2396 | 2373 | 2485 |
+| `cat-ctr-buckets` | 40 | 2868 | 2167 | 2425 | 2456 | 2444 | 2591 |
+| `cat-ctr-mean` | 40 | 2648 | 2216 | 2157 | 2045 | 2042 | 2215 |
+| `cat-mixed` | 40 | 2523 | 1904 | 2363 | 2310 | 2307 | 2564 |
+| `cat-onehot` | 30 | 1116 | 1122 | 1340 | 1430 | 1438 | 1647 |
+| `cat-only` | 30 | 2716 | 1970 | 1950 | 1850 | 1842 | 2055 |
+| `cat-regression` | 40 | 2415 | 2378 | 2217 | 2252 | 2233 | 2401 |
+| `float-deep` | 40 | 856 | 1119 | 1363 | 1359 | 1360 | 1475 |
+| `float-nan-max` | 25 | 386 | 626 | 853 | 840 | 841 | 975 |
+| `float-nan-min` | 25 | 377 | 610 | 841 | 813 | 816 | 956 |
+| `float-regression` | 30 | 536 | 809 | 1058 | 1045 | 1036 | 1187 |
+| `float-shallow` | 20 | 219 | 411 | 649 | 634 | 616 | 752 |
+| `many-trees` | 1000 | 14036 | 13499 | 13752 | 13873 | 13765 | 13995 |
+| `multi-logloss` | 5 | 120 | 305 | 562 | — | — | 649 |
+| `multiclass` | 40 | 722 | 773 | 1018 | — | — | 1134 |
+| `multiclass-ovr` | 40 | 1375 | 830 | 955 | — | — | 1059 |
+| `named-features` | 30 | 1458 | 2015 | 2623 | — | — | 2659 |
+| `text-bigram-nb` | 70 | 3928 | 3254 | 3990 | — | — | 3806 |
+| `text-bm25` | 50 | 1955 | 1815 | 2248 | — | — | 2209 |
+| `text-bow` | 30 | 1403 | 1868 | 2220 | — | — | 2330 |
+| `text-letter2-bow` | 40 | 2554 | 2544 | 3071 | — | — | 3101 |
+| `text-letter2-eow-skip` | 40 | 2100 | 2303 | 2783 | — | — | 3056 |
+| `text-letter2-nb` | 70 | 5219 | 5375 | 5924 | — | — | 5938 |
+| `text-letter3-eow-bow` | 40 | 2439 | 2586 | 3001 | — | — | 3089 |
+| `text-lower-bow` | 30 | 1626 | 2717 | 2987 | — | — | 3012 |
+| `text-mixed-bow` | 40 | 2083 | 2136 | 2737 | — | — | 2674 |
+| `text-only-bow` | 30 | 1044 | 1707 | 2047 | — | — | 2157 |
+| `text-word2-eos-insert` | 40 | 1824 | 2039 | 2396 | — | — | 2493 |
+| `text-word3-bow` | 40 | 1574 | 1787 | 2108 | — | — | 2229 |
+| `text-word5-skip-bow` | 40 | 2277 | 1881 | 2181 | — | — | 2417 |
 
 ### Batch
 
 | case | trees | symtree | C++ C API | Python | catboost-sys | catboost-rs | catboost-portable | catboost-rust |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `cat-combo-ctr` | 50 | 533 | 175 | 114 | 169 | 224 | 223 | 171 |
-| `cat-ctr` | 40 | 341 | 144 | 84 | 138 | 189 | 185 | 135 |
-| `cat-ctr-buckets` | 40 | 405 | 162 | 108 | 159 | 215 | 212 | 158 |
-| `cat-ctr-mean` | 40 | 362 | 151 | 82 | 127 | 172 | 170 | 125 |
-| `cat-mixed` | 40 | 357 | 146 | 87 | 143 | 194 | 192 | 142 |
-| `cat-onehot` | 30 | 206 | 115 | 59 | 109 | 166 | 163 | 109 |
-| `cat-only` | 30 | 176 | 92 | 46 | 100 | 140 | 141 | 108 |
-| `cat-regression` | 40 | 448 | 122 | 90 | 140 | 181 | 179 | 135 |
-| `float-deep` | 40 | 540 | 60 | 324 | 118 | 109 | 109 | 144 |
-| `float-nan-max` | 25 | 211 | 27 | 98 | 72 | 75 | 74 | 111 |
-| `float-nan-min` | 25 | 204 | 26 | 92 | 82 | 74 | 74 | 113 |
-| `float-regression` | 30 | 324 | 38 | 115 | 96 | 85 | 86 | 119 |
-| `float-shallow` | 20 | 114 | 16 | 48 | 70 | 39 | 39 | 103 |
-| `many-trees` | 1000 | 2810 | 694 | 766 | 753 | 735 | 741 | 777 |
-| `multi-logloss` | 5 | 46 | 13 | 36 | 68 | — | — | 103 |
-| `multiclass` | 40 | 341 | 103 | 152 | 158 | — | — | 197 |
-| `multiclass-ovr` | 40 | 292 | 119 | 107 | 185 | — | — | 200 |
-| `named-features` | 30 | 458 | 441 | 318 | 488 | — | — | 475 |
-| `text-bigram-nb` | 70 | 996 | 992 | 929 | 1037 | — | — | 1047 |
-| `text-bm25` | 50 | 527 | 431 | 324 | 473 | — | — | 467 |
-| `text-bow` | 30 | 458 | 424 | 320 | 461 | — | — | 443 |
-| `text-letter2-bow` | 40 | 878 | 863 | 714 | 893 | — | — | 917 |
-| `text-letter2-eow-skip` | 40 | 758 | 690 | 565 | 733 | — | — | 758 |
-| `text-letter2-nb` | 70 | 1959 | 2084 | 1934 | 2134 | — | — | 2125 |
-| `text-letter3-eow-bow` | 40 | 830 | 781 | 656 | 829 | — | — | 820 |
-| `text-lower-bow` | 30 | 712 | 976 | 706 | 1013 | — | — | 1007 |
-| `text-mixed-bow` | 40 | 508 | 462 | 327 | 514 | — | — | 491 |
-| `text-only-bow` | 30 | 296 | 348 | 266 | 391 | — | — | 394 |
-| `text-word2-eos-insert` | 40 | 536 | 432 | 348 | 476 | — | — | 466 |
-| `text-word3-bow` | 40 | 428 | 339 | 264 | 384 | — | — | 375 |
-| `text-word5-skip-bow` | 40 | 688 | 514 | 442 | 553 | — | — | 615 |
+| `cat-combo-ctr` | 50 | 843 | 272 | 170 | 256 | 356 | 356 | 255 |
+| `cat-ctr` | 40 | 547 | 228 | 130 | 211 | 310 | 311 | 208 |
+| `cat-ctr-buckets` | 40 | 635 | 265 | 173 | 254 | 353 | 352 | 246 |
+| `cat-ctr-mean` | 40 | 606 | 184 | 126 | 202 | 276 | 274 | 190 |
+| `cat-mixed` | 40 | 574 | 232 | 136 | 218 | 317 | 315 | 216 |
+| `cat-onehot` | 30 | 335 | 198 | 98 | 177 | 279 | 279 | 172 |
+| `cat-only` | 30 | 284 | 151 | 72 | 160 | 222 | 220 | 163 |
+| `cat-regression` | 40 | 709 | 197 | 140 | 212 | 287 | 286 | 202 |
+| `float-deep` | 40 | 849 | 90 | 529 | 159 | 177 | 175 | 210 |
+| `float-nan-max` | 25 | 380 | 43 | 212 | 131 | 122 | 122 | 157 |
+| `float-nan-min` | 25 | 369 | 40 | 206 | 130 | 112 | 121 | 153 |
+| `float-regression` | 30 | 528 | 59 | 236 | 148 | 139 | 130 | 191 |
+| `float-shallow` | 20 | 213 | 25 | 71 | 114 | 66 | 66 | 157 |
+| `many-trees` | 1000 | 5037 | 1066 | 1236 | 1124 | 1146 | 1129 | 1186 |
+| `multi-logloss` | 5 | 96 | 19 | 52 | 108 | — | — | 155 |
+| `multiclass` | 40 | 692 | 197 | 241 | 287 | — | — | 308 |
+| `multiclass-ovr` | 40 | 530 | 186 | 150 | 288 | — | — | 319 |
+| `named-features` | 30 | 744 | 689 | 476 | 781 | — | — | 749 |
+| `text-bigram-nb` | 70 | 1601 | 1542 | 1353 | 1634 | — | — | 1610 |
+| `text-bm25` | 50 | 850 | 647 | 507 | 735 | — | — | 715 |
+| `text-bow` | 30 | 740 | 630 | 480 | 698 | — | — | 688 |
+| `text-letter2-bow` | 40 | 1344 | 1260 | 1068 | 1344 | — | — | 1356 |
+| `text-letter2-eow-skip` | 40 | 1190 | 1037 | 842 | 1110 | — | — | 1094 |
+| `text-letter2-nb` | 70 | 2912 | 3179 | 2913 | 3269 | — | — | 3279 |
+| `text-letter3-eow-bow` | 40 | 1296 | 1193 | 1009 | 1272 | — | — | 1256 |
+| `text-lower-bow` | 30 | 987 | 1729 | 1134 | 1658 | — | — | 1649 |
+| `text-mixed-bow` | 40 | 857 | 724 | 507 | 822 | — | — | 772 |
+| `text-only-bow` | 30 | 511 | 544 | 405 | 625 | — | — | 621 |
+| `text-word2-eos-insert` | 40 | 846 | 669 | 541 | 756 | — | — | 746 |
+| `text-word3-bow` | 40 | 680 | 526 | 405 | 613 | — | — | 596 |
+| `text-word5-skip-bow` | 40 | 1237 | 801 | 668 | 891 | — | — | 864 |
 
-In this run, symtree's median was lower than the C API's in 27 of 31 single-row cases and
+In this run, symtree's median was lower than the C API's in 18 of 31 single-row cases and
 3 of 31 batch cases. Compared with looping over symtree's single-row API in the same run,
-its reusable batch scorer was 2.6–8.8× faster on the eight `cat-*` cases and 2.6× faster on
+its reusable batch scorer was 3.3–9.6× faster on the eight `cat-*` cases and 2.8× faster on
 `many-trees`.
 
 The adapters measure different input APIs. symtree hashes categories before timing; the

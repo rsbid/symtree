@@ -169,9 +169,10 @@ pair of files:
   toolchain versions, participants and the checksum check used to confirm that
   every implementation scored the same rows.
 
-The run behind the current README is `2026-12-15-i9-12900h-2p5ghz.*`: one pinned
-logical CPU, 2.5 GHz cap, turbo disabled, seven participants across 31 cases.
-Older runs remain in `results/` under their original names.
+The run behind the current README is `2026-12-29-i5-7600-2p5ghz.*`: one pinned
+logical CPU, `performance` governor with a 2.5 GHz cap and turbo disabled, a 30-second
+warmup and 299 frequency samples, seven participants across 31 cases. Older runs remain
+in `results/` under their original names.
 
 Results are artifacts, not gates: the gates check predictions against the
 golden corpus, while latency depends on the machine and is never a contract.
