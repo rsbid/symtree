@@ -78,12 +78,13 @@ silently changes the row cycle and the checksum.
   work cannot be optimized away and every participant pays the same output
   consumption cost.
 
-`speedup = per_row / batch`. A float-only model whose kernel fits the stack
-buffer and whose leaves stay in cache keeps the same per-row kernel, so its
-speedup stays near 1.0. A categorical, text or large-leaf model batches the
-row-only work once per row (binarization, CTR projections and lookups) and then
-scores rows in blocks with the tree loop outside, so a tree's leaf block is read
-once per block; its speedup is visibly above 1.0.
+`speedup = per_row / batch`. A float-only model whose trees fit the compact
+float batch kernel (depth up to 8 and at most 255 borders per feature) builds a
+byte-binned plan and scores rows in blocks, so its speedup is visibly above
+1.0. A categorical or text model batches the row-only work once per row
+(binarization, CTR projections and lookups) and scores rows in blocks with the
+tree loop outside. A float model outside the compact bounds keeps the per-row
+kernel when its leaves stay in cache, so that path's speedup stays near 1.0.
 
 ## Comparing with CatBoost and FFI
 
@@ -190,9 +191,9 @@ pair of files:
   toolchain versions, participants and the checksum check used to confirm that
   every implementation scored the same rows.
 
-The run behind the current README is `2026-12-29-i5-7600-2p5ghz.*`: one pinned
+The run behind the current README is `2026-12-29-i5-7600-2p5ghz-2.*`: one pinned
 logical CPU, `performance` governor with a 2.5 GHz cap and turbo disabled, a 30-second
-warmup and 294 frequency samples, seven participants across 31 cases. It uses the uniform
+warmup and 282 frequency samples, seven participants across 31 cases. It uses the uniform
 checksum boundary, two-pass warmup and raw-repetition columns emitted by the harness.
 Older runs remain in `results/` under their original names.
 
