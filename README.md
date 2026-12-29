@@ -28,7 +28,7 @@ JSON, so text cases are `.cbm`-only.
 | Item | Status |
 |---|---|
 | CatBoost `.cbm` container (`CBM1`) | yes |
-| CatBoost JSON export (`export-model --format json`) | yes |
+| CatBoost JSON export (`save_model(..., format="json")`) | yes |
 | Float features, `NaN` via `nan_mode` | yes |
 | Categorical features (one-hot) | yes |
 | CTR features, including combinations and float splits | yes |
@@ -36,6 +36,7 @@ JSON, so text cases are `.cbm`-only.
 | `RMSE`, `MAE`, `Quantile`, `MAPE` | yes |
 | `MultiClass`, `MultiClassOneVsAll`, `MultiLogloss` | yes, through the vector methods |
 | Text features (`ByDelimiter`; `Word` order 1–5, `Letter` n-grams; `BoW`, `NaiveBayes`, `BM25`) | yes, from `.cbm` only |
+| Non-symmetric trees | rejected with a typed error |
 | Embedding features | rejected with a typed error |
 | Training, conversion, serving | out of scope |
 
@@ -45,6 +46,11 @@ version 1 the reference uses, so a projection lookup lands on the same bucket.
 
 An unsupported model is rejected at load with a typed error. It is never scored "as well as
 possible": a wrong number is worse than a clear refusal.
+
+The long-term goal is inference for every CatBoost model variant — `.cbm` and JSON where CatBoost
+supports them, float/categorical/one-hot/CTR/text/embedding features, every loss, CTR type and text
+calcer, and both symmetric and non-symmetric trees — with no C++, FFI, unsafe or dependencies. The
+current rejections are explicit boundaries of the implementation, not a change of direction.
 
 ## Supported CatBoost versions
 

@@ -82,10 +82,15 @@ methods use the same plan from 64 rows.
 - the `sym` command line: `predict`, `inspect`, `hash` and `bench` (`cargo install --path
   crates/symtree-cli`).
 
-Not yet: multiclass models that need output positions inserted or reordered; embedding features;
-text models that need `BySense`, lemmatization or a BPE dictionary. These are rejected with a typed
-error at load. CatBoost writes
-text models only to `.cbm`, so there is no JSON cross-check for them.
+Not yet: non-symmetric trees; multiclass models that need output positions inserted or reordered;
+embedding features; text models that need `BySense`, lemmatization or a BPE dictionary. These are
+rejected with a typed error at load. CatBoost writes text models only to `.cbm`, so there is no JSON
+cross-check for them.
+
+Long-term goal: inference for every CatBoost model variant — `.cbm` and JSON where CatBoost supports
+them, float/categorical/one-hot/CTR/text/embedding features, every loss, CTR type, text calcer and
+CatBoost version, and both symmetric and non-symmetric trees — without C++, FFI, unsafe or
+dependencies. Current rejections are explicit implementation boundaries, not a change of direction.
 
 ## Docs
 

@@ -28,11 +28,12 @@ fn main() -> Result<(), symtree::Error> {
   `index_of("col")`) and flat indices by kind (`float_features`, `categorical_features`,
   `text_features`). Names are optional: CatBoost stores them only when training data had named
   columns, so an empty `feature_id` is `None`.
-- Both the canonical `.cbm` container and the JSON export (`catboost export-model --format json`)
-  are read into the same model. Float, categorical (one-hot and CTR) features are supported; text
-  features are read from `.cbm` with a `ByDelimiter` tokenizer, `Word` dictionaries up to order 5,
-  `Letter` n-gram dictionaries and the `BoW`, `NaiveBayes` or `BM25` calcers. CatBoost cannot export
-  a text model to JSON. Embedding features are rejected with a typed error.
+- Both the canonical `.cbm` container and the JSON export (`save_model(..., format="json")` in
+  Python-CatBoost) are read into the same model. Float, categorical (one-hot and CTR) features are
+  supported; text features are read from `.cbm` with a `ByDelimiter` tokenizer, `Word` dictionaries
+  up to order 5, `Letter` n-gram dictionaries and the `BoW`, `NaiveBayes` or `BM25` calcers.
+  CatBoost cannot export a text model to JSON. Non-symmetric trees and embedding features are
+  rejected with a typed error.
 - A model that cannot be scored correctly is rejected at load with a typed error. Do not catch it
   and fall back to another runtime: a wrong number is worse than a clear failure.
 - Do not `unwrap()` the loader in a service; propagate `symtree::Error` and log the variant.
@@ -61,7 +62,10 @@ fn main() -> Result<(), symtree::Error> {
 
 - Training a model → CatBoost itself.
 - A generic multi-framework runtime → `tract` / `ort`.
-- Embedding features, or text processing outside `ByDelimiter` + `Word` order 1 to 5 or
-  `Letter` n-grams + `BoW`/`NaiveBayes`/`BM25` → `symtree` rejects the model with
-  `UnsupportedError::TextProcessing`; there is no silent fallback.
+- Non-symmetric trees → rejected at load: `.cbm` returns `UnsupportedError::TreeType`; JSON without
+  `oblivious_trees` returns `FormatError::MissingField`.
+- Embedding features → rejected at load with `UnsupportedError::FeatureType`.
+- Text processing outside `ByDelimiter` + `Word` order 1 to 5 or `Letter` n-grams +
+  `BoW`/`NaiveBayes`/`BM25` → rejected at load with `UnsupportedError::TextProcessing`; there is
+  no silent fallback.
 - A model server → this is a library.
