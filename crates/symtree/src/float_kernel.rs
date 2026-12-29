@@ -15,7 +15,8 @@
 use crate::error::{Error, FormatError, ShapeError};
 use crate::limits::MAX_DEPTH;
 use crate::model::{FeatureMap, Leaves, Split, TreeLayout};
-use crate::types::{FeatureKind, NanMode, narrow_to_f32};
+use crate::row::Row;
+use crate::types::{FeatureIndex, FeatureKind, NanMode, narrow_to_f32};
 
 /// Used float features a single-row call may binarize without allocating.
 ///
@@ -65,18 +66,15 @@ struct Builder<'features> {
 }
 
 impl<'features> Builder<'features> {
-    fn new(features: &'features FeatureMap) -> Option<Self> {
+    fn new(features: &'features FeatureMap) -> Self {
         let kinds = features.kinds();
-        if !kinds.iter().all(|kind| matches!(kind, FeatureKind::Float(_))) {
-            return None;
-        }
-        Some(Self {
+        Self {
             kinds,
             flat_to_slot: vec![None; kinds.len()],
             slots: Vec::new(),
             borders: Vec::new(),
             nan_modes: Vec::new(),
-        })
+        }
     }
 
     fn add(&mut self, split: Split) -> Option<()> {
@@ -151,10 +149,12 @@ impl<'features> Builder<'features> {
 }
 
 impl FloatKernel {
-    /// Builds the kernel when every feature is a float and every split is a
-    /// float split. Any other model keeps the generic kernel.
+    /// Builds the kernel when every split is a float split and every used float
+    /// feature matches its split's `NanMode`. Other features may be present in
+    /// the map as long as no split references them; any other model keeps the
+    /// generic kernel.
     pub(crate) fn new(trees: &[TreeLayout], features: &FeatureMap) -> Option<Self> {
-        let mut builder = Builder::new(features)?;
+        let mut builder = Builder::new(features);
         for tree in trees {
             for split in tree.splits() {
                 builder.add(*split)?;
@@ -175,11 +175,16 @@ impl FloatKernel {
         leaves: Leaves<'_>,
         bins: &mut [u32],
     ) -> Result<f64, Error> {
+        self.fill_bins(values, bins)?;
+        self.sum_bins(bins, leaves)
+    }
+
+    /// Select a leaf in every tree from bins that [`Self::fill_bins`] or
+    /// [`Self::fill_bins_features`] has filled, and sum the tree leaves.
+    pub(crate) fn sum_bins(&self, bins: &[u32], leaves: Leaves<'_>) -> Result<f64, Error> {
         if self.trees.len() != leaves.tree_count() {
             return Err(FormatError::TreeShape.into());
         }
-        self.fill_bins(values, bins)?;
-
         let mut raw = 0.0_f64;
         for (tree_index, fast) in self.trees.iter().enumerate() {
             let tree_leaves = leaves.tree(tree_index).ok_or(FormatError::TreeShape)?;
@@ -203,10 +208,54 @@ impl FloatKernel {
             return Err(FormatError::TreeShape.into());
         }
         let dimension = output.len();
-        if dimension == 0 {
+        match dimension {
+            0 => Err(FormatError::TreeShape.into()),
+            2 => self.sum_vector_fixed::<2>(bins, leaves, output),
+            3 => self.sum_vector_fixed::<3>(bins, leaves, output),
+            4 => self.sum_vector_fixed::<4>(bins, leaves, output),
+            _ => self.sum_vector_dynamic(bins, leaves, output),
+        }
+    }
+
+    /// Keep the per-class sums in fixed-size locals for the common small
+    /// dimensions, so each tree only adds its leaf block and never reloads or
+    /// stores the accumulators through a slice.
+    fn sum_vector_fixed<const N: usize>(
+        &self,
+        bins: &[u32],
+        leaves: Leaves<'_>,
+        output: &mut [f64],
+    ) -> Result<(), Error> {
+        if output.len() != N {
             return Err(FormatError::TreeShape.into());
         }
+        let mut sums = [0.0_f64; N];
+        for (sum, value) in sums.iter_mut().zip(output.iter()) {
+            *sum = *value;
+        }
+        for (tree_index, fast) in self.trees.iter().enumerate() {
+            let tree_leaves = leaves.tree(tree_index).ok_or(FormatError::TreeShape)?;
+            let index = leaf_index_of(fast, bins)?;
+            let start = index.checked_mul(N).ok_or(FormatError::TreeShape)?;
+            let end = start.checked_add(N).ok_or(FormatError::TreeShape)?;
+            let block = tree_leaves.get(start..end).ok_or(FormatError::TreeShape)?;
+            for (sum, value) in sums.iter_mut().zip(block) {
+                *sum += *value;
+            }
+        }
+        for (slot, sum) in output.iter_mut().zip(sums) {
+            *slot = sum;
+        }
+        Ok(())
+    }
 
+    fn sum_vector_dynamic(
+        &self,
+        bins: &[u32],
+        leaves: Leaves<'_>,
+        output: &mut [f64],
+    ) -> Result<(), Error> {
+        let dimension = output.len();
         for (tree_index, fast) in self.trees.iter().enumerate() {
             let tree_leaves = leaves.tree(tree_index).ok_or(FormatError::TreeShape)?;
             let index = leaf_index_of(fast, bins)?;
@@ -224,17 +273,33 @@ impl FloatKernel {
         for (slot, flat) in self.slots.iter().enumerate() {
             let value =
                 values.get(*flat).copied().ok_or(ShapeError::FeatureType { index: *flat })?;
-            let nan_mode = *self.nan_modes.get(slot).ok_or(FormatError::TreeShape)?;
-            let borders = self.borders.get(slot).ok_or(FormatError::TreeShape)?;
-            let bin = if value.is_nan() {
-                nan_bin(nan_mode, borders.len())?
-            } else {
-                let narrowed = narrow_to_f32(value);
-                let below = borders.partition_point(|border| *border < narrowed);
-                u32::try_from(below).map_err(|_error| FormatError::LimitExceeded)?
-            };
-            *bins.get_mut(slot).ok_or(FormatError::TreeShape)? = bin;
+            self.fill_slot(slot, value, bins)?;
         }
+        Ok(())
+    }
+
+    /// Binarize the float features a mixed row uses, reading them through the
+    /// typed row interface.
+    pub(crate) fn fill_bins_features(&self, row: &impl Row, bins: &mut [u32]) -> Result<(), Error> {
+        for (slot, flat) in self.slots.iter().enumerate() {
+            let feature = FeatureIndex::new(*flat)?;
+            let value = row.float(feature)?;
+            self.fill_slot(slot, value, bins)?;
+        }
+        Ok(())
+    }
+
+    fn fill_slot(&self, slot: usize, value: f64, bins: &mut [u32]) -> Result<(), Error> {
+        let nan_mode = *self.nan_modes.get(slot).ok_or(FormatError::TreeShape)?;
+        let borders = self.borders.get(slot).ok_or(FormatError::TreeShape)?;
+        let bin = if value.is_nan() {
+            nan_bin(nan_mode, borders.len())?
+        } else {
+            let narrowed = narrow_to_f32(value);
+            let below = borders.partition_point(|border| *border < narrowed);
+            u32::try_from(below).map_err(|_error| FormatError::LimitExceeded)?
+        };
+        *bins.get_mut(slot).ok_or(FormatError::TreeShape)? = bin;
         Ok(())
     }
 }
@@ -317,10 +382,13 @@ mod tests {
     }
 
     #[test]
-    fn the_kernel_is_only_built_for_float_models() {
+    fn the_kernel_is_built_when_every_split_is_float() {
         let float_model =
             Model::from_path(format!("{FIXTURE_DIR}/float-deep/model.cbm")).expect("float model");
         assert!(float_model.float_kernel.is_some());
+        let mixed_model = Model::from_path(format!("{FIXTURE_DIR}/multiclass-ovr/model.cbm"))
+            .expect("mixed feature map with float splits");
+        assert!(mixed_model.float_kernel.is_some());
         let cat_model =
             Model::from_path(format!("{FIXTURE_DIR}/cat-ctr/model.cbm")).expect("cat model");
         assert!(cat_model.float_kernel.is_none());

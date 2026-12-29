@@ -6,8 +6,9 @@
 use std::path::Path;
 
 use crate::cbm;
-use crate::ctr::{CtrFeature, CtrTable};
+use crate::ctr::{CtrFeature, CtrKernel, CtrTable};
 use crate::error::{Error, FormatError, UnsupportedError};
+use crate::feature_kernel::FeatureKernel;
 use crate::float_kernel::FloatKernel;
 use crate::json;
 use crate::limits::{MAX_APPROX_DIMENSION, MAX_DEPTH, MAX_FILE_BYTES};
@@ -27,6 +28,8 @@ pub struct Model {
     dimension: usize,
     ctr_features: Vec<CtrFeature>,
     ctr_tables: Vec<CtrTable>,
+    pub(crate) ctr_kernel: Option<Box<CtrKernel>>,
+    pub(crate) feature_kernel: Option<Box<FeatureKernel>>,
     pub(crate) estimated: Vec<usize>,
     pub(crate) text: Option<TextModel>,
     pub(crate) float_kernel: Option<FloatKernel>,
@@ -165,6 +168,13 @@ impl Model {
             trees.push(TreeLayout::new(splits));
         }
         let float_kernel = FloatKernel::new(&trees, &parts.features);
+        let ctr_kernel = CtrKernel::new(&trees, &parts.ctr_features)?.map(Box::new);
+        let feature_kernel = if float_kernel.is_none() {
+            FeatureKernel::new(&trees, &parts.features, &parts.estimated, ctr_kernel.as_deref())?
+                .map(Box::new)
+        } else {
+            None
+        };
         Ok(Self {
             trees,
             leaf_values,
@@ -175,6 +185,8 @@ impl Model {
             dimension,
             ctr_features: parts.ctr_features,
             ctr_tables: parts.ctr_tables,
+            ctr_kernel,
+            feature_kernel,
             estimated: parts.estimated,
             text: parts.text,
             float_kernel,
@@ -198,6 +210,11 @@ impl Model {
 
     pub(crate) fn ctr_feature(&self, index: usize) -> Result<&CtrFeature, FormatError> {
         self.ctr_features.get(index).ok_or(FormatError::TreeShape)
+    }
+
+    #[must_use]
+    pub(crate) fn ctr_features(&self) -> &[CtrFeature] {
+        &self.ctr_features
     }
 
     pub(crate) fn ctr_table(&self, index: usize) -> Result<&CtrTable, FormatError> {

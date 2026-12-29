@@ -11,10 +11,247 @@
 //! and a table value is `(count + prior) / (total + prior_denom)`, scaled and
 //! shifted.
 
-use crate::error::{FormatError, ShapeError, UnsupportedError};
+use crate::error::{Error, FormatError, ShapeError, UnsupportedError};
 use crate::hash::{combine, sign_extend};
+use crate::model::{Model, Split, TreeLayout};
 use crate::row::Row;
 use crate::types::{Border, FeatureIndex, NanMode, narrow_to_f32};
+
+/// Used CTR features a single-row call precomputes without allocating.
+///
+/// A larger model keeps the per-split evaluation, which repeats a lookup for
+/// every tree that shares the feature instead of allocating a row scratch.
+pub(crate) const STACK_CTR: usize = 12;
+
+/// One CTR feature a tree actually uses, with the slot of its table.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UsedCtr {
+    /// Index into the model's CTR feature array.
+    pub(crate) feature: usize,
+    /// Index into the grouped table array.
+    pub(crate) table: usize,
+}
+
+/// One projection slot per distinct projection, one table slot per table.
+pub(crate) struct CtrGroups {
+    /// A representative feature index for each distinct projection.
+    pub(crate) projections: Vec<usize>,
+    /// `(model table index, projection slot)` for each distinct table.
+    pub(crate) tables: Vec<(usize, usize)>,
+    /// Every used CTR feature with its table slot.
+    pub(crate) used: Vec<UsedCtr>,
+}
+
+/// A sortable identity of a projection; equal keys hash identically.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ProjectionKey {
+    cats: Vec<usize>,
+    floats: Vec<(usize, u32)>,
+    one_hots: Vec<(usize, u32)>,
+}
+
+fn projection_key(projection: &Projection) -> ProjectionKey {
+    ProjectionKey {
+        cats: projection.cats.iter().map(|feature| feature.get()).collect(),
+        floats: projection
+            .floats
+            .iter()
+            .map(|split| (split.feature.get(), split.border.get().to_bits()))
+            .collect(),
+        one_hots: projection
+            .one_hots
+            .iter()
+            .map(|split| (split.feature.get(), split.value))
+            .collect(),
+    }
+}
+
+/// Group the distinct projections and tables used by `used_features`.
+///
+/// The input is expected sorted and deduplicated, as produced when scanning
+/// the tree splits in model order.
+pub(crate) fn group_ctr(
+    features: &[CtrFeature],
+    used_features: &[usize],
+) -> Result<CtrGroups, Error> {
+    let mut entries = Vec::with_capacity(used_features.len());
+    for (position, feature) in used_features.iter().enumerate() {
+        let projection = &features.get(*feature).ok_or(FormatError::TreeShape)?.projection;
+        entries.push((projection_key(projection), position));
+    }
+    entries.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
+    let mut projections = Vec::new();
+    let mut projection_of = vec![usize::MAX; used_features.len()];
+    let mut previous: Option<&ProjectionKey> = None;
+    for (key, position) in &entries {
+        if previous != Some(key) {
+            projections.push(*used_features.get(*position).ok_or(FormatError::TreeShape)?);
+            previous = Some(key);
+        }
+        let slot = projections.len().saturating_sub(1);
+        *projection_of.get_mut(*position).ok_or(FormatError::TreeShape)? = slot;
+    }
+    let mut table_entries = Vec::with_capacity(used_features.len());
+    for (position, feature) in used_features.iter().enumerate() {
+        let table = features.get(*feature).ok_or(FormatError::TreeShape)?.table;
+        let projection = *projection_of.get(position).ok_or(FormatError::TreeShape)?;
+        table_entries.push((table, projection, position));
+    }
+    table_entries.sort_unstable();
+    let mut tables: Vec<(usize, usize)> = Vec::new();
+    let mut table_of = vec![usize::MAX; used_features.len()];
+    for (table, projection, position) in table_entries {
+        let slot = match tables.last() {
+            Some((known, known_projection)) if *known == table => {
+                if *known_projection != projection {
+                    return Err(FormatError::TreeShape.into());
+                }
+                tables.len().saturating_sub(1)
+            }
+            _ => {
+                tables.push((table, projection));
+                tables.len().saturating_sub(1)
+            }
+        };
+        *table_of.get_mut(position).ok_or(FormatError::TreeShape)? = slot;
+    }
+    let mut used = Vec::with_capacity(used_features.len());
+    for (position, feature) in used_features.iter().enumerate() {
+        used.push(UsedCtr {
+            feature: *feature,
+            table: *table_of.get(position).ok_or(FormatError::TreeShape)?,
+        });
+    }
+    Ok(CtrGroups { projections, tables, used })
+}
+
+/// The used CTR feature indices in ascending order.
+pub(crate) fn used_ctr_features(trees: &[TreeLayout]) -> Result<Vec<usize>, Error> {
+    let mut used = Vec::new();
+    for tree in trees {
+        for split in tree.splits() {
+            if let Split::Ctr { feature, .. } = *split {
+                used.push(usize::try_from(feature).map_err(|_error| FormatError::TreeShape)?);
+            }
+        }
+    }
+    used.sort_unstable();
+    used.dedup();
+    Ok(used)
+}
+
+/// A single-row CTR cache: the projections and tables a model uses, grouped
+/// once at load so every row hashes each projection and looks up each table
+/// once instead of redoing the work for every tree split.
+#[derive(Debug, Clone)]
+pub(crate) struct CtrKernel {
+    projections: Vec<usize>,
+    tables: Vec<(usize, usize)>,
+    used: Vec<UsedCtr>,
+    slot_of_feature: Vec<usize>,
+}
+
+/// The row-local arrays of one CTR precomputation.
+#[derive(Debug)]
+pub(crate) struct CtrScratch {
+    projection_hashes: [u64; STACK_CTR],
+    buckets: [u32; STACK_CTR],
+    values: [f32; STACK_CTR],
+}
+
+impl Default for CtrScratch {
+    fn default() -> Self {
+        Self {
+            projection_hashes: [0_u64; STACK_CTR],
+            buckets: [u32::MAX; STACK_CTR],
+            values: [0.0_f32; STACK_CTR],
+        }
+    }
+}
+
+impl CtrScratch {
+    /// The precomputed value of one used CTR slot.
+    pub(crate) fn value(&self, slot: usize) -> Option<f32> {
+        self.values.get(slot).copied()
+    }
+}
+
+impl CtrKernel {
+    /// Build the row plan when the model uses few enough CTR features to fit
+    /// the stack scratch. Large models return `None` and keep the generic path.
+    pub(crate) fn new(
+        trees: &[TreeLayout],
+        features: &[CtrFeature],
+    ) -> Result<Option<Self>, Error> {
+        let used_features = used_ctr_features(trees)?;
+        if used_features.is_empty() || used_features.len() > STACK_CTR {
+            return Ok(None);
+        }
+        let groups = group_ctr(features, &used_features)?;
+        if groups.projections.len() > STACK_CTR || groups.tables.len() > STACK_CTR {
+            return Ok(None);
+        }
+        let mut slot_of_feature = vec![usize::MAX; features.len()];
+        for (slot, used) in groups.used.iter().enumerate() {
+            let owner = slot_of_feature.get_mut(used.feature).ok_or(FormatError::TreeShape)?;
+            *owner = slot;
+        }
+        Ok(Some(Self {
+            projections: groups.projections,
+            tables: groups.tables,
+            used: groups.used,
+            slot_of_feature,
+        }))
+    }
+
+    /// Precompute every used CTR value for one row.
+    pub(crate) fn prepare(
+        &self,
+        model: &Model,
+        row: &impl Row,
+        scratch: &mut CtrScratch,
+    ) -> Result<(), Error> {
+        for (slot, feature) in self.projections.iter().enumerate() {
+            let projection = &model.ctr_feature(*feature)?.projection;
+            let hash = projection.hash(row)?;
+            *scratch.projection_hashes.get_mut(slot).ok_or(FormatError::TreeShape)? = hash;
+        }
+        for (slot, (table_index, projection)) in self.tables.iter().enumerate() {
+            let hash = *scratch.projection_hashes.get(*projection).ok_or(FormatError::TreeShape)?;
+            let bucket = match model.ctr_table(*table_index)?.lookup(hash) {
+                Some(index) => u32::try_from(index).map_err(|_error| FormatError::LimitExceeded)?,
+                None => u32::MAX,
+            };
+            *scratch.buckets.get_mut(slot).ok_or(FormatError::TreeShape)? = bucket;
+        }
+        for (slot, used) in self.used.iter().enumerate() {
+            let feature = model.ctr_feature(used.feature)?;
+            let raw = *scratch.buckets.get(used.table).ok_or(FormatError::TreeShape)?;
+            let bucket = match raw {
+                u32::MAX => None,
+                value => Some(usize::try_from(value).map_err(|_error| FormatError::LimitExceeded)?),
+            };
+            let value = model.ctr_table(feature.table)?.value(feature, bucket);
+            *scratch.values.get_mut(slot).ok_or(FormatError::TreeShape)? = value;
+        }
+        Ok(())
+    }
+
+    /// The precomputed value of a used CTR feature, if it has a slot.
+    pub(crate) fn value(&self, feature: usize, scratch: &CtrScratch) -> Option<f32> {
+        let slot = *self.slot_of_feature.get(feature)?;
+        if slot == usize::MAX {
+            return None;
+        }
+        scratch.values.get(slot).copied()
+    }
+
+    /// The used-slot index of a CTR feature, if it has one that fits `u8`.
+    pub(crate) fn slot(&self, feature: usize) -> Option<u8> {
+        let slot = *self.slot_of_feature.get(feature)?;
+        (slot != usize::MAX).then(|| u8::try_from(slot).ok()).flatten()
+    }
+}
 
 /// How a CTR table turns counts into a feature value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -328,9 +565,9 @@ impl CtrTable {
         };
         let Some(bucket) = bucket else {
             return if feature.ctr_type.is_counter() {
-                calc(0.0, count_to_f32(self.counter_denominator))
+                calc(0.0_f32, count_to_f32(self.counter_denominator))
             } else {
-                calc(0.0, 0.0)
+                calc(0.0_f32, 0.0_f32)
             };
         };
         match (&self.values, feature.ctr_type) {
@@ -424,6 +661,63 @@ mod tests {
     fn evaluate(feature: &CtrFeature, table: &CtrTable) -> f32 {
         let row = FloatRow::new(&[]);
         feature.evaluate(table, &row).expect("the empty projection hashes")
+    }
+
+    #[test]
+    fn the_ctr_kernel_fits_the_stack_scratch_and_falls_back() {
+        use crate::model::{FeatureMap, Model, ModelParts, ObliviousTree, ScaleAndBias, Split};
+        use crate::types::FeatureKind;
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../../corpus/v1/cat-ctr/model.cbm");
+        let model = Model::from_path(fixture).expect("corpus model loads");
+        assert!(model.ctr_kernel.is_some(), "a small CTR model fits the stack scratch");
+        let table = CtrTable::new(
+            vec![(0_u64, 0_u32)],
+            CtrValues::History { counts: vec![1, 3], classes: 2 },
+            0,
+        )
+        .expect("the table is valid");
+        let build = |count: usize| {
+            let trees = (0..count)
+                .map(|index| {
+                    let feature =
+                        u32::try_from(index).expect("the test count fits the CTR feature id");
+                    ObliviousTree::new(
+                        vec![Split::ctr(feature, Border::new(0.5).expect("border"))],
+                        vec![1.0, 2.0],
+                    )
+                    .expect("tree is valid")
+                })
+                .collect();
+            let features = vec![feature(CtrType::Borders, 0); count];
+            Model::new(ModelParts {
+                trees,
+                features: FeatureMap::new(vec![(FeatureKind::Category, None)]),
+                scale_and_bias: ScaleAndBias::new(1.0, 0.0).expect("scale is finite"),
+                loss: crate::loss::Loss::Rmse,
+                ctr_features: features,
+                ctr_tables: vec![table.clone()],
+                estimated: Vec::new(),
+                text: None,
+            })
+            .expect("the model is valid")
+        };
+        let row = Features::new().cat("row");
+        let mut small = build(12);
+        assert!(small.ctr_kernel.is_some(), "twelve used CTRs fit the stack scratch");
+        let fast = small.predict_features(&row).expect("the row is valid");
+        assert_eq!(fast.to_bits(), 24.0_f64.to_bits(), "twelve CTRs select the right leaves");
+        small.feature_kernel = None;
+        small.ctr_kernel = None;
+        let generic = small.predict_features(&row).expect("the generic row is valid");
+        assert_eq!(
+            generic.to_bits(),
+            fast.to_bits(),
+            "the stack CTR kernel changed the prediction"
+        );
+        let large = build(13);
+        assert!(large.ctr_kernel.is_none(), "thirteen used CTRs exceed the stack scratch");
+        let fallback = large.predict_features(&row).expect("the fallback row is valid");
+        assert_eq!(fallback.to_bits(), 26.0_f64.to_bits(), "the fallback selects every leaf");
     }
 
     #[test]

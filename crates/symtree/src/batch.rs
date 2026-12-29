@@ -16,6 +16,7 @@
 //! narrowing and strict comparison, and each row is still summed over the trees
 //! in model order. Only the loop order and the redundant work are different.
 
+use crate::ctr::{UsedCtr, group_ctr};
 use crate::error::{Error, FormatError, ShapeError};
 use crate::features::Features;
 use crate::float_batch::FloatBatch;
@@ -47,17 +48,17 @@ const LEAF_BUDGET: usize = 256 * 1024;
 impl Model {
     /// A reusable batch scorer for this model.
     ///
-    /// The returned [`Batch`] builds a split plan once and reuses its scratch
-    /// buffers across calls. Predictions are identical to the single-row
-    /// methods, bit for bit; the convenience `*_many` methods use the same plan
-    /// for a batch of 64 rows or more.
+    /// The returned [`Batch`] builds the plan it needs on first use and reuses
+    /// its scratch buffers across calls. Predictions are identical to the
+    /// single-row methods, bit for bit; the convenience `*_many` methods use the
+    /// same plan for a batch of 64 rows or more.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Format`] only for a model whose validated trees cannot be
-    /// planned, which the readers reject before this call.
+    /// This call cannot fail for a model built by a reader; a model whose trees
+    /// cannot be planned reports [`Error::Format`] from the scoring method.
     pub fn batch(&self) -> Result<Batch<'_>, Error> {
-        Batch::new(self)
+        Ok(Batch::new(self))
     }
 
     /// Whether the blocked path is expected to beat the per-row kernel.
@@ -92,7 +93,8 @@ impl Model {
     }
 }
 
-/// A reusable batch scorer with one plan and one set of scratch buffers.
+/// A reusable batch scorer with one lazily built plan and one set of scratch
+/// buffers.
 ///
 /// Every method writes into a caller-owned [`Vec`], which keeps its capacity
 /// across calls. A scalar prediction appends one value per row; a vector
@@ -112,30 +114,37 @@ impl Model {
 #[derive(Debug)]
 pub struct Batch<'model> {
     model: &'model Model,
-    plan: Plan,
+    plan: Option<Plan>,
     scratch: Scratch,
     kernel: Option<&'model FloatKernel>,
-    /// Compact byte-index kernel for float-only models whose trees fit.
-    compact: Option<FloatBatch<'model>>,
+    /// Compact byte-index kernel state for float-only models whose trees fit.
+    compact: CompactState<'model>,
     /// Whether float rows should use the blocked plan. A small float model
     /// keeps the per-row kernel; a large leaf array or any category/text
     /// feature uses the block.
     blocked: bool,
 }
 
+/// The lazy state of the compact float batch kernel.
+#[derive(Debug)]
+enum CompactState<'model> {
+    Untried,
+    Unsupported,
+    Ready(Box<FloatBatch<'model>>),
+}
+
 impl<'model> Batch<'model> {
-    fn new(model: &'model Model) -> Result<Self, Error> {
+    fn new(model: &'model Model) -> Self {
         let kernel = model.float_kernel.as_ref().filter(|kernel| kernel.slot_count() <= STACK_BINS);
         let blocked = model.uses_blocked_batch();
-        let compact = FloatBatch::new(model)?;
-        Ok(Self {
+        Self {
             model,
-            plan: Plan::build(model)?,
+            plan: None,
             scratch: Scratch::default(),
             kernel,
-            compact,
+            compact: CompactState::Untried,
             blocked,
-        })
+        }
     }
 
     /// Score float rows and append one value per row to `scores`.
@@ -218,7 +227,13 @@ impl<'model> Batch<'model> {
         if scores.len() != rows.len().checked_mul(dimension).ok_or(FormatError::LimitExceeded)? {
             return Err(FormatError::TreeShape.into());
         }
-        if let Some(compact) = self.compact.as_mut() {
+        if matches!(self.compact, CompactState::Untried) {
+            self.compact = FloatBatch::new(self.model)?
+                .map_or(CompactState::Unsupported, |compact| {
+                    CompactState::Ready(Box::new(compact))
+                });
+        }
+        if let CompactState::Ready(compact) = &mut self.compact {
             return compact.score(rows, scores, dimension);
         }
         if !self.blocked {
@@ -311,10 +326,18 @@ impl<'model> Batch<'model> {
         Ok(())
     }
 
+    /// Build the split plan on first use.
+    fn ensure_plan(&mut self) -> Result<&Plan, Error> {
+        if self.plan.is_none() {
+            self.plan = Some(Plan::build(self.model)?);
+        }
+        self.plan.as_ref().map_or_else(|| Err(Error::Format(FormatError::TreeShape)), Ok)
+    }
+
     /// Size the scratch for one block and return the stride every row uses.
     fn begin_blocks(&mut self, dimension: usize, rows: usize) -> Result<usize, Error> {
-        let stride = block_rows(self.plan.predicates.len(), dimension, rows);
-        let predicates = self.plan.predicates.len();
+        let predicates = self.ensure_plan()?.predicates.len();
+        let stride = block_rows(predicates, dimension, rows);
         let bits = predicates.checked_mul(stride).ok_or(FormatError::LimitExceeded)?;
         self.scratch.bits.clear();
         self.scratch.bits.resize(bits, 0);
@@ -325,18 +348,19 @@ impl<'model> Batch<'model> {
 
     /// Evaluate every predicate for one row and write its column byte.
     fn prepare_row(&mut self, row: &impl Row, position: BlockPosition) -> Result<(), Error> {
-        prepare_floats(&self.plan, &mut self.scratch, row)?;
-        prepare_categories(&self.plan, &mut self.scratch, row)?;
-        prepare_ctr(self.model, &self.plan, &mut self.scratch, row)?;
+        let plan = self.plan.as_ref().ok_or(FormatError::TreeShape)?;
+        prepare_floats(plan, &mut self.scratch, row)?;
+        prepare_categories(plan, &mut self.scratch, row)?;
+        prepare_ctr(self.model, plan, &mut self.scratch, row)?;
         self.model.text_outputs(row, &mut self.scratch.estimated)?;
-        write_bits(&self.plan, &mut self.scratch, position)
+        write_bits(plan, &mut self.scratch, position)
     }
 
     /// Sum one block "tree outside, rows inside": a tree's leaf block is read
     /// once for the whole block, and every row still accumulates trees in order.
     fn accumulate_block(&mut self, block: &mut BlockTarget<'_>) -> Result<(), Error> {
         let model = self.model;
-        let plan = &self.plan;
+        let plan = self.plan.as_ref().ok_or(FormatError::TreeShape)?;
         let Scratch { bits, indexes, .. } = &mut self.scratch;
         let indexes = indexes.get_mut(..block.len).ok_or(FormatError::TreeShape)?;
         let mut columns = Columns { bits: bits.as_slice(), indexes, stride: block.stride };
@@ -398,14 +422,6 @@ struct FloatSlot {
     borders: Vec<f32>,
 }
 
-/// A sortable identity of a projection; equal keys hash identically.
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct ProjectionKey {
-    cats: Vec<usize>,
-    floats: Vec<(usize, u32)>,
-    one_hots: Vec<(usize, u32)>,
-}
-
 /// One distinct split condition. CatBoost shares splits between trees, so a
 /// predicate is evaluated once per row and every tree reads the same bit.
 ///
@@ -417,13 +433,6 @@ enum Predicate {
     OneHot { slot: usize, value: u32 },
     Ctr { value: usize, border: u32 },
     Estimated { slot: usize, border: u32 },
-}
-
-/// One CTR feature a tree actually uses, with the slot of its table.
-#[derive(Debug, Clone, Copy)]
-struct UsedCtr {
-    feature: usize,
-    table: usize,
 }
 
 /// The model compiled for batch scoring.
@@ -468,7 +477,7 @@ const fn mode_from_code(code: u8) -> Result<NanMode, FormatError> {
 impl Plan {
     fn build(model: &Model) -> Result<Self, Error> {
         let KeySets { float, cat, ctr } = collect_keys(model)?;
-        let groups = group_ctr(model, &ctr)?;
+        let groups = group_ctr(model.ctr_features(), &ctr)?;
         let mut plan = Self {
             float_keys: float,
             float_slots: Vec::new(),
@@ -567,81 +576,6 @@ fn fill_borders(model: &Model, keys: &[FloatKey], slots: &mut [FloatSlot]) -> Re
         }
     }
     Ok(())
-}
-
-fn projection_key(projection: &crate::ctr::Projection) -> ProjectionKey {
-    ProjectionKey {
-        cats: projection.cats.iter().map(|feature| feature.get()).collect(),
-        floats: projection
-            .floats
-            .iter()
-            .map(|split| (split.feature.get(), split.border.get().to_bits()))
-            .collect(),
-        one_hots: projection
-            .one_hots
-            .iter()
-            .map(|split| (split.feature.get(), split.value))
-            .collect(),
-    }
-}
-
-/// One projection slot per distinct projection, one table slot per table.
-struct CtrGroups {
-    projections: Vec<usize>,
-    tables: Vec<(usize, usize)>,
-    used: Vec<UsedCtr>,
-}
-
-fn group_ctr(model: &Model, used_features: &[usize]) -> Result<CtrGroups, Error> {
-    let mut entries = Vec::with_capacity(used_features.len());
-    for (position, feature) in used_features.iter().enumerate() {
-        let projection = &model.ctr_feature(*feature)?.projection;
-        entries.push((projection_key(projection), position));
-    }
-    entries.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
-    let mut projections = Vec::new();
-    let mut projection_of = vec![usize::MAX; used_features.len()];
-    let mut previous: Option<&ProjectionKey> = None;
-    for (key, position) in &entries {
-        if previous != Some(key) {
-            projections.push(*used_features.get(*position).ok_or(FormatError::TreeShape)?);
-            previous = Some(key);
-        }
-        let slot = projections.len().saturating_sub(1);
-        *projection_of.get_mut(*position).ok_or(FormatError::TreeShape)? = slot;
-    }
-    let mut table_entries = Vec::with_capacity(used_features.len());
-    for (position, feature) in used_features.iter().enumerate() {
-        let table = model.ctr_feature(*feature)?.table;
-        let projection = *projection_of.get(position).ok_or(FormatError::TreeShape)?;
-        table_entries.push((table, projection, position));
-    }
-    table_entries.sort_unstable();
-    let mut tables: Vec<(usize, usize)> = Vec::new();
-    let mut table_of = vec![usize::MAX; used_features.len()];
-    for (table, projection, position) in table_entries {
-        let slot = match tables.last() {
-            Some((known, known_projection)) if *known == table => {
-                if *known_projection != projection {
-                    return Err(FormatError::TreeShape.into());
-                }
-                tables.len().saturating_sub(1)
-            }
-            _ => {
-                tables.push((table, projection));
-                tables.len().saturating_sub(1)
-            }
-        };
-        *table_of.get_mut(position).ok_or(FormatError::TreeShape)? = slot;
-    }
-    let mut used = Vec::with_capacity(used_features.len());
-    for (position, feature) in used_features.iter().enumerate() {
-        used.push(UsedCtr {
-            feature: *feature,
-            table: *table_of.get(position).ok_or(FormatError::TreeShape)?,
-        });
-    }
-    Ok(CtrGroups { projections, tables, used })
 }
 
 fn predicate(model: &Model, plan: &Plan, split: Split) -> Result<Predicate, Error> {
@@ -860,7 +794,7 @@ mod tests {
         reason = "test literals are inferred from the API and a panic is a failed test"
     )]
 
-    use super::{BLOCK_MAX, block_rows, blocks};
+    use super::{BLOCK_MAX, CompactState, block_rows, blocks};
     use crate::ctr::{CtrFeature, CtrTable, CtrType, CtrValues, Projection};
     use crate::features::Features;
     use crate::hash::{category_hash, combine, sign_extend};
@@ -913,10 +847,39 @@ mod tests {
             text: None,
         })
         .expect("model is valid");
-        let batch = model.batch().expect("the plan builds");
-        assert_eq!(batch.plan.predicates.len(), 1, "two trees share one condition");
-        assert_eq!(batch.plan.splits.len(), 2, "one predicate index per split use");
+        let mut batch = model.batch().expect("the plan builds");
+        let plan = batch.ensure_plan().expect("the plan builds on demand");
+        assert_eq!(plan.predicates.len(), 1, "two trees share one condition");
+        assert_eq!(plan.splits.len(), 2, "one predicate index per split use");
         assert_eq!(score(&model, &[1.0]).to_bits(), 4.0_f64.to_bits());
+    }
+
+    #[test]
+    fn batch_builds_only_the_plan_it_uses() {
+        let split = Split::float(feature(0), border(0.5), NanMode::Min);
+        let model = float_model(NanMode::Min, vec![split], vec![1.0, 2.0]);
+        let mut batch = model.batch().expect("the batch is valid");
+        assert!(batch.plan.is_none(), "constructing a batch does not build a plan");
+        assert!(
+            matches!(batch.compact, CompactState::Untried),
+            "constructing a batch does not copy leaves"
+        );
+        let mut scores = Vec::new();
+        batch.predict_many(&[&[1.0]], &mut scores).expect("the row is valid");
+        assert!(
+            matches!(batch.compact, CompactState::Ready(_)),
+            "float rows use the compact kernel"
+        );
+        assert!(batch.plan.is_none(), "compact float rows do not build the generic plan");
+
+        let mut feature_batch = model.batch().expect("the batch is valid");
+        let rows = [Features::new().float(1.0)];
+        feature_batch.predict_many_features(&rows, &mut scores).expect("the row is valid");
+        assert!(
+            matches!(feature_batch.compact, CompactState::Untried),
+            "feature rows never build or try the compact kernel"
+        );
+        assert!(feature_batch.plan.is_some(), "feature rows build the general plan");
     }
 
     #[test]
@@ -995,13 +958,14 @@ mod tests {
     fn one_projection_and_one_table_are_shared_by_both_ctr_features() {
         let model = ctr_model();
         let mut batch = model.batch().expect("the plan builds");
-        assert_eq!(batch.plan.projections.len(), 1, "both features share the projection");
-        assert_eq!(batch.plan.tables.len(), 1, "both features share the table");
-        assert_eq!(batch.plan.used_ctr.len(), 2, "both features still have a value");
         let mut scores = Vec::new();
         batch
             .predict_many_features(&[Features::new().cat("a")], &mut scores)
             .expect("the row is valid");
+        let plan = batch.plan.as_ref().expect("the general plan was built");
+        assert_eq!(plan.projections.len(), 1, "both features share the projection");
+        assert_eq!(plan.tables.len(), 1, "both features share the table");
+        assert_eq!(plan.used_ctr.len(), 2, "both features still have a value");
         let single = model.predict_features(&Features::new().cat("a")).expect("the row is valid");
         assert_eq!(
             scores.first().copied().expect("one score").to_bits(),

@@ -150,11 +150,20 @@ impl Tokenizer {
                     self.push(token, tokens);
                 }
             }
-            DelimiterMode::Single => {
-                for token in text.split(self.delimiter.as_str()) {
-                    self.push(token, tokens);
-                }
+            DelimiterMode::Single => self.tokenize_single(text, tokens),
+        }
+    }
+
+    fn tokenize_single<'text>(&'text self, text: &'text str, tokens: &mut Vec<Cow<'text, str>>) {
+        let delimiter = self.delimiter.as_str();
+        if let Some(character) = single_character(delimiter) {
+            for token in text.split(character) {
+                self.push(token, tokens);
             }
+            return;
+        }
+        for token in text.split(delimiter) {
+            self.push(token, tokens);
         }
     }
 
@@ -166,15 +175,25 @@ impl Tokenizer {
         if self.lowercasing == Lowercasing::On {
             token = Cow::Owned(simple_lowercase(token.as_ref()));
         }
-        if is_number(&token) {
-            match self.number_policy {
-                NumberPolicy::Skip => return,
-                NumberPolicy::Leave => {}
-                NumberPolicy::Replace => token = Cow::Borrowed(self.number_token.as_str()),
+        match self.number_policy {
+            NumberPolicy::Leave => {}
+            NumberPolicy::Skip => {
+                if is_number(&token) {
+                    return;
+                }
+            }
+            NumberPolicy::Replace => {
+                if is_number(&token) {
+                    token = Cow::Borrowed(self.number_token.as_str());
+                }
             }
         }
         tokens.push(token);
     }
+}
+
+fn single_character(delimiter: &str) -> Option<char> {
+    if delimiter.len() == 1_usize { delimiter.chars().next() } else { None }
 }
 
 /// CatBoost's `IsNumber`: a non-empty string of ASCII digits.
@@ -547,32 +566,47 @@ fn gram_hash(ids: &[u32], seed: u64) -> u64 {
     murmur_hash64(bytes.get(..length).unwrap_or(&[]), seed)
 }
 
-/// The dictionary output for one text value: token ids with their counts, in
-/// ascending id order.
-#[derive(Debug, Clone)]
-pub(crate) struct TextBag {
-    tokens: Vec<(u32, u32)>,
+/// The dictionary output for one text value: sorted token ids, possibly
+/// repeated, borrowed from the row buffers.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TextBag<'ids> {
+    ids: &'ids [u32],
 }
 
-impl TextBag {
-    pub(crate) fn new(mut ids: Vec<u32>) -> Self {
+impl<'ids> TextBag<'ids> {
+    /// Sort the dictionary ids in place and borrow them as one bag.
+    fn new(ids: &'ids mut [u32]) -> Self {
         ids.sort_unstable();
-        let mut tokens: Vec<(u32, u32)> = Vec::with_capacity(ids.len());
-        for token_id in ids {
-            match tokens.last_mut() {
-                Some((last, count)) if *last == token_id => *count = count.saturating_add(1),
-                _ => tokens.push((token_id, 1)),
-            }
+        Self { ids }
+    }
+
+    fn contains(self, token_id: u32) -> bool {
+        self.ids.binary_search(&token_id).is_ok()
+    }
+
+    const fn iter(self) -> BagRuns<'ids> {
+        BagRuns { ids: self.ids, index: 0 }
+    }
+}
+
+/// Iterates the distinct token ids and their multiplicities of a sorted bag.
+struct BagRuns<'ids> {
+    ids: &'ids [u32],
+    index: usize,
+}
+
+impl Iterator for BagRuns<'_> {
+    type Item = (u32, u32);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let first = *self.ids.get(self.index)?;
+        let mut end = self.index.saturating_add(1);
+        while self.ids.get(end).copied() == Some(first) {
+            end = end.saturating_add(1);
         }
-        Self { tokens }
-    }
-
-    fn contains(&self, token_id: u32) -> bool {
-        self.tokens.binary_search_by_key(&token_id, |(id, _count)| *id).is_ok()
-    }
-
-    fn iter(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
-        self.tokens.iter().copied()
+        let count = end.saturating_sub(self.index);
+        self.index = end;
+        Some((first, u32::try_from(count).unwrap_or(u32::MAX)))
     }
 }
 
@@ -594,26 +628,25 @@ pub(crate) enum Calcer {
 #[derive(Debug, Clone)]
 pub(crate) struct NaiveBayes {
     active: Vec<u32>,
-    class_prior: f64,
     token_prior: f64,
-    num_seen_tokens: u64,
-    class_docs: Vec<u32>,
-    class_total_tokens: Vec<u64>,
-    frequencies: Vec<Vec<(u32, u32)>>,
+    token_log_prior: f64,
+    class_log_prior: Vec<f64>,
+    class_tokens: Vec<f64>,
+    log_frequencies: Vec<Vec<(u32, f64)>>,
 }
 
 /// The parameters and per-class frequency tables of a BM25 calcer.
 #[derive(Debug, Clone)]
 pub(crate) struct Bm25 {
     active: Vec<u32>,
-    num_classes: u32,
     k: f64,
-    b: f64,
-    total_tokens: u64,
-    class_total_tokens: Vec<u64>,
+    class_bases: Vec<f64>,
     frequencies: Vec<Vec<(u32, u32)>>,
     truncated_inverse_class_frequency: Vec<f64>,
 }
+
+/// Per-class accumulators a text calcer keeps on the stack for common models.
+const STACK_TEXT_CLASSES: usize = 64;
 
 const fn bow_bit(present: bool) -> f32 {
     if present { 1.0 } else { 0.0 }
@@ -629,7 +662,7 @@ impl Calcer {
         }
     }
 
-    pub(crate) fn compute(&self, text: &TextBag, output: &mut [f32]) -> Result<(), Error> {
+    pub(crate) fn compute(&self, text: TextBag<'_>, output: &mut [f32]) -> Result<(), Error> {
         match self {
             Self::BagOfWords { active } => compute_bow(active, text, output),
             Self::NaiveBayes(calcer) => calcer.compute(text, output),
@@ -638,7 +671,7 @@ impl Calcer {
     }
 }
 
-fn compute_bow(active: &[u32], text: &TextBag, output: &mut [f32]) -> Result<(), Error> {
+fn compute_bow(active: &[u32], text: TextBag<'_>, output: &mut [f32]) -> Result<(), Error> {
     if output.len() != active.len() {
         return Err(FormatError::TreeShape.into());
     }
@@ -652,6 +685,10 @@ impl NaiveBayes {
     #[expect(
         clippy::too_many_arguments,
         reason = "the calcer parameters and tables are all required"
+    )]
+    #[expect(
+        clippy::suboptimal_flops,
+        reason = "FMA changes the last bits; CatBoost uses separate multiplications and additions"
     )]
     pub(crate) fn new(
         active: Vec<u32>,
@@ -681,31 +718,63 @@ impl NaiveBayes {
         {
             return Err(FormatError::LimitExceeded.into());
         }
+        let class_log_prior =
+            class_docs.into_iter().map(|docs| (f64::from(docs) + class_prior).ln()).collect();
+        let class_tokens = class_total_tokens
+            .into_iter()
+            .map(|total| {
+                let mut tokens = u64_to_f64(total);
+                tokens += token_prior * (u64_to_f64(num_seen_tokens) + 1.0_f64);
+                tokens
+            })
+            .collect();
+        let token_log_prior = token_prior.ln();
+        let log_frequencies = frequencies
+            .into_iter()
+            .map(|table| {
+                table
+                    .into_iter()
+                    .map(|(token_id, count)| (token_id, (token_prior + f64::from(count)).ln()))
+                    .collect()
+            })
+            .collect();
         Ok(Self {
             active,
-            class_prior,
             token_prior,
-            num_seen_tokens,
-            class_docs,
-            class_total_tokens,
-            frequencies,
+            token_log_prior,
+            class_log_prior,
+            class_tokens,
+            log_frequencies,
         })
     }
 
-    fn compute(&self, text: &TextBag, output: &mut [f32]) -> Result<(), Error> {
+    fn compute(&self, text: TextBag<'_>, output: &mut [f32]) -> Result<(), Error> {
         if output.len() != self.active.len() {
             return Err(FormatError::TreeShape.into());
         }
-        let mut log_probs = Vec::with_capacity(self.frequencies.len());
-        for class in 0..self.frequencies.len() {
-            log_probs.push(self.log_prob(class, text)?);
+        let classes = self.log_frequencies.len();
+        if classes <= STACK_TEXT_CLASSES {
+            let mut stack = [0.0_f64; STACK_TEXT_CLASSES];
+            let Some(scores) = stack.get_mut(..classes) else {
+                return Err(FormatError::TreeShape.into());
+            };
+            self.compute_scores(text, scores)?;
+            softmax(scores);
+            return self.write_output(scores, output);
         }
-        softmax(&mut log_probs);
-        for (slot, class) in output.iter_mut().zip(&self.active) {
-            let value = log_probs
-                .get(usize::try_from(*class).map_err(|_error| FormatError::TreeShape)?)
-                .ok_or(FormatError::TreeShape)?;
-            *slot = narrow_to_f32(*value);
+        let mut scores = vec![0.0_f64; classes];
+        self.compute_scores(text, &mut scores)?;
+        softmax(&mut scores);
+        self.write_output(&scores, output)
+    }
+
+    fn compute_scores(&self, text: TextBag<'_>, scores: &mut [f64]) -> Result<(), Error> {
+        let mut text_length = 0.0_f64;
+        for (_token_id, count) in text.iter() {
+            text_length += f64::from(count);
+        }
+        for (class, score) in scores.iter_mut().enumerate() {
+            *score = self.log_prob(class, text, text_length)?;
         }
         Ok(())
     }
@@ -714,25 +783,30 @@ impl NaiveBayes {
         clippy::suboptimal_flops,
         reason = "FMA changes the last bits; CatBoost uses separate multiplications and additions"
     )]
-    fn log_prob(&self, class: usize, text: &TextBag) -> Result<f64, Error> {
-        let docs = self.class_docs.get(class).ok_or(FormatError::TreeShape)?;
-        let mut value = (f64::from(*docs) + self.class_prior).ln();
-        let total = self.class_total_tokens.get(class).ok_or(FormatError::TreeShape)?;
-        let mut class_tokens = u64_to_f64(*total);
-        class_tokens += self.token_prior * (u64_to_f64(self.num_seen_tokens) + 1.0_f64);
-        let mut text_length = 0.0_f64;
+    fn log_prob(&self, class: usize, text: TextBag<'_>, text_length: f64) -> Result<f64, Error> {
+        let mut value = *self.class_log_prior.get(class).ok_or(FormatError::TreeShape)?;
+        let mut class_tokens = *self.class_tokens.get(class).ok_or(FormatError::TreeShape)?;
+        let table = self.log_frequencies.get(class).ok_or(FormatError::TreeShape)?;
         for (token_id, count) in text.iter() {
             let count = f64::from(count);
-            text_length += count;
-            let mut numerator = self.token_prior;
-            if let Some(frequency) = frequency(&self.frequencies, class, token_id) {
-                numerator += f64::from(frequency);
+            if let Some(log) = log_frequency(table, token_id) {
+                value += count * log;
             } else {
                 class_tokens += self.token_prior;
+                value += count * self.token_log_prior;
             }
-            value += count * numerator.ln();
         }
         Ok(value - text_length * class_tokens.ln())
+    }
+
+    fn write_output(&self, scores: &[f64], output: &mut [f32]) -> Result<(), Error> {
+        for (slot, class) in output.iter_mut().zip(&self.active) {
+            let value = scores
+                .get(usize::try_from(*class).map_err(|_error| FormatError::TreeShape)?)
+                .ok_or(FormatError::TreeShape)?;
+            *slot = narrow_to_f32(*value);
+        }
+        Ok(())
     }
 }
 
@@ -777,46 +851,78 @@ impl Bm25 {
             truncated_inverse_class_frequency
                 .push((numerator / denominator).ln().max(truncate_border));
         }
-        Ok(Self {
-            active,
-            num_classes,
-            k,
-            b,
-            total_tokens,
-            class_total_tokens,
-            frequencies,
-            truncated_inverse_class_frequency,
-        })
+        let mean_length = u64_to_f64(total_tokens) / f64::from(num_classes);
+        let class_bases = class_total_tokens
+            .into_iter()
+            .map(|total| bm25_base(k, b, mean_length, u64_to_f64(total)))
+            .collect();
+        Ok(Self { active, k, class_bases, frequencies, truncated_inverse_class_frequency })
+    }
+
+    fn compute(&self, text: TextBag<'_>, output: &mut [f32]) -> Result<(), Error> {
+        if output.len() != self.active.len() {
+            return Err(FormatError::TreeShape.into());
+        }
+        let classes = self.frequencies.len();
+        if classes <= STACK_TEXT_CLASSES {
+            let mut stack_scores = [0.0_f64; STACK_TEXT_CLASSES];
+            let mut stack_terms = [0_u32; STACK_TEXT_CLASSES];
+            let Some(scores) = stack_scores.get_mut(..classes) else {
+                return Err(FormatError::TreeShape.into());
+            };
+            let Some(terms) = stack_terms.get_mut(..classes) else {
+                return Err(FormatError::TreeShape.into());
+            };
+            self.compute_scores(text, scores, terms)?;
+            return self.write_output(scores, output);
+        }
+        let mut scores = vec![0.0_f64; classes];
+        let mut terms = vec![0_u32; classes];
+        self.compute_scores(text, &mut scores, &mut terms)?;
+        self.write_output(&scores, output)
     }
 
     #[expect(
         clippy::suboptimal_flops,
         reason = "FMA changes the last bits; CatBoost uses separate multiplications and additions"
     )]
-    fn compute(&self, text: &TextBag, output: &mut [f32]) -> Result<(), Error> {
-        if output.len() != self.active.len() {
-            return Err(FormatError::TreeShape.into());
-        }
-        let classes = self.frequencies.len();
-        let mean_length = u64_to_f64(self.total_tokens) / f64::from(self.num_classes);
-        let mut scores = vec![0.0_f64; classes];
+    fn compute_scores(
+        &self,
+        text: TextBag<'_>,
+        scores: &mut [f64],
+        terms: &mut [u32],
+    ) -> Result<(), Error> {
         for (token_id, count) in text.iter() {
-            let nonzero = (0..classes)
-                .filter(|class| frequency(&self.frequencies, *class, token_id).is_some())
-                .count();
+            let nonzero = self.fill_terms(token_id, terms);
             let inverse = *self
                 .truncated_inverse_class_frequency
                 .get(nonzero)
                 .ok_or(FormatError::TreeShape)?;
-            for (class, score) in scores.iter_mut().enumerate() {
-                let term_frequency =
-                    frequency(&self.frequencies, class, token_id).map_or(0.0_f64, f64::from);
-                let class_length =
-                    u64_to_f64(*self.class_total_tokens.get(class).ok_or(FormatError::TreeShape)?);
-                let term = score_term(term_frequency, self.k, self.b, mean_length, class_length);
-                *score += inverse * term * f64::from(count);
+            let count = f64::from(count);
+            for ((score, term_frequency), base) in
+                scores.iter_mut().zip(terms.iter()).zip(&self.class_bases)
+            {
+                let term = score_term(f64::from(*term_frequency), self.k, *base);
+                *score += inverse * term * count;
             }
         }
+        Ok(())
+    }
+
+    fn fill_terms(&self, token_id: u32, terms: &mut [u32]) -> usize {
+        terms.fill(0);
+        let mut nonzero = 0_usize;
+        for (class, term_frequency) in terms.iter_mut().enumerate() {
+            let Some(frequency) = frequency(&self.frequencies, class, token_id) else {
+                continue;
+            };
+            *term_frequency = frequency;
+            nonzero = nonzero.saturating_add(1);
+        }
+        nonzero
+    }
+
+    fn write_output(&self, scores: &[f64], output: &mut [f32]) -> Result<(), Error> {
         for (slot, class) in output.iter_mut().zip(&self.active) {
             let value = scores
                 .get(usize::try_from(*class).map_err(|_error| FormatError::TreeShape)?)
@@ -836,22 +942,26 @@ const fn u64_to_f64(value: u64) -> f64 {
     value as f64
 }
 
-#[expect(clippy::too_many_arguments, reason = "the BM25 score is defined by these five parameters")]
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "FMA changes the last bits; CatBoost uses separate multiplications and additions"
-)]
-fn score_term(term_frequency: f64, k: f64, b: f64, mean_length: f64, class_length: f64) -> f64 {
+fn bm25_base(k: f64, b: f64, mean_length: f64, class_length: f64) -> f64 {
+    k * (1.0 - b + b * mean_length / class_length)
+}
+
+fn score_term(term_frequency: f64, k: f64, base: f64) -> f64 {
     if term_frequency == 0.0_f64 {
         return 0.0;
     }
-    term_frequency * (k + 1.0) / (term_frequency + k * (1.0 - b + b * mean_length / class_length))
+    term_frequency * (k + 1.0) / (term_frequency + base)
 }
 
 fn frequency(frequencies: &[Vec<(u32, u32)>], class: usize, token_id: u32) -> Option<u32> {
     let table = frequencies.get(class)?;
     let index = table.binary_search_by_key(&token_id, |(stored, _count)| *stored).ok()?;
     table.get(index).map(|(_id, count)| *count)
+}
+
+fn log_frequency(table: &[(u32, f64)], token_id: u32) -> Option<f64> {
+    let index = table.binary_search_by_key(&token_id, |(stored, _log)| *stored).ok()?;
+    table.get(index).map(|(_id, log)| *log)
 }
 
 fn softmax(values: &mut [f64]) {
@@ -881,6 +991,40 @@ pub(crate) struct Digitizer {
 pub(crate) struct CalcerSlot {
     calcer: usize,
     offset: usize,
+}
+
+/// Estimated outputs a single-row call writes to the stack without allocating.
+pub(crate) const STACK_TEXT_OUTPUTS: usize = 64;
+
+/// The output buffer of one single-row text computation.
+#[derive(Debug)]
+pub(crate) struct TextOutputs {
+    stack: [f32; STACK_TEXT_OUTPUTS],
+    heap: Vec<f32>,
+}
+
+impl TextOutputs {
+    pub(crate) const fn new() -> Self {
+        Self { stack: [0.0_f32; STACK_TEXT_OUTPUTS], heap: Vec::new() }
+    }
+
+    /// Compute the text outputs of one row and borrow the filled slice.
+    pub(crate) fn compute<'outputs>(
+        &'outputs mut self,
+        text: &TextModel,
+        row: &impl Row,
+    ) -> Result<&'outputs [f32], Error> {
+        let total = text.total_outputs();
+        if total <= STACK_TEXT_OUTPUTS {
+            let output = self.stack.get_mut(..total).ok_or(FormatError::TreeShape)?;
+            text.compute(row, output)?;
+            return Ok(output);
+        }
+        self.heap.clear();
+        self.heap.resize(total, 0.0_f32);
+        text.compute(row, self.heap.as_mut_slice())?;
+        Ok(self.heap.as_slice())
+    }
 }
 
 /// One text feature's processing graph.
@@ -1079,9 +1223,11 @@ impl TextModel {
     }
 
     /// Compute every estimated feature for one row into `output`.
-    pub(crate) fn compute(&self, row: &impl Row, output: &mut Vec<f32>) -> Result<(), Error> {
-        output.clear();
-        output.resize(self.total_outputs(), 0.0_f32);
+    pub(crate) fn compute(&self, row: &impl Row, output: &mut [f32]) -> Result<(), Error> {
+        if output.len() != self.total_outputs() {
+            return Err(FormatError::TreeShape.into());
+        }
+        output.fill(0.0_f32);
         let mut buffers = RowBuffers::default();
         for feature in &self.features {
             if feature.digitizers.is_empty() {
@@ -1108,8 +1254,9 @@ impl TextModel {
         let dictionary =
             self.dictionaries.get(digitizer.dictionary).ok_or(FormatError::MissingField)?;
         dictionary.apply(&buffers.tokens, &mut buffers.ids, &mut buffers.scratch);
-        let bag = TextBag::new(buffers.ids.clone());
+        let bag = TextBag::new(&mut buffers.ids);
         for slot in &digitizer.calcers {
+            // `TextBag` is a shared copy of the sorted slice.
             let calcer = self.calcers.get(slot.calcer).ok_or(FormatError::MissingField)?;
             let end = slot
                 .offset
@@ -1118,7 +1265,7 @@ impl TextModel {
             let Some(target) = output.get_mut(slot.offset..end) else {
                 return Err(FormatError::TreeShape.into());
             };
-            calcer.compute(&bag, target)?;
+            calcer.compute(bag, target)?;
         }
         Ok(())
     }
@@ -1164,11 +1311,14 @@ mod tests {
     use super::{
         Bm25, Calcer, DelimiterMode, Dictionary, DictionaryPolicies, DictionaryScratch,
         EmptyTokens, Guid, Lowercasing, MAX_WORD_GRAM_ORDER, MultigramTables, NaiveBayes,
-        NumberPolicy, TextBag, TextModel, Tokenizer, TokenizerOptions, gram_hash, murmur_hash64,
-        simple_lowercase,
+        NumberPolicy, TextBag, TextModel, TextOutputs, Tokenizer, TokenizerOptions, gram_hash,
+        murmur_hash64, simple_lowercase,
     };
     use crate::error::{Error, FormatError, UnsupportedError};
+    use crate::features::Features;
     use crate::limits::MAX_TOKEN_COUNT;
+    use crate::row::FeatureRow;
+    use crate::types::narrow_to_f32;
 
     fn tokenizer() -> Tokenizer {
         Tokenizer::new(TokenizerOptions {
@@ -1488,10 +1638,116 @@ mod tests {
     #[test]
     fn bag_of_words_outputs_one_for_present_tokens() {
         let calcer = Calcer::BagOfWords { active: vec![0, 2, 5] };
-        let bag = TextBag::new(vec![0, 5]);
+        let mut ids = [0, 5];
+        let bag = TextBag::new(&mut ids);
         let mut output = [0.0_f32; 3];
-        calcer.compute(&bag, &mut output).expect("output has the right size");
+        calcer.compute(bag, &mut output).expect("output has the right size");
         assert_eq!(output, [1.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn a_borrowed_bag_groups_repeated_ids_in_order() {
+        let mut ids = [2, 1, 2, 1, 1];
+        let bag = TextBag::new(&mut ids);
+        assert!(bag.contains(1));
+        assert!(!bag.contains(3));
+        assert_eq!(bag.iter().collect::<Vec<_>>(), vec![(1, 3), (2, 2)]);
+    }
+
+    #[test]
+    fn naive_bayes_keeps_the_same_result_at_the_stack_class_limit() {
+        for classes in [64_usize, 65] {
+            let classes_u32 = u32::try_from(classes).expect("the test class count fits u32");
+            let active = vec![classes_u32 - 1];
+            let calcer = NaiveBayes::new(
+                active,
+                classes_u32,
+                1.0_f64,
+                1.0_f64,
+                0_u64,
+                vec![0_u32; classes],
+                vec![0_u64; classes],
+                vec![Vec::new(); classes],
+            )
+            .expect("the calcer is valid");
+            let mut ids = [];
+            let bag = TextBag::new(&mut ids);
+            let mut output = [0.0_f32];
+            calcer.compute(bag, &mut output).expect("the output has one slot");
+            let expected = narrow_to_f32(1.0_f64 / f64::from(classes_u32));
+            assert_eq!(
+                output[0].to_bits(),
+                expected.to_bits(),
+                "class count {classes} changed the Naive Bayes score"
+            );
+        }
+    }
+
+    #[test]
+    fn bm25_keeps_the_same_result_at_the_stack_class_limit() {
+        for classes in [64_usize, 65] {
+            let classes_u32 = u32::try_from(classes).expect("the test class count fits u32");
+            let mut frequencies = vec![Vec::<(u32, u32)>::new(); classes];
+            frequencies.get_mut(classes - 1).expect("the last class exists").push((0_u32, 1_u32));
+            let calcer = Bm25::new(
+                vec![classes_u32 - 1],
+                classes_u32,
+                1.5_f64,
+                0.75_f64,
+                0.001_f64,
+                u64::try_from(classes).expect("the test class count fits u64"),
+                vec![1_u64; classes],
+                frequencies,
+            )
+            .expect("the calcer is valid");
+            let mut ids = [0_u32];
+            let bag = TextBag::new(&mut ids);
+            let mut output = [0.0_f32];
+            calcer.compute(bag, &mut output).expect("the output has one slot");
+            let numerator = f64::from(classes_u32.saturating_sub(1)) + 0.5_f64;
+            let expected = narrow_to_f32((numerator / 1.5_f64).ln().max(0.001_f64));
+            assert_eq!(
+                output[0].to_bits(),
+                expected.to_bits(),
+                "class count {classes} changed the BM25 score"
+            );
+        }
+    }
+
+    #[test]
+    fn text_outputs_switch_to_the_heap_above_the_stack_limit() {
+        let tokenizer = tokenizer();
+        let dictionary =
+            Dictionary::new_unigram(word_table(&[("red", 0)], 7), 7, policies(0, false))
+                .expect("the dictionary is valid");
+        let guid = Guid::new([1, 2, 3, 4]);
+        for count in [64_usize, 65] {
+            let calcers = vec![Calcer::BagOfWords { active: vec![0_u32; count] }];
+            let mut model = TextModel::new(
+                vec![tokenizer.clone()],
+                vec![dictionary.clone()],
+                calcers,
+                vec![guid],
+                vec![vec![0]],
+                &[vec![0]],
+            )
+            .expect("the text model is valid");
+            model.attach_flats(&[0]).expect("the text feature is attached");
+            let features = Features::new().text("red");
+            let row = FeatureRow::new(&features);
+            let mut outputs = TextOutputs::new();
+            let computed = outputs.compute(&model, &row).expect("the row is valid");
+            assert_eq!(computed.len(), count, "count {count} changed the output length");
+            assert!(
+                computed.iter().all(|value| value.to_bits() == 1.0_f32.to_bits()),
+                "count {count} lost a bag-of-words output"
+            );
+            assert_eq!(
+                outputs.heap.len(),
+                if count <= super::STACK_TEXT_OUTPUTS { 0 } else { count },
+                "count {count} chose the wrong output buffer"
+            );
+        }
     }
 
     #[test]

@@ -5,11 +5,14 @@
 //! nothing.
 
 use crate::batch::BATCH_MIN_ROWS;
+use crate::ctr::CtrScratch;
 use crate::error::{Error, FormatError, ShapeError};
+use crate::feature_kernel::{FeatureInputs, FeatureScratch};
 use crate::features::{FeatureValue, Features};
 use crate::float_kernel::STACK_BINS;
 use crate::model::{Model, Split, TreeLayout, VectorVerdict, Verdict};
 use crate::row::{FeatureRow, FloatRow, Row};
+use crate::text::TextOutputs;
 use crate::types::{FeatureKind, float_goes_right};
 
 impl Model {
@@ -32,8 +35,7 @@ impl Model {
         if let Some(raw) = self.fast_raw(features)? {
             return Ok(self.scale_and_bias().apply(raw));
         }
-        let raw = self.sum_trees(&row, &[])?;
-        Ok(self.scale_and_bias().apply(raw))
+        self.predict_slow(row)
     }
 
     /// Score one float feature vector and expose the probability when the loss
@@ -49,7 +51,7 @@ impl Model {
             let approx = self.scale_and_bias().apply(raw);
             return Ok(Verdict::new(approx, self.loss().probability(approx)));
         }
-        self.verdict_for(&row, &[])
+        self.verdict_slow(row)
     }
 
     /// Score many float rows with one output allocation.
@@ -103,7 +105,10 @@ impl Model {
     /// The same shape errors as [`Model::predict`].
     pub fn leaf_indexes(&self, features: &[f64]) -> Result<Vec<usize>, Error> {
         let row = self.float_row(features)?;
-        self.leaf_indexes_for(&row, &[])
+        let mut ctr_scratch = None;
+        let ctr = self.prepare_ctr(&row, &mut ctr_scratch)?;
+        let context = SplitContext { row: &row, estimated: &[], ctr };
+        self.leaf_indexes_for(&context)
     }
 
     /// Score one row that may mix floats and categories.
@@ -116,9 +121,19 @@ impl Model {
     pub fn predict_features(&self, features: &Features) -> Result<f64, Error> {
         self.require_scalar()?;
         let row = self.feature_row(features)?;
-        let mut estimated = Vec::new();
-        self.text_outputs(&row, &mut estimated)?;
-        let raw = self.sum_trees(&row, &estimated)?;
+        if let Some(raw) = self.fast_raw_features(&row)? {
+            return Ok(self.scale_and_bias().apply(raw));
+        }
+        let mut text_scratch = None;
+        let estimated = self.text_outputs_slice(&row, &mut text_scratch)?;
+        let mut ctr_scratch = None;
+        let ctr = self.prepare_ctr(&row, &mut ctr_scratch)?;
+        let inputs = FeatureInputs { estimated, ctr };
+        if let Some(raw) = self.fast_raw_kernel(&row, inputs)? {
+            return Ok(self.scale_and_bias().apply(raw));
+        }
+        let context = SplitContext { row: &row, estimated, ctr };
+        let raw = self.sum_trees(&context)?;
         Ok(self.scale_and_bias().apply(raw))
     }
 
@@ -131,9 +146,21 @@ impl Model {
     pub fn verdict_features(&self, features: &Features) -> Result<Verdict, Error> {
         self.require_scalar()?;
         let row = self.feature_row(features)?;
-        let mut estimated = Vec::new();
-        self.text_outputs(&row, &mut estimated)?;
-        self.verdict_for(&row, &estimated)
+        if let Some(raw) = self.fast_raw_features(&row)? {
+            let approx = self.scale_and_bias().apply(raw);
+            return Ok(Verdict::new(approx, self.loss().probability(approx)));
+        }
+        let mut text_scratch = None;
+        let estimated = self.text_outputs_slice(&row, &mut text_scratch)?;
+        let mut ctr_scratch = None;
+        let ctr = self.prepare_ctr(&row, &mut ctr_scratch)?;
+        let inputs = FeatureInputs { estimated, ctr };
+        if let Some(raw) = self.fast_raw_kernel(&row, inputs)? {
+            let approx = self.scale_and_bias().apply(raw);
+            return Ok(Verdict::new(approx, self.loss().probability(approx)));
+        }
+        let context = SplitContext { row: &row, estimated, ctr };
+        self.verdict_for(&context)
     }
 
     /// Score many mixed rows with one output allocation.
@@ -151,11 +178,14 @@ impl Model {
             return Ok(scores);
         }
         let mut scores = Vec::with_capacity(rows.len());
-        let mut estimated = Vec::new();
+        let mut text_scratch = None;
+        let mut ctr_scratch = None;
         for values in rows {
             let row = self.feature_row(values)?;
-            self.text_outputs(&row, &mut estimated)?;
-            let raw = self.sum_trees(&row, &estimated)?;
+            let estimated = self.text_outputs_slice(&row, &mut text_scratch)?;
+            let ctr = self.prepare_ctr(&row, &mut ctr_scratch)?;
+            let context = SplitContext { row: &row, estimated, ctr };
+            let raw = self.sum_trees(&context)?;
             scores.push(self.scale_and_bias().apply(raw));
         }
         Ok(scores)
@@ -168,9 +198,12 @@ impl Model {
     /// The same shape errors as [`Model::predict_features`].
     pub fn leaf_indexes_features(&self, features: &Features) -> Result<Vec<usize>, Error> {
         let row = self.feature_row(features)?;
-        let mut estimated = Vec::new();
-        self.text_outputs(&row, &mut estimated)?;
-        self.leaf_indexes_for(&row, &estimated)
+        let mut text_scratch = None;
+        let estimated = self.text_outputs_slice(&row, &mut text_scratch)?;
+        let mut ctr_scratch = None;
+        let ctr = self.prepare_ctr(&row, &mut ctr_scratch)?;
+        let context = SplitContext { row: &row, estimated, ctr };
+        self.leaf_indexes_for(&context)
     }
 
     /// Score one float feature vector and return one raw value per output.
@@ -188,7 +221,7 @@ impl Model {
         let row = self.float_row(features)?;
         let mut raw = vec![0.0_f64; self.dimension()];
         if !self.fast_raw_vector(features, &mut raw)? {
-            self.sum_trees_vector(&row, &[], &mut raw)?;
+            self.sum_vector_slow(row, &mut raw)?;
         }
         self.scale_and_bias().apply_into(&mut raw)?;
         Ok(raw)
@@ -215,10 +248,22 @@ impl Model {
     /// The same shape errors as [`Model::predict_features`].
     pub fn predict_vector_features(&self, features: &Features) -> Result<Vec<f64>, Error> {
         let row = self.feature_row(features)?;
-        let mut estimated = Vec::new();
-        self.text_outputs(&row, &mut estimated)?;
         let mut raw = vec![0.0_f64; self.dimension()];
-        self.sum_trees_vector(&row, &estimated, &mut raw)?;
+        if self.fast_vector_features(&row, &mut raw)? {
+            self.scale_and_bias().apply_into(&mut raw)?;
+            return Ok(raw);
+        }
+        let mut text_scratch = None;
+        let estimated = self.text_outputs_slice(&row, &mut text_scratch)?;
+        let mut ctr_scratch = None;
+        let ctr = self.prepare_ctr(&row, &mut ctr_scratch)?;
+        let inputs = FeatureInputs { estimated, ctr };
+        if self.fast_vector_kernel(&row, inputs, &mut raw)? {
+            self.scale_and_bias().apply_into(&mut raw)?;
+            return Ok(raw);
+        }
+        let context = SplitContext { row: &row, estimated, ctr };
+        self.sum_trees_vector(&context, &mut raw)?;
         self.scale_and_bias().apply_into(&mut raw)?;
         Ok(raw)
     }
@@ -327,6 +372,65 @@ impl Model {
         Ok(Some(kernel.sum(values, self.leaves(), &mut bins)?))
     }
 
+    fn fast_raw_features(&self, row: &impl Row) -> Result<Option<f64>, Error> {
+        if self.text.is_some() {
+            return Ok(None);
+        }
+        let Some(kernel) = &self.float_kernel else {
+            return Ok(None);
+        };
+        if kernel.slot_count() > STACK_BINS {
+            return Ok(None);
+        }
+        let mut bins = [0_u32; STACK_BINS];
+        kernel.fill_bins_features(row, &mut bins)?;
+        Ok(Some(kernel.sum_bins(&bins, self.leaves())?))
+    }
+
+    fn fast_vector_features(&self, row: &impl Row, output: &mut [f64]) -> Result<bool, Error> {
+        if self.text.is_some() {
+            return Ok(false);
+        }
+        let Some(kernel) = &self.float_kernel else {
+            return Ok(false);
+        };
+        if kernel.slot_count() > STACK_BINS {
+            return Ok(false);
+        }
+        let mut bins = [0_u32; STACK_BINS];
+        kernel.fill_bins_features(row, &mut bins)?;
+        kernel.sum_vector(&bins, self.leaves(), output)?;
+        Ok(true)
+    }
+
+    fn fast_raw_kernel(
+        &self,
+        row: &impl Row,
+        inputs: FeatureInputs<'_>,
+    ) -> Result<Option<f64>, Error> {
+        let Some(kernel) = &self.feature_kernel else {
+            return Ok(None);
+        };
+        let mut scratch = FeatureScratch::default();
+        kernel.prepare(row, inputs, &mut scratch)?;
+        Ok(Some(kernel.sum(&scratch, self.leaves())?))
+    }
+
+    fn fast_vector_kernel(
+        &self,
+        row: &impl Row,
+        inputs: FeatureInputs<'_>,
+        output: &mut [f64],
+    ) -> Result<bool, Error> {
+        let Some(kernel) = &self.feature_kernel else {
+            return Ok(false);
+        };
+        let mut scratch = FeatureScratch::default();
+        kernel.prepare(row, inputs, &mut scratch)?;
+        kernel.sum_vector(&scratch, self.leaves(), output)?;
+        Ok(true)
+    }
+
     /// Fill `output` with the tree sum of a float row, using the pre-binarized
     /// kernel when it applies. Returns `false` when the generic kernel must run.
     fn fast_raw_vector(&self, values: &[f64], output: &mut [f64]) -> Result<bool, Error> {
@@ -351,25 +455,78 @@ impl Model {
     }
 
     pub(crate) fn text_outputs(&self, row: &impl Row, output: &mut Vec<f32>) -> Result<(), Error> {
-        if let Some(text) = &self.text {
-            text.compute(row, output)
-        } else {
-            output.clear();
-            Ok(())
-        }
+        output.clear();
+        let Some(text) = &self.text else {
+            return Ok(());
+        };
+        output.resize(text.total_outputs(), 0.0_f32);
+        text.compute(row, output.as_mut_slice())
     }
 
-    fn verdict_for(&self, row: &impl Row, estimated: &[f32]) -> Result<Verdict, Error> {
-        let raw = self.sum_trees(row, estimated)?;
+    fn text_outputs_slice<'outputs>(
+        &self,
+        row: &impl Row,
+        scratch: &'outputs mut Option<TextOutputs>,
+    ) -> Result<&'outputs [f32], Error> {
+        let Some(text) = &self.text else {
+            return Ok(&[]);
+        };
+        let scratch = scratch.get_or_insert_with(TextOutputs::new);
+        scratch.compute(text, row)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn predict_slow(&self, row: FloatRow<'_>) -> Result<f64, Error> {
+        let mut ctr_scratch = None;
+        let ctr = self.prepare_ctr(&row, &mut ctr_scratch)?;
+        let context = SplitContext { row: &row, estimated: &[], ctr };
+        let raw = self.sum_trees(&context)?;
+        Ok(self.scale_and_bias().apply(raw))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn verdict_slow(&self, row: FloatRow<'_>) -> Result<Verdict, Error> {
+        let mut ctr_scratch = None;
+        let ctr = self.prepare_ctr(&row, &mut ctr_scratch)?;
+        let context = SplitContext { row: &row, estimated: &[], ctr };
+        self.verdict_for(&context)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sum_vector_slow(&self, row: FloatRow<'_>, output: &mut [f64]) -> Result<(), Error> {
+        let mut ctr_scratch = None;
+        let ctr = self.prepare_ctr(&row, &mut ctr_scratch)?;
+        let context = SplitContext { row: &row, estimated: &[], ctr };
+        self.sum_trees_vector(&context, output)
+    }
+
+    fn prepare_ctr<'scratch>(
+        &self,
+        row: &impl Row,
+        scratch: &'scratch mut Option<CtrScratch>,
+    ) -> Result<Option<&'scratch CtrScratch>, Error> {
+        let Some(kernel) = &self.ctr_kernel else {
+            return Ok(None);
+        };
+        let scratch = scratch.get_or_insert_with(CtrScratch::default);
+        kernel.prepare(self, row, scratch)?;
+        Ok(Some(scratch))
+    }
+
+    fn verdict_for<R: Row>(&self, context: &SplitContext<'_, R>) -> Result<Verdict, Error> {
+        let raw = self.sum_trees(context)?;
         let approx = self.scale_and_bias().apply(raw);
         Ok(Verdict::new(approx, self.loss().probability(approx)))
     }
 
-    fn sum_trees(&self, row: &impl Row, estimated: &[f32]) -> Result<f64, Error> {
+    fn sum_trees<R: Row>(&self, context: &SplitContext<'_, R>) -> Result<f64, Error> {
         let leaves = self.leaves();
         let mut raw = 0.0_f64;
         for (tree_index, tree) in self.tree_slices().iter().enumerate() {
-            let index = self.leaf_index(tree, row, estimated)?;
+            let index = self.leaf_index(tree, context)?;
             let tree_leaves = leaves.tree(tree_index).ok_or(FormatError::TreeShape)?;
             let leaf = tree_leaves.get(index).copied().ok_or(FormatError::TreeShape)?;
             raw += leaf;
@@ -377,10 +534,9 @@ impl Model {
         Ok(raw)
     }
 
-    fn sum_trees_vector(
+    fn sum_trees_vector<R: Row>(
         &self,
-        row: &impl Row,
-        estimated: &[f32],
+        context: &SplitContext<'_, R>,
         output: &mut [f64],
     ) -> Result<(), Error> {
         if output.len() != self.dimension() {
@@ -388,7 +544,7 @@ impl Model {
         }
         let leaves = self.leaves();
         for (tree_index, tree) in self.tree_slices().iter().enumerate() {
-            let index = self.leaf_index(tree, row, estimated)?;
+            let index = self.leaf_index(tree, context)?;
             let start = index.checked_mul(self.dimension()).ok_or(FormatError::TreeShape)?;
             let end = start.checked_add(self.dimension()).ok_or(FormatError::TreeShape)?;
             let tree_leaves = leaves.tree(tree_index).ok_or(FormatError::TreeShape)?;
@@ -400,10 +556,10 @@ impl Model {
         Ok(())
     }
 
-    fn leaf_indexes_for(&self, row: &impl Row, estimated: &[f32]) -> Result<Vec<usize>, Error> {
+    fn leaf_indexes_for<R: Row>(&self, context: &SplitContext<'_, R>) -> Result<Vec<usize>, Error> {
         let mut indexes = Vec::with_capacity(self.trees());
         for tree in self.tree_slices() {
-            indexes.push(self.leaf_index(tree, row, estimated)?);
+            indexes.push(self.leaf_index(tree, context)?);
         }
         Ok(indexes)
     }
@@ -411,23 +567,22 @@ impl Model {
     /// Select the leaf of one tree. Both readers validate every split at load,
     /// so a missing feature or table here is a model defect, not caller input;
     /// it is still a typed error rather than a silent branch.
-    fn leaf_index(
+    fn leaf_index<R: Row>(
         &self,
         tree: &TreeLayout,
-        row: &impl Row,
-        estimated: &[f32],
+        context: &SplitContext<'_, R>,
     ) -> Result<usize, Error> {
         let mut index = 0_usize;
         for (position, split) in tree.splits().iter().enumerate() {
             let right = match split {
                 Split::Float { feature, border, nan_mode } => {
-                    let value = row.float(*feature)?;
+                    let value = context.row.float(*feature)?;
                     float_goes_right(value, *nan_mode, *border)?
                 }
-                Split::OneHot { feature, value } => row.category(*feature)? == *value,
-                Split::Ctr { feature, border } => self.ctr_split(*feature, *border, row)?,
+                Split::OneHot { feature, value } => context.row.category(*feature)? == *value,
+                Split::Ctr { feature, border } => self.ctr_split(*feature, *border, context)?,
                 Split::Estimated { feature, border } => {
-                    self.estimated_split(*feature, *border, estimated)?
+                    self.estimated_split(*feature, *border, context.estimated)?
                 }
             };
             if right {
@@ -449,18 +604,30 @@ impl Model {
         Ok(value > border.get())
     }
 
-    fn ctr_split(
+    fn ctr_split<R: Row>(
         &self,
         feature: u32,
         border: crate::types::Border,
-        row: &impl Row,
+        context: &SplitContext<'_, R>,
     ) -> Result<bool, Error> {
         let feature_index = usize::try_from(feature).map_err(|_error| FormatError::TreeShape)?;
+        if let (Some(kernel), Some(scratch)) = (&self.ctr_kernel, context.ctr) {
+            if let Some(value) = kernel.value(feature_index, scratch) {
+                return Ok(value > border.get());
+            }
+        }
         let ctr = self.ctr_feature(feature_index)?;
         let table = self.ctr_table(ctr.table)?;
-        let value = ctr.evaluate(table, row)?;
+        let value = ctr.evaluate(table, context.row)?;
         Ok(value > border.get())
     }
+}
+
+/// One row and its derived values while a tree split is selected.
+struct SplitContext<'row, R: Row> {
+    row: &'row R,
+    estimated: &'row [f32],
+    ctr: Option<&'row CtrScratch>,
 }
 
 const fn check_length(actual: usize, expected: usize) -> Result<(), ShapeError> {

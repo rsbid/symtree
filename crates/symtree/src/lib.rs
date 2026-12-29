@@ -64,6 +64,11 @@ mod error;
     clippy::redundant_pub_crate,
     reason = "the module is crate-private; `pub` would trip `unreachable_pub`"
 )]
+mod feature_kernel;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "the module is crate-private; `pub` would trip `unreachable_pub`"
+)]
 mod features;
 #[expect(
     clippy::redundant_pub_crate,
