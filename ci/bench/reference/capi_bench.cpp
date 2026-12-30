@@ -18,6 +18,11 @@
 //       --model ../../corpus/v1/many-trees/model.cbm
 //       --rows-file ../../corpus/v1/many-trees/rows.tsv
 //       --case many-trees --rows 100000 --reps 5 --depth 6
+//
+// Pass --hashed-cats for a categorical model to hash every category before
+// timing and call CalcModelPredictionWithHashedCatFeatures. The output
+// `impl` is then `catboost-cpp-hashed`, matching symtree's prepared
+// Features input where hashing is outside the measured loop.
 
 #include <algorithm>
 #include <chrono>
@@ -43,6 +48,7 @@ struct Args {
     std::size_t rows = 100000;
     std::size_t reps = 5;
     std::size_t warmup_percent = 10;
+    bool hashed_cats = false;
 };
 
 struct Indices {
@@ -63,6 +69,8 @@ struct Pointers {
     std::vector<std::vector<const char*>> text_storage;
     std::vector<const char**> cats;
     std::vector<const char**> texts;
+    std::vector<std::vector<int>> hashed_storage;
+    std::vector<const int*> hashed_rows;
 };
 
 [[noreturn]] void fail(const std::string& message) {
@@ -96,10 +104,12 @@ Args parse_args(int argc, char** argv) {
             args.reps = std::stoull(required_value(argc, argv, index));
         } else if (option == "--warmup") {
             args.warmup_percent = std::stoull(required_value(argc, argv, index));
+        } else if (option == "--hashed-cats") {
+            args.hashed_cats = true;
         } else if (option == "-h" || option == "--help") {
             std::cout
                 << "capi_bench --model M --rows-file R [--case NAME] [--depth D]\n"
-                   "           [--rows N] [--reps N] [--warmup PERCENT]\n";
+                   "           [--rows N] [--reps N] [--warmup PERCENT] [--hashed-cats]\n";
             std::exit(0);
         } else {
             fail("unknown argument `" + option + "`");
@@ -242,7 +252,7 @@ Data split_rows(
     return data;
 }
 
-Pointers make_pointers(const Data& data) {
+Pointers make_pointers(const Data& data, bool hashed_cats) {
     Pointers pointers;
     pointers.floats.reserve(data.floats.size());
     for (const auto& row : data.floats) {
@@ -274,6 +284,21 @@ Pointers make_pointers(const Data& data) {
     for (auto& row : pointers.text_storage) {
         pointers.texts.push_back(row.data());
     }
+    if (hashed_cats) {
+        pointers.hashed_storage.reserve(data.cats.size());
+        for (const auto& row : data.cats) {
+            std::vector<int> values;
+            values.reserve(row.size());
+            for (const auto& value : row) {
+                values.push_back(GetStringCatFeatureHash(value.data(), value.size()));
+            }
+            pointers.hashed_storage.push_back(std::move(values));
+        }
+        pointers.hashed_rows.reserve(pointers.hashed_storage.size());
+        for (const auto& row : pointers.hashed_storage) {
+            pointers.hashed_rows.push_back(row.data());
+        }
+    }
     return pointers;
 }
 
@@ -284,6 +309,7 @@ bool call_predict(
     std::size_t float_count,
     const char*** cats,
     std::size_t cat_count,
+    const int** hashed_cats,
     const char*** texts,
     std::size_t text_count,
     double* result,
@@ -299,6 +325,17 @@ bool call_predict(
             cat_count,
             texts,
             text_count,
+            result,
+            result_size);
+    }
+    if (hashed_cats != nullptr) {
+        return CalcModelPredictionWithHashedCatFeatures(
+            model,
+            doc_count,
+            floats,
+            float_count,
+            hashed_cats,
+            cat_count,
             result,
             result_size);
     }
@@ -406,10 +443,14 @@ int main(int argc, char** argv) {
     const auto rows = materialize(source, args.rows);
     const std::size_t width = rows.front().size();
     const auto data = split_rows(rows, indices);
-    auto pointers = make_pointers(data);
     const std::size_t float_count = indices.floats.size();
     const std::size_t cat_count = indices.cats.size();
     const std::size_t text_count = indices.texts.size();
+    if (args.hashed_cats && text_count > 0) {
+        fail("--hashed-cats does not support text features");
+    }
+    const bool use_hashed = args.hashed_cats && cat_count > 0;
+    auto pointers = make_pointers(data, use_hashed);
 
     double checksum = 0.0;
     const std::size_t warm_rows = std::max<std::size_t>(1, rows.size() * args.warmup_percent / 100);
@@ -425,6 +466,7 @@ int main(int argc, char** argv) {
                     float_count,
                     cat_count > 0 ? &pointers.cats[row] : nullptr,
                     cat_count,
+                    use_hashed ? &pointers.hashed_rows[row] : nullptr,
                     text_count > 0 ? &pointers.texts[row] : nullptr,
                     text_count,
                     score.data(),
@@ -448,6 +490,7 @@ int main(int argc, char** argv) {
                     float_count,
                     cat_count > 0 ? &pointers.cats[row] : nullptr,
                     cat_count,
+                    use_hashed ? &pointers.hashed_rows[row] : nullptr,
                     text_count > 0 ? &pointers.texts[row] : nullptr,
                     text_count,
                     score.data(),
@@ -469,6 +512,7 @@ int main(int argc, char** argv) {
                 float_count,
                 cat_count > 0 ? pointers.cats.data() : nullptr,
                 cat_count,
+                use_hashed ? pointers.hashed_rows.data() : nullptr,
                 text_count > 0 ? pointers.texts.data() : nullptr,
                 text_count,
                 output.data(),
@@ -489,6 +533,7 @@ int main(int argc, char** argv) {
                 float_count,
                 cat_count > 0 ? pointers.cats.data() : nullptr,
                 cat_count,
+                use_hashed ? pointers.hashed_rows.data() : nullptr,
                 text_count > 0 ? pointers.texts.data() : nullptr,
                 text_count,
                 output.data(),
@@ -506,8 +551,9 @@ int main(int argc, char** argv) {
     const double speedup = batch_ns > 0.0 ? per_row_ns / batch_ns : 0.0;
     const double rows_per_s = batch_ns > 0.0 ? 1e9 / batch_ns : 0.0;
 
+    const char* implementation = args.hashed_cats ? "catboost-cpp-hashed" : "catboost-cpp";
     std::cout << std::fixed << std::setprecision(3)
-              << "catboost-cpp\t" << args.case_name << '\t' << args.depth << '\t' << trees << '\t'
+              << implementation << '\t' << args.case_name << '\t' << args.depth << '\t' << trees << '\t'
               << width << '\t' << rows.size() << '\t' << median(loads) << '\t' << per_row_ns
               << '\t' << percentile(per_row, 99) << '\t' << batch_ns << '\t'
               << percentile(batch, 99) << '\t' << speedup << '\t' << rows_per_s

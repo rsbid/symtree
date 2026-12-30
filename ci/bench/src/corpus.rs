@@ -24,13 +24,22 @@ pub enum SourceRows {
     Mixed(Vec<Features>),
 }
 
+/// A discovered case before its model is loaded.
+#[derive(Debug)]
+pub struct Found {
+    /// Directory name.
+    pub name: String,
+    /// Path to the canonical `.cbm`.
+    pub model_path: PathBuf,
+    /// Training depth from the manifest, when present.
+    pub depth: Option<usize>,
+}
+
 /// One corpus case ready to benchmark.
 #[derive(Debug)]
 pub struct Case {
     /// Directory name.
     pub name: String,
-    /// Path to the canonical `.cbm`.
-    pub model_path: PathBuf,
     /// Training depth from the manifest, when present.
     pub depth: Option<usize>,
     /// Tree count reported by the loaded model.
@@ -41,13 +50,13 @@ pub struct Case {
     pub source: SourceRows,
 }
 
-/// Finds every case under the corpus directory.
+/// Finds every case under the corpus directory without loading any model.
 ///
 /// # Errors
 ///
 /// Returns an error when the directory cannot be read, a requested case is
-/// missing, or a model or row file is malformed.
-pub fn discover(args: &Args) -> Result<Vec<Case>, Box<dyn std::error::Error>> {
+/// missing, or the directory has no cases.
+pub fn discover(args: &Args) -> Result<Vec<Found>, Box<dyn std::error::Error>> {
     let mut model_paths = Vec::new();
     for entry in std::fs::read_dir(&args.corpus)? {
         let entry = entry?;
@@ -64,20 +73,10 @@ pub fn discover(args: &Args) -> Result<Vec<Case>, Box<dyn std::error::Error>> {
         if !selected(&args.cases, &name) {
             continue;
         }
-        let model = Model::from_path(&model_path)?;
         let directory = model_path
             .parent()
             .ok_or_else(|| format!("{} has no parent directory", model_path.display()))?;
-        let rows_path = directory.join("rows.tsv");
-        let kinds = model.features().kinds().to_vec();
-        cases.push(Case {
-            name,
-            model_path: model_path.clone(),
-            depth: read_depth(&directory.join("manifest.toml")),
-            trees: model.trees(),
-            features: kinds.len(),
-            source: read_rows(&rows_path, &kinds)?,
-        });
+        cases.push(Found { name, depth: read_depth(&directory.join("manifest.toml")), model_path });
     }
 
     for wanted in &args.cases {
@@ -91,6 +90,28 @@ pub fn discover(args: &Args) -> Result<Vec<Case>, Box<dyn std::error::Error>> {
         return Err(format!("no cases under {}", args.corpus.display()).into());
     }
     Ok(cases)
+}
+
+/// Orders the rows for a case whose model is already loaded.
+///
+/// # Errors
+///
+/// Returns an error when the case has no model directory or its rows file is
+/// malformed.
+pub fn open(found: Found, model: &Model) -> Result<Case, Box<dyn std::error::Error>> {
+    let directory = found
+        .model_path
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", found.model_path.display()))?;
+    let kinds = model.features().kinds().to_vec();
+    let source = read_rows(&directory.join("rows.tsv"), &kinds)?;
+    Ok(Case {
+        name: found.name,
+        depth: found.depth,
+        trees: model.trees(),
+        features: kinds.len(),
+        source,
+    })
 }
 
 /// Repeats the source rows until the requested length is reached.

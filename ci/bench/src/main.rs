@@ -43,11 +43,14 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn std::error
         return Ok(());
     }
     let args = Args::parse(arguments.into_iter())?;
-    let cases = corpus::discover(&args)?;
+    let found = corpus::discover(&args)?;
 
-    let mut measurements = Vec::with_capacity(cases.len());
-    for case in &cases {
-        let measurement = measure_case(case, &args)?;
+    let mut measurements = Vec::with_capacity(found.len());
+    for item in found {
+        let load_ms = measure_load(&item, &args)?;
+        let model = Model::from_path(&item.model_path)?;
+        let case = corpus::open(item, &model)?;
+        let measurement = measure_case(&case, &model, &args, load_ms)?;
         measurements.push(measurement);
         if args.format == Format::Table {
             eprintln!("measured {}", case.name);
@@ -57,9 +60,13 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn std::error
     Ok(())
 }
 
-fn measure_case(case: &Case, args: &Args) -> Result<Measurement, Box<dyn std::error::Error>> {
-    let (model, load_ms) = load_model(case, args)?;
-    let context = RunContext { case, args, model: &model, load_ms };
+fn measure_case(
+    case: &Case,
+    model: &Model,
+    args: &Args,
+    load_ms: f64,
+) -> Result<Measurement, Box<dyn std::error::Error>> {
+    let context = RunContext { case, args, model, load_ms };
     match &case.source {
         SourceRows::Float(source) => measure_float(&context, source),
         SourceRows::Mixed(source) => measure_mixed(&context, source),
@@ -73,17 +80,15 @@ struct RunContext<'run> {
     load_ms: f64,
 }
 
-fn load_model(case: &Case, args: &Args) -> Result<(Model, f64), Box<dyn std::error::Error>> {
+fn measure_load(found: &corpus::Found, args: &Args) -> Result<f64, Box<dyn std::error::Error>> {
     let mut loads = Vec::with_capacity(args.reps);
     for _ in 0..args.reps {
         let start = Instant::now();
-        let (loaded, _snapshot) = alloc::measure(|| Model::from_path(&case.model_path));
+        let (loaded, _snapshot) = alloc::measure(|| Model::from_path(&found.model_path));
         drop(loaded?);
         loads.push(start.elapsed().as_secs_f64() * 1e3);
     }
-    let model = Model::from_path(&case.model_path)?;
-    let load_ms = stats::median(&loads).ok_or("no load samples")?;
-    Ok((model, load_ms))
+    stats::median(&loads).ok_or_else(|| "no load samples".into())
 }
 
 /// The prediction call under test.
