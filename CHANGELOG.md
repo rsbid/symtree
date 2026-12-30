@@ -7,6 +7,22 @@ All notable changes to this project are documented here. The format follows
 Predictions are part of the public contract: a change that moves the number produced for an
 existing model is a minor release before 1.0, with a `BREAKING CHANGE:` note.
 
+## [0.7.1] - 2026-12-30
+
+Faster CTR lookups on large tables and refreshed benchmark tables. Predictions are unchanged
+and existing `corpus/v1` cases were not regenerated.
+
+### Performance
+
+- Large CTR tables build a high-hash-bit prefix index that narrows the binary search before
+  lookup. Predictions are unchanged.
+- Publish refreshed benchmark tables on the 33-case corpus, including `cat-ctr-prefix`.
+
+### Added
+
+- The `cat-ctr-prefix` golden case and tests pin that the prefix range is narrowed and
+  consulted by lookup; `corpus/v1` gains this case.
+
 ## [0.7.0] - 2026-12-30
 
 Reusable category hashes and the signed CatBoost C API representation. Predictions and the
