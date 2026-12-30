@@ -5,6 +5,7 @@
 
 use std::path::Path;
 
+use crate::batch::QuantizedRow;
 use crate::cbm;
 use crate::ctr::{CtrFeature, CtrKernel, CtrTable};
 use crate::error::{Error, FormatError, UnsupportedError};
@@ -22,6 +23,7 @@ pub struct Model {
     trees: Vec<TreeLayout>,
     leaf_values: Vec<f64>,
     tree_leaf_offsets: Vec<usize>,
+    max_depth: usize,
     features: FeatureMap,
     scale_and_bias: ScaleAndBias,
     loss: Loss,
@@ -33,6 +35,7 @@ pub struct Model {
     pub(crate) estimated: Vec<usize>,
     pub(crate) text: Option<TextModel>,
     pub(crate) float_kernel: Option<FloatKernel>,
+    pub(crate) quantized_row: Option<Box<QuantizedRow>>,
 }
 
 impl Model {
@@ -109,8 +112,8 @@ impl Model {
 
     /// Depth of the deepest tree in the model.
     #[must_use]
-    pub fn max_depth(&self) -> usize {
-        self.trees.iter().map(|tree| tree.splits().len()).max().unwrap_or(0)
+    pub const fn max_depth(&self) -> usize {
+        self.max_depth
     }
 
     /// The scale applied after the tree sum.
@@ -139,6 +142,7 @@ impl Model {
         self.trees.len()
     }
 
+    #[cfg(test)]
     pub(crate) fn new(parts: ModelParts) -> Result<Self, Error> {
         let dimension = parts.scale_and_bias.len();
         if dimension > MAX_APPROX_DIMENSION {
@@ -159,26 +163,76 @@ impl Model {
             .fold(0_usize, |total, tree| total.saturating_add(tree.leaf_values().len()));
         let mut trees = Vec::with_capacity(parts.trees.len());
         let mut leaf_values = Vec::with_capacity(total_leaves);
-        let mut tree_leaf_offsets = Vec::with_capacity(parts.trees.len().saturating_add(1));
-        tree_leaf_offsets.push(0);
         for tree in parts.trees {
             let (splits, leaves) = tree.into_parts();
             leaf_values.extend_from_slice(&leaves);
-            tree_leaf_offsets.push(leaf_values.len());
             trees.push(TreeLayout::new(splits));
         }
-        let float_kernel = FloatKernel::new(&trees, &parts.features);
-        let ctr_kernel = CtrKernel::new(&trees, &parts.ctr_features)?.map(Box::new);
+        Self::from_flat(ModelFlatParts {
+            trees,
+            leaf_values,
+            features: parts.features,
+            scale_and_bias: parts.scale_and_bias,
+            loss: parts.loss,
+            ctr_features: parts.ctr_features,
+            ctr_tables: parts.ctr_tables,
+            estimated: parts.estimated,
+            text: parts.text,
+        })
+    }
+
+    /// Build a model from resolved layouts and one owned flat leaf array.
+    pub(crate) fn from_flat(parts: ModelFlatParts) -> Result<Self, Error> {
+        let dimension = parts.scale_and_bias.len();
+        if dimension > MAX_APPROX_DIMENSION {
+            return Err(FormatError::LimitExceeded.into());
+        }
+        if dimension > 1 && !parts.loss.is_multiclass() {
+            return Err(UnsupportedError::Loss.into());
+        }
+        let mut tree_leaf_offsets: Vec<usize> =
+            Vec::with_capacity(parts.trees.len().saturating_add(1));
+        tree_leaf_offsets.push(0);
+        let mut max_depth = 0_usize;
+        for tree in &parts.trees {
+            let depth = tree.splits().len();
+            if depth > MAX_DEPTH {
+                return Err(FormatError::LimitExceeded.into());
+            }
+            max_depth = max_depth.max(depth);
+            let count =
+                (1_usize << depth).checked_mul(dimension).ok_or(FormatError::LimitExceeded)?;
+            let end = tree_leaf_offsets
+                .last()
+                .copied()
+                .and_then(|start| start.checked_add(count))
+                .ok_or(FormatError::LimitExceeded)?;
+            tree_leaf_offsets.push(end);
+        }
+        if tree_leaf_offsets.last().copied() != Some(parts.leaf_values.len()) {
+            return Err(FormatError::TreeShape.into());
+        }
+        if parts.leaf_values.iter().any(|value| !value.is_finite()) {
+            return Err(FormatError::NonFiniteValue.into());
+        }
+        let float_kernel = FloatKernel::new(&parts.trees, &parts.features);
+        let ctr_kernel = CtrKernel::new(&parts.trees, &parts.ctr_features)?.map(Box::new);
         let feature_kernel = if float_kernel.is_none() {
-            FeatureKernel::new(&trees, &parts.features, &parts.estimated, ctr_kernel.as_deref())?
-                .map(Box::new)
+            FeatureKernel::new(
+                &parts.trees,
+                &parts.features,
+                &parts.estimated,
+                ctr_kernel.as_deref(),
+            )?
+            .map(Box::new)
         } else {
             None
         };
-        Ok(Self {
-            trees,
-            leaf_values,
+        let mut model = Self {
+            trees: parts.trees,
+            leaf_values: parts.leaf_values,
             tree_leaf_offsets,
+            max_depth,
             features: parts.features,
             scale_and_bias: parts.scale_and_bias,
             loss: parts.loss,
@@ -190,7 +244,12 @@ impl Model {
             estimated: parts.estimated,
             text: parts.text,
             float_kernel,
-        })
+            quantized_row: None,
+        };
+        if model.float_kernel.is_none() && model.feature_kernel.is_none() {
+            model.quantized_row = QuantizedRow::new(&model).map(Box::new);
+        }
+        Ok(model)
     }
 
     #[must_use]
@@ -229,8 +288,23 @@ impl Model {
     }
 }
 
+/// Resolved layouts and one owned leaf array, moved into a [`Model`] without copies.
+#[derive(Debug)]
+pub(crate) struct ModelFlatParts {
+    pub(crate) trees: Vec<TreeLayout>,
+    pub(crate) leaf_values: Vec<f64>,
+    pub(crate) features: FeatureMap,
+    pub(crate) scale_and_bias: ScaleAndBias,
+    pub(crate) loss: Loss,
+    pub(crate) ctr_features: Vec<CtrFeature>,
+    pub(crate) ctr_tables: Vec<CtrTable>,
+    pub(crate) estimated: Vec<usize>,
+    pub(crate) text: Option<TextModel>,
+}
+
 /// The validated pieces a reader assembles into a [`Model`].
 #[derive(Debug, Clone)]
+#[cfg(test)]
 pub(crate) struct ModelParts {
     pub(crate) trees: Vec<ObliviousTree>,
     pub(crate) features: FeatureMap,
@@ -461,7 +535,7 @@ pub(crate) struct TreeLayout {
 }
 
 impl TreeLayout {
-    const fn new(splits: Vec<Split>) -> Self {
+    pub(crate) const fn new(splits: Vec<Split>) -> Self {
         Self { splits }
     }
 
@@ -490,6 +564,20 @@ impl<'values> Leaves<'values> {
         self.values.get(start..end)
     }
 
+    /// One scalar leaf value of a tree.
+    pub(crate) fn value(&self, index: usize, leaf: usize) -> Option<f64> {
+        self.tree(index)?.get(leaf).copied()
+    }
+
+    /// A fixed-size window at the tree's real offset, for bounded byte indices.
+    ///
+    /// This can include the following tree's values. Callers must form indices
+    /// from this tree's own splits, so no value outside its leaves is read.
+    pub(crate) fn window<const N: usize>(&self, index: usize) -> Option<&'values [f64; N]> {
+        let start = *self.offsets.get(index)?;
+        self.values.get(start..)?.first_chunk()
+    }
+
     /// Number of trees described by the offsets.
     pub(crate) const fn tree_count(&self) -> usize {
         self.offsets.len().saturating_sub(1)
@@ -498,11 +586,13 @@ impl<'values> Leaves<'values> {
 
 /// One symmetric tree: split decisions by level and one leaf per bit pattern.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg(test)]
 pub(crate) struct ObliviousTree {
     splits: Vec<Split>,
     leaf_values: Vec<f64>,
 }
 
+#[cfg(test)]
 impl ObliviousTree {
     #[cfg(test)]
     pub(crate) fn new(splits: Vec<Split>, leaf_values: Vec<f64>) -> Result<Self, FormatError> {

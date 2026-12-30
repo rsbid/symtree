@@ -18,19 +18,21 @@ use crate::model::{FeatureMap, Leaves, Split, TreeLayout};
 use crate::row::Row;
 use crate::types::{FeatureIndex, FeatureKind, NanMode, narrow_to_f32};
 
-/// Used float features a single-row call may binarize without allocating.
-///
-/// A larger model falls back to the generic kernel rather than allocating in
-/// [`crate::Model::predict`]; `predict_many` is unaffected because it may reuse
-/// one buffer for the batch.
+/// Float slots covered by the small single-row buffer.
 pub(crate) const STACK_BINS: usize = 64;
 
-/// One split after binarization: a slot into the row bins and a threshold.
+/// Float slots covered by the large single-row buffer. Above this limit the
+/// generic kernel keeps scalar prediction allocation-free.
+pub(crate) const LARGE_STACK_BINS: usize = 512;
+
+/// One split after binarization: a slot into the row bins and its threshold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FastSplit {
-    slot: u8,
-    threshold: u32,
+    slot: u16,
+    threshold: u16,
 }
+
+const _: () = assert!(size_of::<FastSplit>() == 4, "a compiled float split must fit four bytes");
 
 impl FastSplit {
     const ZERO: Self = Self { slot: 0, threshold: 0 };
@@ -54,6 +56,10 @@ pub(crate) struct FloatKernel {
     nan_modes: Vec<NanMode>,
     /// One entry per tree, in model order.
     trees: Vec<FastTree>,
+    /// Whether leaf lookups are deep enough to benefit from batching them.
+    pipelined: bool,
+    /// Common tree depth when every tree has the same depth.
+    uniform_depth: Option<u8>,
 }
 
 /// Collects the borders each float feature is split on, then flattens the trees.
@@ -106,7 +112,7 @@ impl<'features> Builder<'features> {
     }
 
     fn finish(mut self, trees: &[TreeLayout]) -> Option<FloatKernel> {
-        if self.slots.len() > STACK_BINS {
+        if self.slots.len() > LARGE_STACK_BINS {
             return None;
         }
         for list in &mut self.borders {
@@ -119,11 +125,18 @@ impl<'features> Builder<'features> {
             fast_trees.push(self.append_tree(tree)?);
         }
 
+        let pipelined = fast_trees.iter().any(|tree| usize::from(tree.depth) >= 8_usize);
+        let uniform_depth = fast_trees
+            .first()
+            .map(|tree| tree.depth)
+            .filter(|depth| fast_trees.iter().all(|tree| tree.depth == *depth));
         Some(FloatKernel {
             slots: self.slots,
             borders: self.borders,
             nan_modes: self.nan_modes,
             trees: fast_trees,
+            pipelined,
+            uniform_depth,
         })
     }
 
@@ -140,8 +153,8 @@ impl<'features> Builder<'features> {
             let list = self.borders.get(usize::try_from(slot).ok()?)?;
             let threshold = list.binary_search_by(|probe| probe.total_cmp(&border.get())).ok()?;
             *entry = FastSplit {
-                slot: u8::try_from(slot).ok()?,
-                threshold: u32::try_from(threshold).ok()?,
+                slot: u16::try_from(slot).ok()?,
+                threshold: u16::try_from(threshold).ok()?,
             };
         }
         Some(FastTree { splits, depth: u8::try_from(tree.splits().len()).ok()? })
@@ -168,6 +181,21 @@ impl FloatKernel {
         self.slots.len()
     }
 
+    #[expect(
+        clippy::large_stack_arrays,
+        reason = "a bounded 2 KiB buffer keeps large rows allocation-free"
+    )]
+    pub(crate) fn with_bins<T>(
+        &self,
+        score: impl FnOnce(&mut [u32]) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        if self.slot_count() <= STACK_BINS {
+            score(&mut [0; STACK_BINS])
+        } else {
+            score(&mut [0; LARGE_STACK_BINS])
+        }
+    }
+
     /// Binarizes the row into `bins`, selects a leaf in every tree and sums.
     pub(crate) fn sum(
         &self,
@@ -181,9 +209,20 @@ impl FloatKernel {
 
     /// Select a leaf in every tree from bins that [`Self::fill_bins`] or
     /// [`Self::fill_bins_features`] has filled, and sum the tree leaves.
+    #[inline]
     pub(crate) fn sum_bins(&self, bins: &[u32], leaves: Leaves<'_>) -> Result<f64, Error> {
         if self.trees.len() != leaves.tree_count() {
             return Err(FormatError::TreeShape.into());
+        }
+        if self.pipelined {
+            return sum_bins_pipelined(&self.trees, bins, leaves);
+        }
+        if let Some(depth) = self.uniform_depth {
+            match depth {
+                4 => return sum_bins_short::<4, 16>(&self.trees, bins, leaves),
+                6 => return sum_bins_short::<6, 64>(&self.trees, bins, leaves),
+                _ => {}
+            }
         }
         let mut raw = 0.0_f64;
         for (tree_index, fast) in self.trees.iter().enumerate() {
@@ -233,15 +272,31 @@ impl FloatKernel {
         for (sum, value) in sums.iter_mut().zip(output.iter()) {
             *sum = *value;
         }
-        for (tree_index, fast) in self.trees.iter().enumerate() {
-            let tree_leaves = leaves.tree(tree_index).ok_or(FormatError::TreeShape)?;
+        let chunks = self.trees.chunks_exact(4);
+        let remaining = chunks.remainder();
+        let mut tree_index = 0_usize;
+        for chunk in chunks {
+            let [first, second, third, fourth] = chunk else {
+                return Err(FormatError::TreeShape.into());
+            };
+            let first_index = leaf_index_of(first, bins)?;
+            let second_index = leaf_index_of(second, bins)?;
+            let third_index = leaf_index_of(third, bins)?;
+            let fourth_index = leaf_index_of(fourth, bins)?;
+            let blocks = [
+                leaf_block::<N>(leaves, tree_index, first_index)?,
+                leaf_block::<N>(leaves, tree_index + 1, second_index)?,
+                leaf_block::<N>(leaves, tree_index + 2, third_index)?,
+                leaf_block::<N>(leaves, tree_index + 3, fourth_index)?,
+            ];
+            add_blocks(&mut sums, blocks);
+            tree_index += 4;
+        }
+        for fast in remaining {
             let index = leaf_index_of(fast, bins)?;
-            let start = index.checked_mul(N).ok_or(FormatError::TreeShape)?;
-            let end = start.checked_add(N).ok_or(FormatError::TreeShape)?;
-            let block = tree_leaves.get(start..end).ok_or(FormatError::TreeShape)?;
-            for (sum, value) in sums.iter_mut().zip(block) {
-                *sum += *value;
-            }
+            let block = leaf_block::<N>(leaves, tree_index, index)?;
+            add_block(&mut sums, block);
+            tree_index += 1;
         }
         for (slot, sum) in output.iter_mut().zip(sums) {
             *slot = sum;
@@ -312,11 +367,91 @@ fn nan_bin(mode: NanMode, borders: usize) -> Result<u32, Error> {
     }
 }
 
+#[inline]
+fn sum_bins_short<const D: usize, const L: usize>(
+    trees: &[FastTree],
+    bins: &[u32],
+    leaves: Leaves<'_>,
+) -> Result<f64, Error> {
+    let mut raw = 0.0_f64;
+    for (tree_index, tree) in trees.iter().enumerate() {
+        let mut index = 0_usize;
+        for (position, split) in tree.splits.iter().take(D).enumerate() {
+            let bin = *bins.get(usize::from(split.slot)).ok_or(FormatError::TreeShape)?;
+            index |= usize::from(bin > u32::from(split.threshold)) << position;
+        }
+        let window = leaves.window::<L>(tree_index).ok_or(FormatError::TreeShape)?;
+        raw += *window.get(index).ok_or(FormatError::TreeShape)?;
+    }
+    Ok(raw)
+}
+
+#[inline(never)]
+fn sum_bins_pipelined(trees: &[FastTree], bins: &[u32], leaves: Leaves<'_>) -> Result<f64, Error> {
+    let mut raw = 0.0_f64;
+    let chunks = trees.chunks_exact(4);
+    let remaining = chunks.remainder();
+    let mut tree_index = 0_usize;
+    for chunk in chunks {
+        let [first, second, third, fourth] = chunk else {
+            return Err(FormatError::TreeShape.into());
+        };
+        let first_index = leaf_index_of(first, bins)?;
+        let second_index = leaf_index_of(second, bins)?;
+        let third_index = leaf_index_of(third, bins)?;
+        let fourth_index = leaf_index_of(fourth, bins)?;
+        let first_value = leaf_value(leaves, tree_index, first_index)?;
+        let second_value = leaf_value(leaves, tree_index + 1, second_index)?;
+        let third_value = leaf_value(leaves, tree_index + 2, third_index)?;
+        let fourth_value = leaf_value(leaves, tree_index + 3, fourth_index)?;
+        raw += first_value;
+        raw += second_value;
+        raw += third_value;
+        raw += fourth_value;
+        tree_index += 4;
+    }
+    for fast in remaining {
+        let index = leaf_index_of(fast, bins)?;
+        raw += leaf_value(leaves, tree_index, index)?;
+        tree_index += 1;
+    }
+    Ok(raw)
+}
+
+fn add_blocks<const N: usize>(sums: &mut [f64; N], blocks: [[f64; N]; 4]) {
+    for block in blocks {
+        add_block(sums, block);
+    }
+}
+
+fn add_block<const N: usize>(sums: &mut [f64; N], block: [f64; N]) {
+    for (sum, value) in sums.iter_mut().zip(block) {
+        *sum += value;
+    }
+}
+
+fn leaf_block<const N: usize>(
+    leaves: Leaves<'_>,
+    tree: usize,
+    index: usize,
+) -> Result<[f64; N], Error> {
+    let values = leaves.tree(tree).ok_or(FormatError::TreeShape)?;
+    let start = index.checked_mul(N).ok_or(FormatError::TreeShape)?;
+    let end = start.checked_add(N).ok_or(FormatError::TreeShape)?;
+    let block = values.get(start..end).ok_or(FormatError::TreeShape)?;
+    block.try_into().map_err(|_error| FormatError::TreeShape.into())
+}
+
+fn leaf_value(leaves: Leaves<'_>, tree: usize, index: usize) -> Result<f64, Error> {
+    let values = leaves.tree(tree).ok_or(FormatError::TreeShape)?;
+    values.get(index).copied().ok_or_else(|| FormatError::TreeShape.into())
+}
+
 fn leaf_index_of(tree: &FastTree, bins: &[u32]) -> Result<usize, Error> {
     let mut index = 0_usize;
     for (position, split) in tree.splits.iter().take(usize::from(tree.depth)).enumerate() {
         let bin = *bins.get(usize::from(split.slot)).ok_or(FormatError::TreeShape)?;
-        index |= usize::from(bin > split.threshold) << position;
+        index |= usize::from(bin > u32::from(split.threshold)) << position;
     }
     Ok(index)
 }
@@ -395,7 +530,7 @@ mod tests {
     }
 
     #[test]
-    fn a_model_with_more_than_the_stack_bins_falls_back() {
+    fn a_model_with_more_than_the_small_stack_bins_still_quantizes() {
         let mut trees = Vec::new();
         let mut kinds = Vec::new();
         for index in 0..65_usize {
@@ -422,8 +557,88 @@ mod tests {
             text: None,
         })
         .expect("model is valid");
-        assert!(model.float_kernel.is_none());
+        assert!(model.float_kernel.is_some());
         assert_eq!(model.predict(&[1.0; 65]).expect("score").to_bits(), 65.0_f64.to_bits());
+    }
+
+    fn one_split_per_feature(count: usize) -> Model {
+        let mut trees = Vec::with_capacity(count);
+        let mut kinds = Vec::with_capacity(count);
+        for index in 0..count {
+            let feature = FeatureIndex::new(index).expect("feature index");
+            let border = Border::new(0.5).expect("border");
+            trees.push(
+                ObliviousTree::new(
+                    vec![Split::float(feature, border, NanMode::Min)],
+                    vec![0.0, 1.0],
+                )
+                .expect("tree"),
+            );
+            kinds.push(FeatureKind::Float(NanMode::Min));
+        }
+        let slots = kinds.into_iter().map(|kind| (kind, None)).collect();
+        Model::new(ModelParts {
+            trees,
+            features: FeatureMap::new(slots),
+            scale_and_bias: ScaleAndBias::new(1.0, 0.0).expect("scale"),
+            loss: Loss::Rmse,
+            ctr_features: Vec::new(),
+            ctr_tables: Vec::new(),
+            estimated: Vec::new(),
+            text: None,
+        })
+        .expect("model is valid")
+    }
+
+    #[test]
+    fn the_large_stack_bin_boundary_keeps_scalar_prediction() {
+        let fits = one_split_per_feature(super::LARGE_STACK_BINS);
+        assert!(fits.float_kernel.is_some(), "512 slots fit the large stack buffer");
+        assert_eq!(
+            fits.predict(&vec![1.0; super::LARGE_STACK_BINS]).expect("score").to_bits(),
+            512.0_f64.to_bits()
+        );
+        let over = one_split_per_feature(super::LARGE_STACK_BINS + 1);
+        assert!(over.float_kernel.is_none(), "513 slots fall back to the generic kernel");
+        assert_eq!(
+            over.predict(&vec![1.0; super::LARGE_STACK_BINS + 1]).expect("score").to_bits(),
+            513.0_f64.to_bits()
+        );
+    }
+
+    #[test]
+    fn the_u16_threshold_boundary_falls_back_past_65536_borders() {
+        let feature = FeatureIndex::new(0).expect("feature index");
+        let build = |count: usize| {
+            let trees = (0..count)
+                .map(|index| {
+                    let value = f64::from(u32::try_from(index).expect("index fits in u32"));
+                    let border = Border::new(value).expect("border");
+                    ObliviousTree::new(
+                        vec![Split::float(feature, border, NanMode::Min)],
+                        vec![0.0, 1.0],
+                    )
+                    .expect("tree")
+                })
+                .collect();
+            Model::new(ModelParts {
+                trees,
+                features: FeatureMap::new(vec![(FeatureKind::Float(NanMode::Min), None)]),
+                scale_and_bias: ScaleAndBias::new(1.0, 0.0).expect("scale"),
+                loss: Loss::Rmse,
+                ctr_features: Vec::new(),
+                ctr_tables: Vec::new(),
+                estimated: Vec::new(),
+                text: None,
+            })
+            .expect("model is valid")
+        };
+        let fits = build(65_536);
+        assert!(fits.float_kernel.is_some(), "65,536 borders keep the last u16 threshold");
+        assert_eq!(fits.predict(&[65_536.5]).expect("score").to_bits(), 65_536.0_f64.to_bits());
+        let over = build(65_537);
+        assert!(over.float_kernel.is_none(), "65,537 borders exceed a u16 threshold");
+        assert_eq!(over.predict(&[65_536.5]).expect("score").to_bits(), 65_537.0_f64.to_bits());
     }
 
     #[test]

@@ -17,8 +17,8 @@ mod text;
 
 use self::flatbuffers::{Buffer, Table};
 use crate::assemble::{
-    self, CatSpec, CtrSpec, EstimatedSpec, FeatureSpec, FloatSpec, OneHotSpec, RawProjection,
-    RawTree, TextSpec,
+    self, CatSpec, CtrSpec, EstimatedSpec, FeatureSpec, FloatSpec, OneHotSpec, RawForest,
+    RawProjection, RawTree, TextSpec,
 };
 use crate::ctr::{CtrBaseKey, CtrTable, CtrType, CtrValues};
 use crate::error::{Error, FormatError, UnsupportedError};
@@ -28,7 +28,7 @@ use crate::limits::{
     MAX_CTR_TABLES, MAX_DEPTH, MAX_FEATURES, MAX_TREES,
 };
 use crate::loss::Loss;
-use crate::model::{Model, ModelParts, ScaleAndBias};
+use crate::model::{Model, ModelFlatParts, ScaleAndBias};
 use crate::types::{Border, NanMode};
 
 /// The only core layout this reader supports.
@@ -65,10 +65,11 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Model, Error> {
     let parts = read_tables(&parts, tail)?;
     let layout = assemble::layout(&features, parts.ctr, parts.text)?;
     let raw = read_forest(buffer, trees, dimension)?;
-    let forest = assemble::build_trees(&raw, &layout.bins, dimension)?;
+    let forest = assemble::build_trees(raw, &layout.bins, dimension)?;
     let scale_and_bias = read_scale_and_bias(buffer, trees, dimension)?;
-    Model::new(ModelParts {
-        trees: forest,
+    Model::from_flat(ModelFlatParts {
+        trees: forest.trees,
+        leaf_values: forest.leaves,
         features: layout.features,
         scale_and_bias,
         loss,
@@ -645,16 +646,16 @@ struct Forest {
     leaves: Vec<f64>,
 }
 
-fn read_forest(buffer: Buffer<'_>, table: Table, dimension: usize) -> Result<Vec<RawTree>, Error> {
+fn read_forest(buffer: Buffer<'_>, table: Table, dimension: usize) -> Result<RawForest, Error> {
     let sizes = read_sizes(buffer, table)?;
     let offsets = read_offsets(buffer, table, &sizes)?;
     let splits = read_splits(buffer, table, &sizes)?;
     let leaves = read_leaves(buffer, table, &sizes, dimension)?;
     let forest = Forest { sizes, offsets, splits, leaves };
-    build_forest(&forest, dimension)
+    build_forest(forest, dimension)
 }
 
-fn build_forest(forest: &Forest, dimension: usize) -> Result<Vec<RawTree>, Error> {
+fn build_forest(forest: Forest, dimension: usize) -> Result<RawForest, Error> {
     let mut trees = Vec::with_capacity(forest.sizes.len());
     let mut leaf_offset = 0_usize;
     for (tree_index, depth) in forest.sizes.iter().copied().enumerate() {
@@ -666,15 +667,13 @@ fn build_forest(forest: &Forest, dimension: usize) -> Result<Vec<RawTree>, Error
             splits.push(usize::try_from(raw).map_err(|_error| FormatError::TreeShape)?);
         }
         let count = leaf_count(depth)?.checked_mul(dimension).ok_or(FormatError::LimitExceeded)?;
-        let end = leaf_offset.checked_add(count).ok_or(FormatError::TreeShape)?;
-        let leaves = forest.leaves.get(leaf_offset..end).ok_or(FormatError::TreeShape)?.to_vec();
-        trees.push(RawTree { splits, leaves });
-        leaf_offset = end;
+        leaf_offset = leaf_offset.checked_add(count).ok_or(FormatError::TreeShape)?;
+        trees.push(RawTree { splits });
     }
     if leaf_offset != forest.leaves.len() {
         return Err(FormatError::TreeShape.into());
     }
-    Ok(trees)
+    Ok(RawForest { trees, leaves: forest.leaves })
 }
 
 fn read_sizes(buffer: Buffer<'_>, table: Table) -> Result<Vec<usize>, Error> {

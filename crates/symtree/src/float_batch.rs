@@ -14,25 +14,21 @@
 //! leaves in the same order as the single-row kernel.
 
 use crate::error::{Error, FormatError, ShapeError};
-use crate::model::{Model, Split};
+use crate::model::{Leaves, Model, Split};
 use crate::types::{FeatureIndex, NanMode, narrow_to_f32};
 
-/// Rows per block. The bin matrix of a block is `slots * rows` bytes, so a
-/// small block keeps it in L1 next to the indexes and the row sums.
+/// Largest rows per block. The bin matrix of a block is `slots * rows` bytes,
+/// so a small block keeps it near the cache next to the indexes and row sums.
 const BLOCK_ROWS: usize = 512_usize;
+
+/// Byte budget for the bin matrix of one block.
+///
+/// A wide model shrinks its block instead of allocating `slots * 512` bytes;
+/// the same bound also covers the index and output scratch per row.
+const BINS_BUDGET: usize = 256 * 1024;
 
 /// Largest tree the byte-index kernel handles.
 pub(crate) const MAX_DEPTH: usize = 8_usize;
-
-/// Padded scalar leaf table per tree: every `u8` index is in range.
-const SCALAR_TABLE: usize = 256_usize;
-
-/// Largest total scalar leaf table the compact kernel may add.
-///
-/// A table pads every tree to 256 values; above this budget that copy costs
-/// more than the compact kernel saves, so the generic batch path handles the
-/// model instead.
-const MAX_SCALAR_TABLE_BYTES: usize = 8 * 1024 * 1024;
 
 /// One float feature's binarization state.
 #[derive(Debug)]
@@ -81,8 +77,6 @@ pub(crate) struct FloatBatch<'model> {
     slots: Vec<FloatSlot>,
     tree_offsets: Vec<usize>,
     splits: Vec<TreeSplit>,
-    /// Scalar leaf tables padded to [`SCALAR_TABLE`] entries per tree.
-    scalar_leaves: Vec<f64>,
     /// Float features whose `NaN` handling rejects a row.
     forbidden: Vec<FeatureIndex>,
     /// Feature bins in column-major order for the current block.
@@ -104,9 +98,6 @@ impl<'model> FloatBatch<'model> {
         if model.tree_slices().iter().any(|tree| tree.splits().len() > MAX_DEPTH) {
             return Ok(None);
         }
-        if model.dimension() == 1_usize && !scalar_table_fits(model.trees())? {
-            return Ok(None);
-        }
         let Some(collected) = collect_slots(model)? else {
             return Ok(None);
         };
@@ -117,14 +108,11 @@ impl<'model> FloatBatch<'model> {
             .map(|slot| slot.flat)
             .collect();
         let (tree_offsets, splits) = compile_splits(model, &keys, &slots)?;
-        let scalar_leaves =
-            if model.dimension() == 1_usize { build_scalar_leaves(model)? } else { Vec::new() };
         Ok(Some(Self {
             model,
             slots,
             tree_offsets,
             splits,
-            scalar_leaves,
             forbidden,
             bins: Vec::new(),
             indexes: Vec::new(),
@@ -139,7 +127,8 @@ impl<'model> FloatBatch<'model> {
         scores: &mut [f64],
         dimension: usize,
     ) -> Result<(), Error> {
-        for (start, end) in block_ranges(rows.len()) {
+        let stride = block_rows(self.slots.len(), rows.len());
+        for (start, end) in block_ranges(rows.len(), stride) {
             let block = rows.get(start..end).ok_or(FormatError::TreeShape)?;
             let output_start = start.checked_mul(dimension).ok_or(FormatError::LimitExceeded)?;
             let output_end = end.checked_mul(dimension).ok_or(FormatError::LimitExceeded)?;
@@ -239,16 +228,19 @@ impl<'model> FloatBatch<'model> {
     }
 
     fn accumulate_scalar(&mut self, output: &mut [f64], stride: usize) -> Result<(), Error> {
-        let Self { model, tree_offsets, splits, scalar_leaves, bins, indexes, .. } = self;
+        let Self { model, tree_offsets, splits, bins, indexes, .. } = self;
+        let leaves = model.leaves();
         for tree in 0..model.trees() {
             let tree_splits = tree_splits(tree, tree_offsets, splits)?;
             build_indexes(tree_splits, bins.as_slice(), indexes.as_mut_slice(), stride)?;
-            let base = tree.checked_mul(SCALAR_TABLE).ok_or(FormatError::LimitExceeded)?;
-            let end = base.checked_add(SCALAR_TABLE).ok_or(FormatError::LimitExceeded)?;
-            let slice = scalar_leaves.get(base..end).ok_or(FormatError::TreeShape)?;
-            let table: &[f64; SCALAR_TABLE] =
-                slice.try_into().map_err(|_error| FormatError::TreeShape)?;
-            add_scalar_leaves(table, indexes.as_slice(), output)?;
+            // A byte index always fits this window, and the tree's depth
+            // guarantees that the index still selects one of its own leaves.
+            if let Some(window) = leaves.window::<256>(tree) {
+                add_scalar_window(window, indexes, output)?;
+                continue;
+            }
+            let values = leaves.tree(tree).ok_or(FormatError::TreeShape)?;
+            add_scalar_leaves(values, indexes.as_slice(), output)?;
         }
         Ok(())
     }
@@ -264,36 +256,24 @@ impl<'model> FloatBatch<'model> {
         for tree in 0..model.trees() {
             let tree_splits = tree_splits(tree, tree_offsets, splits)?;
             build_indexes(tree_splits, bins.as_slice(), indexes.as_mut_slice(), stride)?;
+            let handled = match dimension {
+                2 => try_add_vector_window::<2, 512>(leaves, tree, indexes, output)?,
+                3 => try_add_vector_window::<3, 768>(leaves, tree, indexes, output)?,
+                4 => try_add_vector_window::<4, 1024>(leaves, tree, indexes, output)?,
+                _ => false,
+            };
+            if handled {
+                continue;
+            }
             let leaf_values = leaves.tree(tree).ok_or(FormatError::TreeShape)?;
-            add_vector_leaves(leaf_values, indexes.as_slice(), output, dimension)?;
+            match dimension {
+                2 => add_vector_leaves_fixed::<2>(leaf_values, indexes, output)?,
+                3 => add_vector_leaves_fixed::<3>(leaf_values, indexes, output)?,
+                _ => add_vector_leaves(leaf_values, indexes, output, dimension)?,
+            }
         }
         Ok(())
     }
-}
-
-/// Whether the padded scalar leaf tables stay inside the compact kernel's budget.
-fn scalar_table_fits(trees: usize) -> Result<bool, Error> {
-    let entries = trees.checked_mul(SCALAR_TABLE).ok_or(FormatError::LimitExceeded)?;
-    let bytes = entries.checked_mul(size_of::<f64>()).ok_or(FormatError::LimitExceeded)?;
-    Ok(bytes <= MAX_SCALAR_TABLE_BYTES)
-}
-
-/// Copies every scalar tree's leaves into a fixed 256-entry table.
-fn build_scalar_leaves(model: &Model) -> Result<Vec<f64>, Error> {
-    let leaves = model.leaves();
-    let total = model.trees().checked_mul(SCALAR_TABLE).ok_or(FormatError::LimitExceeded)?;
-    let mut table = vec![0.0_f64; total];
-    for tree in 0..model.trees() {
-        let values = leaves.tree(tree).ok_or(FormatError::TreeShape)?;
-        if values.len() > SCALAR_TABLE {
-            return Err(FormatError::TreeShape.into());
-        }
-        let start = tree.checked_mul(SCALAR_TABLE).ok_or(FormatError::LimitExceeded)?;
-        let end = start.checked_add(values.len()).ok_or(FormatError::LimitExceeded)?;
-        let target = table.get_mut(start..end).ok_or(FormatError::TreeShape)?;
-        target.copy_from_slice(values);
-    }
-    Ok(table)
 }
 
 /// The distinct float slots and their identity keys.
@@ -420,17 +400,48 @@ fn build_indexes(
     Ok(())
 }
 
-/// Adds one scalar tree's padded leaf table to every row of the block.
-fn add_scalar_leaves(
-    table: &[f64; SCALAR_TABLE],
-    indexes: &[u8],
-    output: &mut [f64],
-) -> Result<(), Error> {
+/// Adds one scalar tree's leaves to every row of the block.
+#[inline]
+fn add_scalar_window(window: &[f64; 256], indexes: &[u8], output: &mut [f64]) -> Result<(), Error> {
+    let mut sum_chunks = output.chunks_exact_mut(4);
+    let mut byte_chunks = indexes.chunks_exact(4);
+    for (group, bytes) in (&mut sum_chunks).zip(&mut byte_chunks) {
+        let [first, second, third, fourth] = group else {
+            return Err(FormatError::TreeShape.into());
+        };
+        let [a, b, c, d] = bytes else {
+            return Err(FormatError::TreeShape.into());
+        };
+        *first += *window.get(usize::from(*a)).ok_or(FormatError::TreeShape)?;
+        *second += *window.get(usize::from(*b)).ok_or(FormatError::TreeShape)?;
+        *third += *window.get(usize::from(*c)).ok_or(FormatError::TreeShape)?;
+        *fourth += *window.get(usize::from(*d)).ok_or(FormatError::TreeShape)?;
+    }
+    for (sum, &index) in sum_chunks.into_remainder().iter_mut().zip(byte_chunks.remainder()) {
+        *sum += *window.get(usize::from(index)).ok_or(FormatError::TreeShape)?;
+    }
+    Ok(())
+}
+
+fn add_scalar_leaves(table: &[f64], indexes: &[u8], output: &mut [f64]) -> Result<(), Error> {
     for (sum, index) in output.iter_mut().zip(indexes.iter()) {
         let leaf = usize::from(*index);
         *sum += *table.get(leaf).ok_or(FormatError::TreeShape)?;
     }
     Ok(())
+}
+
+fn try_add_vector_window<const N: usize, const LEN: usize>(
+    leaves: Leaves<'_>,
+    tree: usize,
+    indexes: &[u8],
+    output: &mut [f64],
+) -> Result<bool, Error> {
+    let Some(window) = leaves.window::<LEN>(tree) else {
+        return Ok(false);
+    };
+    add_vector_leaves_fixed::<N>(window, indexes, output)?;
+    Ok(true)
 }
 
 /// Adds one vector tree's leaf block to every row of the block.
@@ -447,6 +458,23 @@ fn add_vector_leaves(
         let values = leaf_values.get(base..end).ok_or(FormatError::TreeShape)?;
         for (sum, value) in row.iter_mut().zip(values.iter()) {
             *sum += *value;
+        }
+    }
+    Ok(())
+}
+
+fn add_vector_leaves_fixed<const N: usize>(
+    leaf_values: &[f64],
+    indexes: &[u8],
+    output: &mut [f64],
+) -> Result<(), Error> {
+    for (row, &index) in output.chunks_exact_mut(N).zip(indexes) {
+        let base = usize::from(index) * N;
+        let values = leaf_values.get(base..base + N).ok_or(FormatError::TreeShape)?;
+        let values: &[f64; N] = values.try_into().map_err(|_error| FormatError::TreeShape)?;
+        let sums: &mut [f64; N] = row.try_into().map_err(|_error| FormatError::TreeShape)?;
+        for (sum, &value) in sums.iter_mut().zip(values) {
+            *sum += value;
         }
     }
     Ok(())
@@ -480,10 +508,19 @@ fn apply_scale_and_bias(model: &Model, target: &mut [f64], dimension: usize) -> 
     Ok(())
 }
 
-/// Row ranges of one batch, each at most [`BLOCK_ROWS`] rows long.
-fn block_ranges(rows: usize) -> impl Iterator<Item = (usize, usize)> {
-    (0..rows).step_by(BLOCK_ROWS).map(move |start| {
-        let end = start.saturating_add(BLOCK_ROWS).min(rows);
+/// Rows per block: bounded by the bin matrix budget and by [`BLOCK_ROWS`].
+fn block_rows(slots: usize, rows: usize) -> usize {
+    if rows == 0 {
+        return 1;
+    }
+    let by_bins = BINS_BUDGET.checked_div(slots).unwrap_or(BLOCK_ROWS);
+    by_bins.clamp(1, BLOCK_ROWS).min(rows)
+}
+
+/// Row ranges of one batch, each at most `block` rows long.
+fn block_ranges(rows: usize, block: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..rows).step_by(block.max(1)).map(move |start| {
+        let end = start.saturating_add(block).min(rows);
         (start, end)
     })
 }
@@ -496,10 +533,7 @@ mod tests {
         reason = "test literals are exact and a panic is a failed test"
     )]
 
-    use super::{
-        FloatBatch, MAX_DEPTH, MAX_SCALAR_TABLE_BYTES, SCALAR_TABLE, block_ranges,
-        scalar_table_fits,
-    };
+    use super::{FloatBatch, MAX_DEPTH, block_ranges, block_rows};
     use crate::loss::Loss;
     use crate::model::{FeatureMap, Model, ModelParts, ObliviousTree, ScaleAndBias, Split};
     use crate::types::{Border, FeatureIndex, FeatureKind, NanMode};
@@ -619,16 +653,14 @@ mod tests {
     }
 
     #[test]
-    fn a_large_scalar_leaf_table_falls_back() {
-        let max_trees = MAX_SCALAR_TABLE_BYTES / (SCALAR_TABLE * size_of::<f64>());
-        assert!(scalar_table_fits(max_trees).expect("the limit check runs"));
-        assert!(!scalar_table_fits(max_trees + 1_usize).expect("the limit check runs"));
-        let trees = (0..=max_trees).map(|_| Vec::new()).collect::<Vec<_>>();
-        let leaves = vec![vec![1.0_f64]; max_trees + 1_usize];
-        let model = model_with(trees, leaves, 0);
-        assert!(FloatBatch::new(&model).expect("the plan check runs").is_none());
-        let expected = f64::from(u32::try_from(max_trees + 1_usize).expect("fits in u32"));
-        assert_eq!(score(&model, &[&[]]).first().copied(), Some(expected));
+    fn many_trees_use_their_unpadded_leaves() {
+        let constant = Vec::new();
+        let split = vec![Split::float(feature(0), border(0.5), NanMode::Min)];
+        let trees = (0..3_000).flat_map(|_| [constant.clone(), split.clone()]).collect();
+        let leaves = (0..3_000).flat_map(|_| [vec![1.0_f64], vec![2.0, 3.0]]).collect();
+        let model = model_with(trees, leaves, 1);
+        assert!(FloatBatch::new(&model).expect("the plan builds").is_some());
+        assert_eq!(score(&model, &[&[1.0]]).first().copied(), Some(12_000.0));
     }
 
     #[test]
@@ -681,7 +713,7 @@ mod tests {
         let leaves = vec![vec![0.0, 1.0]; trees.len()];
         let model = model_with(trees, leaves, 1);
         assert!(FloatBatch::new(&model).expect("the plan check runs").is_none());
-        assert!(score(&model, &[&[300.0]]).first().copied().is_some());
+        assert_eq!(score(&model, &[&[300.0]]).first().copied(), Some(256.0));
     }
 
     #[test]
@@ -704,11 +736,53 @@ mod tests {
 
     #[test]
     fn blocks_cover_every_row_once() {
+        let rows = super::BLOCK_ROWS * 2 + 5;
         let mut seen = Vec::new();
-        for (start, end) in block_ranges(super::BLOCK_ROWS * 2 + 5) {
+        for (start, end) in block_ranges(rows, super::BLOCK_ROWS) {
             seen.extend(start..end);
         }
-        assert_eq!(seen, (0..(super::BLOCK_ROWS * 2 + 5)).collect::<Vec<_>>());
-        assert_eq!(block_ranges(0).count(), 0);
+        assert_eq!(seen, (0..rows).collect::<Vec<_>>());
+        assert_eq!(block_ranges(0, super::BLOCK_ROWS).count(), 0);
+    }
+
+    #[test]
+    fn the_block_size_respects_the_bin_budget() {
+        assert_eq!(block_rows(1, 10_000), super::BLOCK_ROWS, "a narrow model keeps the cap");
+        assert_eq!(block_rows(1_000, 10_000), 262, "the bin budget shrinks the block");
+        assert_eq!(block_rows(100_000, 10_000), 2, "a very wide model still makes progress");
+        assert_eq!(block_rows(0, 10_000), super::BLOCK_ROWS, "no slots uses the cap");
+        assert_eq!(block_rows(1_000, 0), 1, "an empty batch still has one row slot");
+    }
+
+    #[test]
+    fn a_wide_model_respects_the_bin_budget_and_keeps_the_bits() {
+        let features = 1_000_usize;
+        let trees = (0..features)
+            .map(|index| vec![Split::float(feature(index), border(0.5), NanMode::Min)])
+            .collect::<Vec<_>>();
+        let leaves = vec![vec![1.0_f64, 2.0]; features];
+        let model = model_with(trees, leaves, features);
+        let rows = 1_000_usize;
+        let source = (0..rows)
+            .map(|row| {
+                let mut values = vec![0.0_f64; features];
+                if let Some(cell) = values.get_mut(row % features) {
+                    *cell = 1.0;
+                }
+                values
+            })
+            .collect::<Vec<_>>();
+        let refs: Vec<&[f64]> = source.iter().map(Vec::as_slice).collect();
+        let mut compact = FloatBatch::new(&model).expect("the plan builds").expect("float model");
+        let mut scores = vec![0.0_f64; rows];
+        compact.score(&refs, &mut scores, 1).expect("wide rows score");
+        assert!(
+            compact.bins.len() <= super::BINS_BUDGET,
+            "the bin scratch stays inside its byte budget"
+        );
+        for (row, score) in scores.iter().enumerate() {
+            let expected = model.predict(source.get(row).expect("row")).expect("single score");
+            assert_eq!(score.to_bits(), expected.to_bits(), "row {row}");
+        }
     }
 }

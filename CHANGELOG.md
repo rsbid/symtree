@@ -7,6 +7,16 @@ All notable changes to this project are documented here. The format follows
 Predictions are part of the public contract: a change that moves the number produced for an
 existing model is a minor release before 1.0, with a `BREAKING CHANGE:` note.
 
+## [Unreleased]
+
+### Performance
+
+- Quantize more float and mixed models for allocation-free scalar scoring. Compiled split
+  records use four bytes.
+- Batch scoring reuses the original leaf arrays and shares byte bins across float, CTR and
+  one-hot splits. The compact float batch kernel specializes the leaf gather for two and three
+  outputs.
+
 ## [0.5.0] - 2026-12-29
 
 Malformed text calcer validation and documentation clarifications. Valid-model predictions are

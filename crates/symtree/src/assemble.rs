@@ -12,7 +12,7 @@
 use crate::ctr::{CtrBaseKey, CtrFeature, CtrTable, CtrType, FloatSplit, OneHotSplit, Projection};
 use crate::error::{Error, FormatError};
 use crate::limits::{MAX_CTR_TABLES, MAX_FEATURES};
-use crate::model::{FeatureMap, ObliviousTree, Split};
+use crate::model::{FeatureMap, Split, TreeLayout};
 use crate::text::{Guid, TextModel};
 use crate::types::{Border, FeatureIndex, FeatureKind, NanMode};
 
@@ -128,10 +128,22 @@ pub(crate) struct Layout {
     pub(crate) text: Option<TextModel>,
 }
 
-/// A tree as the reader found it: split indices plus leaves.
+/// A tree as the reader found it: raw split indices.
 #[derive(Debug, Clone)]
 pub(crate) struct RawTree {
     pub(crate) splits: Vec<usize>,
+}
+
+/// Raw trees and their single flat leaf array, in model order.
+#[derive(Debug, Clone)]
+pub(crate) struct RawForest {
+    pub(crate) trees: Vec<RawTree>,
+    pub(crate) leaves: Vec<f64>,
+}
+
+/// Resolved tree layouts and the leaf array, moved without another copy.
+pub(crate) struct BuiltForest {
+    pub(crate) trees: Vec<TreeLayout>,
     pub(crate) leaves: Vec<f64>,
 }
 
@@ -202,19 +214,33 @@ pub(crate) fn layout(
 /// Returns [`FormatError::TreeShape`] when a split index is outside the bin
 /// table or a tree's leaves do not match its depth.
 pub(crate) fn build_trees(
-    raw: &[RawTree],
+    raw: RawForest,
     bins: &[Split],
     dimension: usize,
-) -> Result<Vec<ObliviousTree>, Error> {
-    let mut trees = Vec::with_capacity(raw.len());
-    for tree in raw {
+) -> Result<BuiltForest, Error> {
+    let RawForest { trees: raw_trees, leaves } = raw;
+    let mut expected = 0_usize;
+    for tree in &raw_trees {
+        let depth = tree.splits.len();
+        let leaves_in_tree =
+            (1_usize << depth).checked_mul(dimension).ok_or(FormatError::LimitExceeded)?;
+        expected = expected.checked_add(leaves_in_tree).ok_or(FormatError::LimitExceeded)?;
+    }
+    if leaves.len() != expected {
+        return Err(FormatError::TreeShape.into());
+    }
+    if leaves.iter().any(|value| !value.is_finite()) {
+        return Err(FormatError::NonFiniteValue.into());
+    }
+    let mut trees = Vec::with_capacity(raw_trees.len());
+    for tree in &raw_trees {
         let mut splits = Vec::with_capacity(tree.splits.len());
         for index in &tree.splits {
             splits.push(*bins.get(*index).ok_or(FormatError::TreeShape)?);
         }
-        trees.push(ObliviousTree::with_dimension(splits, tree.leaves.clone(), dimension)?);
+        trees.push(TreeLayout::new(splits));
     }
-    Ok(trees)
+    Ok(BuiltForest { trees, leaves })
 }
 
 /// Require feature indices to be exactly `0..len` and flat positions unique.
@@ -423,8 +449,8 @@ mod tests {
     )]
 
     use super::{
-        CatSpec, CtrSpec, EstimatedSpec, FeatureSpec, FloatSpec, Layout, OneHotSpec, RawProjection,
-        RawTree, TextSpec, build_trees, layout,
+        CatSpec, CtrSpec, EstimatedSpec, FeatureSpec, FloatSpec, Layout, OneHotSpec, RawForest,
+        RawProjection, RawTree, TextSpec, build_trees, layout,
     };
     use crate::ctr::{CtrBaseKey, CtrTable, CtrType, CtrValues};
     use crate::error::{FormatError, UnsupportedError};
@@ -590,15 +616,15 @@ mod tests {
 
     #[test]
     fn a_tree_split_must_address_the_bin_table() {
-        let raw = [RawTree { splits: vec![0], leaves: vec![1.0, 2.0] }];
+        let raw = RawForest { trees: vec![RawTree { splits: vec![0] }], leaves: vec![1.0, 2.0] };
         let layout = layout(&features(), Vec::new(), None).expect("layout is valid");
         assert_eq!(
-            build_trees(&raw, &layout.bins, 1).expect("a valid split builds one tree").len(),
+            build_trees(raw, &layout.bins, 1).expect("a valid split builds one tree").trees.len(),
             1
         );
-        let raw = [RawTree { splits: vec![9], leaves: vec![1.0, 2.0] }];
+        let raw = RawForest { trees: vec![RawTree { splits: vec![9] }], leaves: vec![1.0, 2.0] };
         assert!(matches!(
-            build_trees(&raw, &layout.bins, 1),
+            build_trees(raw, &layout.bins, 1),
             Err(crate::Error::Format(FormatError::TreeShape))
         ));
     }

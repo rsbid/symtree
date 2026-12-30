@@ -124,6 +124,10 @@ impl Model {
         if let Some(raw) = self.fast_raw_features(&row)? {
             return Ok(self.scale_and_bias().apply(raw));
         }
+        if let Some(kernel) = &self.quantized_row {
+            let raw = kernel.sum(self, &row)?;
+            return Ok(self.scale_and_bias().apply(raw));
+        }
         let mut text_scratch = None;
         let estimated = self.text_outputs_slice(&row, &mut text_scratch)?;
         let mut ctr_scratch = None;
@@ -147,6 +151,11 @@ impl Model {
         self.require_scalar()?;
         let row = self.feature_row(features)?;
         if let Some(raw) = self.fast_raw_features(&row)? {
+            let approx = self.scale_and_bias().apply(raw);
+            return Ok(Verdict::new(approx, self.loss().probability(approx)));
+        }
+        if let Some(kernel) = &self.quantized_row {
+            let raw = kernel.sum(self, &row)?;
             let approx = self.scale_and_bias().apply(raw);
             return Ok(Verdict::new(approx, self.loss().probability(approx)));
         }
@@ -182,6 +191,11 @@ impl Model {
         let mut ctr_scratch = None;
         for values in rows {
             let row = self.feature_row(values)?;
+            if let Some(kernel) = &self.quantized_row {
+                let raw = kernel.sum(self, &row)?;
+                scores.push(self.scale_and_bias().apply(raw));
+                continue;
+            }
             let estimated = self.text_outputs_slice(&row, &mut text_scratch)?;
             let ctr = self.prepare_ctr(&row, &mut ctr_scratch)?;
             let context = SplitContext { row: &row, estimated, ctr };
@@ -250,6 +264,11 @@ impl Model {
         let row = self.feature_row(features)?;
         let mut raw = vec![0.0_f64; self.dimension()];
         if self.fast_vector_features(&row, &mut raw)? {
+            self.scale_and_bias().apply_into(&mut raw)?;
+            return Ok(raw);
+        }
+        if let Some(kernel) = &self.quantized_row {
+            kernel.score(self, &row, &mut raw)?;
             self.scale_and_bias().apply_into(&mut raw)?;
             return Ok(raw);
         }
@@ -365,11 +384,7 @@ impl Model {
         let Some(kernel) = &self.float_kernel else {
             return Ok(None);
         };
-        if kernel.slot_count() > STACK_BINS {
-            return Ok(None);
-        }
-        let mut bins = [0_u32; STACK_BINS];
-        Ok(Some(kernel.sum(values, self.leaves(), &mut bins)?))
+        kernel.with_bins(|bins| kernel.sum(values, self.leaves(), bins).map(Some))
     }
 
     fn fast_raw_features(&self, row: &impl Row) -> Result<Option<f64>, Error> {
@@ -379,12 +394,10 @@ impl Model {
         let Some(kernel) = &self.float_kernel else {
             return Ok(None);
         };
-        if kernel.slot_count() > STACK_BINS {
-            return Ok(None);
-        }
-        let mut bins = [0_u32; STACK_BINS];
-        kernel.fill_bins_features(row, &mut bins)?;
-        Ok(Some(kernel.sum_bins(&bins, self.leaves())?))
+        kernel.with_bins(|bins| {
+            kernel.fill_bins_features(row, bins)?;
+            kernel.sum_bins(bins, self.leaves()).map(Some)
+        })
     }
 
     fn fast_vector_features(&self, row: &impl Row, output: &mut [f64]) -> Result<bool, Error> {
@@ -394,12 +407,10 @@ impl Model {
         let Some(kernel) = &self.float_kernel else {
             return Ok(false);
         };
-        if kernel.slot_count() > STACK_BINS {
-            return Ok(false);
-        }
-        let mut bins = [0_u32; STACK_BINS];
-        kernel.fill_bins_features(row, &mut bins)?;
-        kernel.sum_vector(&bins, self.leaves(), output)?;
+        kernel.with_bins(|bins| {
+            kernel.fill_bins_features(row, bins)?;
+            kernel.sum_vector(bins, self.leaves(), output)
+        })?;
         Ok(true)
     }
 
@@ -437,12 +448,10 @@ impl Model {
         let Some(kernel) = &self.float_kernel else {
             return Ok(false);
         };
-        if kernel.slot_count() > STACK_BINS {
-            return Ok(false);
-        }
-        let mut bins = [0_u32; STACK_BINS];
-        kernel.fill_bins(values, &mut bins)?;
-        kernel.sum_vector(&bins, self.leaves(), output)?;
+        kernel.with_bins(|bins| {
+            kernel.fill_bins(values, bins)?;
+            kernel.sum_vector(bins, self.leaves(), output)
+        })?;
         Ok(true)
     }
 

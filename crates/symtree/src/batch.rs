@@ -5,12 +5,11 @@
 //! projections and table lookups — and it can order the remaining work so that
 //! one tree's leaf block is read once per row block instead of once per row.
 //!
-//! [`Batch`] builds a plan once: each distinct split condition becomes a
-//! predicate, predicates are deduplicated (CatBoost shares splits between
-//! trees), and the tree splits are stored as predicate indices. Rows are scored
-//! in blocks. Inside a block the predicates are computed column by column, one
-//! byte per row, and the tree loop is "tree outside, rows inside": a tree's
-//! leaf block is loaded once and reused by every row of the block.
+//! [`Batch`] scores rows in blocks. The plan groups split conditions by their
+//! input: a feature contributes one byte bin per row, even when many trees
+//! split it at different borders. Plans that exceed the byte-bin limits use
+//! one column per distinct split condition. In either case the tree loop is
+//! "tree outside, rows inside": a tree's leaves are reused within the block.
 //!
 //! The arithmetic is unchanged: the same CTR table and formula, the same `f32`
 //! narrowing and strict comparison, and each row is still summed over the trees
@@ -21,7 +20,7 @@ use crate::error::{Error, FormatError, ShapeError};
 use crate::features::Features;
 use crate::float_batch::FloatBatch;
 use crate::float_kernel::{FloatKernel, STACK_BINS};
-use crate::model::{Model, Split};
+use crate::model::{Leaves, Model, Split};
 use crate::row::{FeatureRow, FloatRow, Row};
 use crate::types::{FeatureIndex, NanMode, narrow_to_f32};
 
@@ -48,8 +47,9 @@ const LEAF_BUDGET: usize = 256 * 1024;
 impl Model {
     /// A reusable batch scorer for this model.
     ///
-    /// The returned [`Batch`] builds the plan it needs on first use and reuses
-    /// its scratch buffers across calls. Predictions are identical to the
+    /// The returned [`Batch`] reuses a compiled model plan when available and
+    /// otherwise builds its plan on first use. Scratch buffers are reused
+    /// across calls. Predictions are identical to the
     /// single-row methods, bit for bit; the convenience `*_many` methods use the
     /// same plan for a batch of 64 rows or more.
     ///
@@ -328,6 +328,9 @@ impl<'model> Batch<'model> {
 
     /// Build the split plan on first use.
     fn ensure_plan(&mut self) -> Result<&Plan, Error> {
+        if let Some(kernel) = &self.model.quantized_row {
+            return Ok(&kernel.0);
+        }
         if self.plan.is_none() {
             self.plan = Some(Plan::build(self.model)?);
         }
@@ -336,19 +339,24 @@ impl<'model> Batch<'model> {
 
     /// Size the scratch for one block and return the stride every row uses.
     fn begin_blocks(&mut self, dimension: usize, rows: usize) -> Result<usize, Error> {
-        let predicates = self.ensure_plan()?.predicates.len();
-        let stride = block_rows(predicates, dimension, rows);
-        let bits = predicates.checked_mul(stride).ok_or(FormatError::LimitExceeded)?;
+        let columns = self.ensure_plan()?.column_count();
+        let stride = block_rows(columns, dimension, rows);
+        let bits = columns.checked_mul(stride).ok_or(FormatError::LimitExceeded)?;
         self.scratch.bits.clear();
         self.scratch.bits.resize(bits, 0);
-        self.scratch.indexes.clear();
-        self.scratch.indexes.resize(stride, 0);
+        if self.model.max_depth() <= 8 {
+            self.scratch.byte_indexes.clear();
+            self.scratch.byte_indexes.resize(stride, 0);
+        } else {
+            self.scratch.wide_indexes.clear();
+            self.scratch.wide_indexes.resize(stride, 0);
+        }
         Ok(stride)
     }
 
     /// Evaluate every predicate for one row and write its column byte.
     fn prepare_row(&mut self, row: &impl Row, position: BlockPosition) -> Result<(), Error> {
-        let plan = self.plan.as_ref().ok_or(FormatError::TreeShape)?;
+        let plan = active_plan(self.model, self.plan.as_ref())?;
         prepare_floats(plan, &mut self.scratch, row)?;
         prepare_categories(plan, &mut self.scratch, row)?;
         prepare_ctr(self.model, plan, &mut self.scratch, row)?;
@@ -360,18 +368,46 @@ impl<'model> Batch<'model> {
     /// once for the whole block, and every row still accumulates trees in order.
     fn accumulate_block(&mut self, block: &mut BlockTarget<'_>) -> Result<(), Error> {
         let model = self.model;
-        let plan = self.plan.as_ref().ok_or(FormatError::TreeShape)?;
-        let Scratch { bits, indexes, .. } = &mut self.scratch;
-        let indexes = indexes.get_mut(..block.len).ok_or(FormatError::TreeShape)?;
-        let mut columns = Columns { bits: bits.as_slice(), indexes, stride: block.stride };
-        let leaves = model.leaves();
-        for tree in 0..model.trees() {
-            columns.tree(plan, tree)?;
-            let leaf_values = leaves.tree(tree).ok_or(FormatError::TreeShape)?;
-            gather(leaf_values, &*columns.indexes, &mut *block.output, block.dimension)?;
+        let plan = active_plan(model, self.plan.as_ref())?;
+        let Scratch { bits, byte_indexes, wide_indexes, .. } = &mut self.scratch;
+        if model.max_depth() <= 8 {
+            let indexes = byte_indexes.get_mut(..block.len).ok_or(FormatError::TreeShape)?;
+            let mut columns = Columns { bits: bits.as_slice(), indexes, stride: block.stride };
+            accumulate_trees(model, plan, block, &mut columns)
+        } else {
+            let indexes = wide_indexes.get_mut(..block.len).ok_or(FormatError::TreeShape)?;
+            let mut columns = Columns { bits: bits.as_slice(), indexes, stride: block.stride };
+            accumulate_trees(model, plan, block, &mut columns)
         }
-        Ok(())
     }
+}
+
+fn accumulate_trees<I: LeafIndex>(
+    model: &Model,
+    plan: &Plan,
+    block: &mut BlockTarget<'_>,
+    columns: &mut Columns<'_, I>,
+) -> Result<(), Error> {
+    let leaves = model.leaves();
+    for tree in 0..model.trees() {
+        columns.tree(plan, tree)?;
+        if I::NARROW && block.dimension == 1 {
+            if let Some(window) = leaves.window::<256>(tree) {
+                gather_window(window, columns.indexes, &mut *block.output)?;
+                continue;
+            }
+        }
+        let leaf_values = leaves.tree(tree).ok_or(FormatError::TreeShape)?;
+        gather(leaf_values, &*columns.indexes, &mut *block.output, block.dimension)?;
+    }
+    Ok(())
+}
+
+fn active_plan<'plan>(
+    model: &'plan Model,
+    batch: Option<&'plan Plan>,
+) -> Result<&'plan Plan, FormatError> {
+    model.quantized_row.as_ref().map(|kernel| &kernel.0).or(batch).ok_or(FormatError::TreeShape)
 }
 
 fn resize_vectors(model: &Model, rows: usize, scores: &mut Vec<f64>) -> Result<(), Error> {
@@ -415,7 +451,7 @@ fn block_rows(predicates: usize, dimension: usize, rows: usize) -> usize {
 }
 
 /// A float feature and its `NaN` treatment: one bin per row.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct FloatSlot {
     flat: FeatureIndex,
     nan_mode: NanMode,
@@ -435,19 +471,325 @@ enum Predicate {
     Estimated { slot: usize, border: u32 },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BinSource {
+    Float(usize),
+    OneHot(usize),
+    Ctr(usize),
+    Estimated(usize),
+}
+
+impl Predicate {
+    const fn source(self) -> BinSource {
+        match self {
+            Self::Float { slot, .. } => BinSource::Float(slot),
+            Self::OneHot { slot, .. } => BinSource::OneHot(slot),
+            Self::Ctr { value, .. } => BinSource::Ctr(value),
+            Self::Estimated { slot, .. } => BinSource::Estimated(slot),
+        }
+    }
+
+    const fn key(self) -> u32 {
+        match self {
+            Self::Float { threshold, .. } => threshold,
+            Self::OneHot { value, .. } => value,
+            Self::Ctr { border, .. } | Self::Estimated { border, .. } => border,
+        }
+    }
+}
+
+/// One byte column per used float, category, CTR or estimated value.
+#[derive(Debug, Clone)]
+struct Quantized {
+    bins: Vec<Bin>,
+    splits: Vec<BinSplit>,
+}
+
+#[derive(Debug, Clone)]
+struct Bin {
+    source: BinSource,
+    /// Sorted category hashes, or borders stored as their exact `f32` bits.
+    keys: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BinSplit {
+    column: u16,
+    threshold: u8,
+    one_hot: bool,
+}
+
+const _: () = assert!(size_of::<BinSplit>() == 4, "a compiled byte-bin split must fit four bytes");
+
+impl BinSplit {
+    const fn matches(self, bin: u8) -> bool {
+        if self.one_hot { bin == self.threshold } else { bin > self.threshold }
+    }
+}
+
+impl Quantized {
+    fn new(conditions: &[Predicate], tree_splits: &[usize]) -> Option<Self> {
+        let mut bins = Vec::new();
+        let mut predicates = Vec::with_capacity(conditions.len());
+        for group in conditions.chunk_by(|left, right| left.source() == right.source()) {
+            let source = group.first()?.source();
+            if group.len() > usize::from(u8::MAX) {
+                return None;
+            }
+            let column = u16::try_from(bins.len()).ok()?;
+            let mut keys = Vec::new();
+            if !matches!(source, BinSource::Float(_)) {
+                keys.extend(group.iter().map(|predicate| predicate.key()));
+            }
+            if matches!(source, BinSource::Ctr(_) | BinSource::Estimated(_)) {
+                keys.sort_unstable_by_key(|bits| float_order(*bits));
+            }
+            let one_hot = matches!(source, BinSource::OneHot(_));
+            for (position, predicate) in group.iter().enumerate() {
+                let threshold = quantized_threshold(*predicate, position, &keys)?;
+                predicates.push(BinSplit { column, threshold, one_hot });
+            }
+            bins.push(Bin { source, keys });
+        }
+        let splits = tree_splits
+            .iter()
+            .map(|index| predicates.get(*index).copied())
+            .collect::<Option<_>>()?;
+        Some(Self { bins, splits })
+    }
+
+    fn write_bins(&self, scratch: &mut Scratch, position: BlockPosition) -> Result<(), Error> {
+        let Scratch { bins, cat_hashes, ctr_values, estimated, bits, .. } = scratch;
+        for (bin, cell) in
+            self.bins.iter().zip(bits.iter_mut().skip(position.index).step_by(position.stride))
+        {
+            let value = match bin.source {
+                BinSource::Float(slot) => {
+                    usize::try_from(*bins.get(slot).ok_or(FormatError::TreeShape)?)
+                        .map_err(|_error| FormatError::LimitExceeded)?
+                }
+                BinSource::OneHot(slot) => {
+                    let hash = cat_hashes.get(slot).ok_or(FormatError::TreeShape)?;
+                    bin.category_code(*hash)
+                }
+                BinSource::Ctr(slot) => {
+                    let value = *ctr_values.get(slot).ok_or(FormatError::TreeShape)?;
+                    bin.numeric_code(value)
+                }
+                BinSource::Estimated(slot) => {
+                    let value = *estimated.get(slot).ok_or(FormatError::TreeShape)?;
+                    bin.numeric_code(value)
+                }
+            };
+            *cell = u8::try_from(value).map_err(|_error| FormatError::LimitExceeded)?;
+        }
+        Ok(())
+    }
+}
+
+/// Unsigned sort key for the same finite-float order as `f32::total_cmp`.
+const fn float_order(bits: u32) -> u32 {
+    if bits >> 31 == 0 { bits ^ (1 << 31) } else { !bits }
+}
+
+fn quantized_threshold(condition: Predicate, position: usize, keys: &[u32]) -> Option<u8> {
+    match condition {
+        Predicate::Float { threshold, .. } => u8::try_from(threshold).ok(),
+        Predicate::OneHot { .. } => u8::try_from(position + 1).ok(),
+        Predicate::Ctr { border, .. } | Predicate::Estimated { border, .. } => {
+            let rank =
+                keys.binary_search_by_key(&float_order(border), |bits| float_order(*bits)).ok()?;
+            u8::try_from(rank).ok()
+        }
+    }
+}
+
+impl Bin {
+    fn category_code(&self, hash: u32) -> usize {
+        self.keys.binary_search(&hash).map_or(0, |index| index + 1)
+    }
+
+    fn numeric_code(&self, value: f32) -> usize {
+        self.keys.partition_point(|border| f32::from_bits(*border) < value)
+    }
+}
+
 /// The model compiled for batch scoring.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone)]
 struct Plan {
     float_keys: Vec<FloatKey>,
     float_slots: Vec<FloatSlot>,
     cat_slots: Vec<FeatureIndex>,
     tree_offsets: Vec<usize>,
-    /// Predicate indices in model order; a tree owns a range of this vector.
-    splits: Vec<usize>,
-    predicates: Vec<Predicate>,
     projections: Vec<usize>,
     tables: Vec<(usize, usize)>,
     used_ctr: Vec<UsedCtr>,
+    columns: SplitColumns,
+}
+
+#[derive(Debug, Clone)]
+enum SplitColumns {
+    /// Predicate indexes in model order, one column per distinct condition.
+    Bits {
+        splits: Vec<usize>,
+        predicates: Vec<Predicate>,
+    },
+    Quantized(Quantized),
+}
+
+impl SplitColumns {
+    const fn quantized(&self) -> Option<&Quantized> {
+        match self {
+            Self::Bits { .. } => None,
+            Self::Quantized(plan) => Some(plan),
+        }
+    }
+}
+
+/// Single-row counterpart of the columnar kernel for large typed models.
+#[derive(Debug, Clone)]
+pub(crate) struct QuantizedRow(Plan);
+
+impl QuantizedRow {
+    const STACK_COLUMNS: usize = 512;
+    const STACK_CTRS: usize = 128;
+
+    pub(crate) fn new(model: &Model) -> Option<Self> {
+        if model.trees() < 512
+            || model.features().len() > Self::STACK_COLUMNS
+            || !model.features().has_categories()
+            || model.features().has_text()
+        {
+            return None;
+        }
+        // Check the stack limits from the split keys before building a full
+        // plan, so a large CTR model does not pay for a discarded compilation.
+        let keys = collect_keys(model).ok()?;
+        let columns = keys.float.len().checked_add(keys.cat.len())?.checked_add(keys.ctr.len())?;
+        if keys.estimated || keys.ctr.len() > Self::STACK_CTRS || columns > Self::STACK_COLUMNS {
+            return None;
+        }
+        // An unavailable fast plan must not change which models the reader accepts.
+        let plan = Plan::build_from_keys(model, keys).ok()?;
+        let quantized = plan.columns.quantized()?;
+        // Every cached projection and table is referenced by at least one used CTR.
+        (quantized.bins.len() <= Self::STACK_COLUMNS
+            && plan.used_ctr.len() <= Self::STACK_CTRS
+            && quantized.bins.iter().all(|bin| !matches!(bin.source, BinSource::Estimated(_))))
+        .then_some(Self(plan))
+    }
+
+    pub(crate) fn sum(&self, model: &Model, row: &impl Row) -> Result<f64, Error> {
+        let mut raw = 0.0_f64;
+        self.score(model, row, std::slice::from_mut(&mut raw))?;
+        Ok(raw)
+    }
+
+    pub(crate) fn score(
+        &self,
+        model: &Model,
+        row: &impl Row,
+        output: &mut [f64],
+    ) -> Result<(), Error> {
+        let plan = &self.0;
+        let quantized = plan.columns.quantized().ok_or(FormatError::TreeShape)?;
+        let mut ctr = [0.0_f32; Self::STACK_CTRS];
+        let mut hashes = [0_u64; Self::STACK_CTRS];
+        let mut buckets = [usize::MAX; Self::STACK_CTRS];
+        let scratch = CtrBuffers { hashes: &mut hashes, buckets: &mut buckets, values: &mut ctr };
+        fill_ctrs(model, plan, row, scratch)?;
+        let mut bins = [0_u8; Self::STACK_COLUMNS];
+        for (bin, cell) in quantized.bins.iter().zip(&mut bins) {
+            let value = match bin.source {
+                BinSource::Float(slot) => {
+                    let slot = plan.float_slots.get(slot).ok_or(FormatError::TreeShape)?;
+                    usize::try_from(binarize(row.float(slot.flat)?, slot)?)
+                        .map_err(|_error| FormatError::LimitExceeded)?
+                }
+                BinSource::OneHot(slot) => {
+                    let feature = *plan.cat_slots.get(slot).ok_or(FormatError::TreeShape)?;
+                    let hash = row.category(feature)?;
+                    bin.category_code(hash)
+                }
+                BinSource::Ctr(slot) => {
+                    let value = *ctr.get(slot).ok_or(FormatError::TreeShape)?;
+                    bin.numeric_code(value)
+                }
+                BinSource::Estimated(_) => return Err(FormatError::TreeShape.into()),
+            };
+            *cell = u8::try_from(value).map_err(|_error| FormatError::LimitExceeded)?;
+        }
+        let leaves = model.leaves();
+        if output.len() == 1_usize {
+            let sum = output.first_mut().ok_or(FormatError::TreeShape)?;
+            return self.sum_scalar(&bins, leaves, sum);
+        }
+        for (tree, range) in plan.tree_offsets.windows(2).enumerate() {
+            let [split_start, split_end] = range else { return Err(FormatError::TreeShape.into()) };
+            let splits =
+                quantized.splits.get(*split_start..*split_end).ok_or(FormatError::TreeShape)?;
+            let mut index = 0_usize;
+            for (position, split) in splits.iter().enumerate() {
+                let bin = *bins.get(usize::from(split.column)).ok_or(FormatError::TreeShape)?;
+                index |= usize::from(split.matches(bin)) << position;
+            }
+            let values = leaves.tree(tree).ok_or(FormatError::TreeShape)?;
+            let start = index.checked_mul(output.len()).ok_or(FormatError::TreeShape)?;
+            let end = start.checked_add(output.len()).ok_or(FormatError::TreeShape)?;
+            let values = values.get(start..end).ok_or(FormatError::TreeShape)?;
+            for (slot, value) in output.iter_mut().zip(values) {
+                *slot += *value;
+            }
+        }
+        Ok(())
+    }
+
+    fn sum_scalar(&self, bins: &[u8], leaves: Leaves<'_>, output: &mut f64) -> Result<(), Error> {
+        let plan = &self.0;
+        let quantized = plan.columns.quantized().ok_or(FormatError::TreeShape)?;
+        let count = plan.tree_offsets.len().saturating_sub(1);
+        let chunks = count / 4;
+        let mut tree = 0_usize;
+        for _ in 0..chunks {
+            let first = quantized_index(plan, quantized, bins, tree)?;
+            let second = quantized_index(plan, quantized, bins, tree + 1)?;
+            let third = quantized_index(plan, quantized, bins, tree + 2)?;
+            let fourth = quantized_index(plan, quantized, bins, tree + 3)?;
+            let first_value = leaves.value(tree, first).ok_or(FormatError::TreeShape)?;
+            let second_value = leaves.value(tree + 1, second).ok_or(FormatError::TreeShape)?;
+            let third_value = leaves.value(tree + 2, third).ok_or(FormatError::TreeShape)?;
+            let fourth_value = leaves.value(tree + 3, fourth).ok_or(FormatError::TreeShape)?;
+            *output += first_value;
+            *output += second_value;
+            *output += third_value;
+            *output += fourth_value;
+            tree += 4;
+        }
+        while tree < count {
+            let index = quantized_index(plan, quantized, bins, tree)?;
+            *output += leaves.value(tree, index).ok_or(FormatError::TreeShape)?;
+            tree += 1;
+        }
+        Ok(())
+    }
+}
+
+fn quantized_index(
+    plan: &Plan,
+    quantized: &Quantized,
+    bins: &[u8],
+    tree: usize,
+) -> Result<usize, Error> {
+    let end = tree.checked_add(1).ok_or(FormatError::TreeShape)?;
+    let range = plan.tree_offsets.get(tree..=end).ok_or(FormatError::TreeShape)?;
+    let [split_start, split_end] = range else { return Err(FormatError::TreeShape.into()) };
+    let splits = quantized.splits.get(*split_start..*split_end).ok_or(FormatError::TreeShape)?;
+    let mut index = 0_usize;
+    for (position, split) in splits.iter().enumerate() {
+        let bin = *bins.get(usize::from(split.column)).ok_or(FormatError::TreeShape)?;
+        index |= usize::from(split.matches(bin)) << position;
+    }
+    Ok(index)
 }
 
 /// The key of a float slot: the flat feature and the split's `NaN` treatment.
@@ -476,18 +818,21 @@ const fn mode_from_code(code: u8) -> Result<NanMode, FormatError> {
 
 impl Plan {
     fn build(model: &Model) -> Result<Self, Error> {
-        let KeySets { float, cat, ctr } = collect_keys(model)?;
+        Self::build_from_keys(model, collect_keys(model)?)
+    }
+
+    fn build_from_keys(model: &Model, sets: KeySets) -> Result<Self, Error> {
+        let KeySets { float, cat, ctr, .. } = sets;
         let groups = group_ctr(model.ctr_features(), &ctr)?;
         let mut plan = Self {
             float_keys: float,
             float_slots: Vec::new(),
             cat_slots: Vec::new(),
             tree_offsets: Vec::new(),
-            splits: Vec::new(),
-            predicates: Vec::new(),
             projections: groups.projections,
             tables: groups.tables,
             used_ctr: groups.used,
+            columns: SplitColumns::Bits { splits: Vec::new(), predicates: Vec::new() },
         };
         plan.float_slots = plan
             .float_keys
@@ -516,15 +861,23 @@ impl Plan {
             }
             plan.tree_offsets.push(keys.len());
         }
-        plan.predicates.clone_from(&keys);
-        plan.predicates.sort_unstable();
-        plan.predicates.dedup();
+        let mut predicates = keys.clone();
+        predicates.sort_unstable();
+        predicates.dedup();
+        let mut splits = Vec::with_capacity(keys.len());
         for key in keys {
-            plan.splits.push(
-                plan.predicates.binary_search(&key).map_err(|_error| FormatError::TreeShape)?,
-            );
+            splits.push(predicates.binary_search(&key).map_err(|_error| FormatError::TreeShape)?);
         }
+        plan.columns = Quantized::new(&predicates, &splits)
+            .map_or_else(|| SplitColumns::Bits { splits, predicates }, SplitColumns::Quantized);
         Ok(plan)
+    }
+
+    fn column_count(&self) -> usize {
+        match &self.columns {
+            SplitColumns::Bits { predicates, .. } => predicates.len(),
+            SplitColumns::Quantized(plan) => plan.bins.len(),
+        }
     }
 }
 
@@ -533,12 +886,14 @@ struct KeySets {
     float: Vec<FloatKey>,
     cat: Vec<usize>,
     ctr: Vec<usize>,
+    estimated: bool,
 }
 
 fn collect_keys(model: &Model) -> Result<KeySets, Error> {
     let mut float_keys = Vec::new();
     let mut cat_keys = Vec::new();
     let mut used_features = Vec::new();
+    let mut estimated = false;
     for tree in model.tree_slices() {
         for split in tree.splits() {
             match *split {
@@ -550,7 +905,7 @@ fn collect_keys(model: &Model) -> Result<KeySets, Error> {
                     used_features
                         .push(usize::try_from(feature).map_err(|_error| FormatError::TreeShape)?);
                 }
-                Split::Estimated { .. } => {}
+                Split::Estimated { .. } => estimated = true,
             }
         }
     }
@@ -560,7 +915,7 @@ fn collect_keys(model: &Model) -> Result<KeySets, Error> {
     cat_keys.dedup();
     used_features.sort_unstable();
     used_features.dedup();
-    Ok(KeySets { float: float_keys, cat: cat_keys, ctr: used_features })
+    Ok(KeySets { float: float_keys, cat: cat_keys, ctr: used_features, estimated })
 }
 
 fn fill_borders(model: &Model, keys: &[FloatKey], slots: &mut [FloatSlot]) -> Result<(), Error> {
@@ -623,13 +978,15 @@ struct Scratch {
     bins: Vec<u32>,
     cat_hashes: Vec<u32>,
     projection_hashes: Vec<u64>,
-    buckets: Vec<Option<usize>>,
+    buckets: Vec<usize>,
     ctr_values: Vec<f32>,
     estimated: Vec<f32>,
     /// Predicate columns: `bits[predicate * stride + row]`.
     bits: Vec<u8>,
-    /// One leaf index per row of the current block.
-    indexes: Vec<u32>,
+    /// One leaf index per row of the current block for trees of depth at most 8.
+    byte_indexes: Vec<u8>,
+    /// One leaf index per row of the current block for deeper trees.
+    wide_indexes: Vec<u16>,
 }
 
 /// One row's place in the block: its index and the column stride.
@@ -648,9 +1005,9 @@ struct BlockTarget<'output> {
 }
 
 /// The predicate columns of one block and the leaf indices being assembled.
-struct Columns<'columns> {
+struct Columns<'columns, I> {
     bits: &'columns [u8],
-    indexes: &'columns mut [u32],
+    indexes: &'columns mut [I],
     stride: usize,
 }
 
@@ -679,30 +1036,56 @@ fn prepare_ctr(
     if plan.used_ctr.is_empty() {
         return Ok(());
     }
-    scratch.projection_hashes.clear();
-    for feature in &plan.projections {
-        let projection = &model.ctr_feature(*feature)?.projection;
-        scratch.projection_hashes.push(projection.hash(row)?);
+    scratch.projection_hashes.resize(plan.projections.len(), 0);
+    scratch.buckets.resize(plan.tables.len(), usize::MAX);
+    scratch.ctr_values.resize(plan.used_ctr.len(), 0.0);
+    let buffers = CtrBuffers {
+        hashes: &mut scratch.projection_hashes,
+        buckets: &mut scratch.buckets,
+        values: &mut scratch.ctr_values,
+    };
+    fill_ctrs(model, plan, row, buffers)
+}
+
+struct CtrBuffers<'scratch> {
+    hashes: &'scratch mut [u64],
+    buckets: &'scratch mut [usize],
+    values: &'scratch mut [f32],
+}
+
+fn fill_ctrs(
+    model: &Model,
+    plan: &Plan,
+    row: &impl Row,
+    scratch: CtrBuffers<'_>,
+) -> Result<(), Error> {
+    let CtrBuffers { hashes, buckets, values } = scratch;
+    for (feature, hash) in plan.projections.iter().zip(hashes.iter_mut()) {
+        *hash = model.ctr_feature(*feature)?.projection.hash(row)?;
     }
-    scratch.buckets.clear();
-    for (table_index, projection) in &plan.tables {
-        let hash = *scratch.projection_hashes.get(*projection).ok_or(FormatError::TreeShape)?;
-        scratch.buckets.push(model.ctr_table(*table_index)?.lookup(hash));
+    for ((table, projection), bucket) in plan.tables.iter().zip(buckets.iter_mut()) {
+        let hash = *hashes.get(*projection).ok_or(FormatError::TreeShape)?;
+        *bucket = model.ctr_table(*table)?.lookup(hash).unwrap_or(usize::MAX);
     }
-    scratch.ctr_values.clear();
-    for used in &plan.used_ctr {
+    for (used, value) in plan.used_ctr.iter().zip(values) {
         let feature = model.ctr_feature(used.feature)?;
-        let bucket = *scratch.buckets.get(used.table).ok_or(FormatError::TreeShape)?;
-        scratch.ctr_values.push(model.ctr_table(feature.table)?.value(feature, bucket));
+        let bucket = *buckets.get(used.table).ok_or(FormatError::TreeShape)?;
+        *value = model
+            .ctr_table(feature.table)?
+            .value(feature, (bucket != usize::MAX).then_some(bucket));
     }
     Ok(())
 }
 
 /// Evaluate every distinct predicate for one row and write the column byte.
 fn write_bits(plan: &Plan, scratch: &mut Scratch, position: BlockPosition) -> Result<(), Error> {
+    let predicates = match &plan.columns {
+        SplitColumns::Bits { predicates, .. } => predicates,
+        SplitColumns::Quantized(quantized) => return quantized.write_bins(scratch, position),
+    };
     let Scratch { bins, cat_hashes, ctr_values, estimated, bits, .. } = scratch;
     let mut offset = position.index;
-    for predicate in &plan.predicates {
+    for predicate in predicates {
         let bit = u8::from(match *predicate {
             Predicate::Float { slot, threshold } => {
                 *bins.get(slot).ok_or(FormatError::TreeShape)? > threshold
@@ -737,42 +1120,121 @@ fn binarize(value: f64, slot: &FloatSlot) -> Result<u32, Error> {
     u32::try_from(below).map_err(|_error| FormatError::LimitExceeded.into())
 }
 
-impl Columns<'_> {
+trait LeafIndex: Copy + Default {
+    const ZERO: Self;
+    const NARROW: bool;
+    fn with_bit(self, bit: bool, position: usize) -> Self;
+    fn position(self) -> usize;
+}
+
+impl LeafIndex for u8 {
+    const ZERO: Self = 0;
+    const NARROW: bool = true;
+
+    fn with_bit(self, bit: bool, position: usize) -> Self {
+        if bit { self | (1_u8 << position) } else { self }
+    }
+
+    fn position(self) -> usize {
+        usize::from(self)
+    }
+}
+
+impl LeafIndex for u16 {
+    const ZERO: Self = 0;
+    const NARROW: bool = false;
+
+    fn with_bit(self, bit: bool, position: usize) -> Self {
+        if bit { self | (1_u16 << position) } else { self }
+    }
+
+    fn position(self) -> usize {
+        usize::from(self)
+    }
+}
+
+impl<I: LeafIndex> Columns<'_, I> {
     /// Assemble one tree's leaf index for every row of the block.
     fn tree(&mut self, plan: &Plan, tree: usize) -> Result<(), Error> {
-        self.indexes.fill(0);
+        self.indexes.fill(I::ZERO);
         let start = *plan.tree_offsets.get(tree).ok_or(FormatError::TreeShape)?;
         let next = tree.checked_add(1).ok_or(FormatError::TreeShape)?;
         let end = *plan.tree_offsets.get(next).ok_or(FormatError::TreeShape)?;
-        let splits = plan.splits.get(start..end).ok_or(FormatError::TreeShape)?;
+        let splits = match &plan.columns {
+            SplitColumns::Bits { splits, .. } => {
+                splits.get(start..end).ok_or(FormatError::TreeShape)?
+            }
+            SplitColumns::Quantized(quantized) => {
+                let splits = quantized.splits.get(start..end).ok_or(FormatError::TreeShape)?;
+                return self.quantized_tree(splits);
+            }
+        };
         for (position, predicate) in splits.iter().enumerate() {
             let column = predicate.checked_mul(self.stride).ok_or(FormatError::LimitExceeded)?;
             let column_end =
                 column.checked_add(self.indexes.len()).ok_or(FormatError::LimitExceeded)?;
             let column = self.bits.get(column..column_end).ok_or(FormatError::TreeShape)?;
             for (slot, bit) in self.indexes.iter_mut().zip(column) {
-                *slot |= u32::from(*bit) << position;
+                *slot = slot.with_bit(*bit != 0, position);
+            }
+        }
+        Ok(())
+    }
+
+    fn quantized_tree(&mut self, splits: &[BinSplit]) -> Result<(), Error> {
+        for (position, split) in splits.iter().enumerate() {
+            let start = usize::from(split.column) * self.stride;
+            let end = start + self.indexes.len();
+            let column = self.bits.get(start..end).ok_or(FormatError::TreeShape)?;
+            if split.one_hot {
+                add_split::<I, true>(self.indexes, column, split.threshold, position);
+            } else {
+                add_split::<I, false>(self.indexes, column, split.threshold, position);
             }
         }
         Ok(())
     }
 }
 
-fn gather(
+#[inline]
+fn add_split<I: LeafIndex, const ONE_HOT: bool>(
+    indexes: &mut [I],
+    column: &[u8],
+    threshold: u8,
+    position: usize,
+) {
+    for (index, &bin) in indexes.iter_mut().zip(column) {
+        let right = if ONE_HOT { bin == threshold } else { bin > threshold };
+        *index = index.with_bit(right, position);
+    }
+}
+
+fn gather_window<I: LeafIndex>(
+    window: &[f64; 256],
+    indexes: &[I],
+    output: &mut [f64],
+) -> Result<(), Error> {
+    for (sum, index) in output.iter_mut().zip(indexes) {
+        *sum += *window.get(index.position()).ok_or(FormatError::TreeShape)?;
+    }
+    Ok(())
+}
+
+fn gather<I: LeafIndex>(
     leaf_values: &[f64],
-    indexes: &[u32],
+    indexes: &[I],
     output: &mut [f64],
     dimension: usize,
 ) -> Result<(), Error> {
     if dimension == 1 {
         for (sum, index) in output.iter_mut().zip(indexes) {
-            let leaf = usize::try_from(*index).map_err(|_error| FormatError::TreeShape)?;
+            let leaf = index.position();
             *sum += *leaf_values.get(leaf).ok_or(FormatError::TreeShape)?;
         }
         return Ok(());
     }
     for (row, index) in indexes.iter().enumerate() {
-        let leaf = usize::try_from(*index).map_err(|_error| FormatError::TreeShape)?;
+        let leaf = index.position();
         let base = leaf.checked_mul(dimension).ok_or(FormatError::LimitExceeded)?;
         let end = base.checked_add(dimension).ok_or(FormatError::LimitExceeded)?;
         let values = leaf_values.get(base..end).ok_or(FormatError::TreeShape)?;
@@ -833,7 +1295,7 @@ mod tests {
     }
 
     #[test]
-    fn a_shared_float_split_becomes_one_predicate() {
+    fn a_shared_float_split_uses_one_bin_column() {
         let split = Split::float(feature(0), border(0.5), NanMode::Min);
         let tree = ObliviousTree::new(vec![split], vec![1.0, 2.0]).expect("tree is valid");
         let model = Model::new(ModelParts {
@@ -849,8 +1311,9 @@ mod tests {
         .expect("model is valid");
         let mut batch = model.batch().expect("the plan builds");
         let plan = batch.ensure_plan().expect("the plan builds on demand");
-        assert_eq!(plan.predicates.len(), 1, "two trees share one condition");
-        assert_eq!(plan.splits.len(), 2, "one predicate index per split use");
+        let quantized = plan.columns.quantized().expect("the plan is quantized");
+        assert_eq!(quantized.bins.len(), 1, "two trees share one bin column");
+        assert_eq!(quantized.splits.len(), 2, "one entry per split use");
         assert_eq!(score(&model, &[1.0]).to_bits(), 4.0_f64.to_bits());
     }
 
@@ -862,7 +1325,7 @@ mod tests {
         assert!(batch.plan.is_none(), "constructing a batch does not build a plan");
         assert!(
             matches!(batch.compact, CompactState::Untried),
-            "constructing a batch does not copy leaves"
+            "constructing a batch does not compile splits"
         );
         let mut scores = Vec::new();
         batch.predict_many(&[&[1.0]], &mut scores).expect("the row is valid");
@@ -914,7 +1377,7 @@ mod tests {
         assert!(matches!(error, crate::Error::Shape(crate::ShapeError::NanForbidden)));
     }
 
-    fn ctr_model() -> Model {
+    fn ctr_model_parts() -> ModelParts {
         let projection =
             Projection { cats: vec![feature(0)], floats: Vec::new(), one_hots: Vec::new() };
         let first = CtrFeature {
@@ -941,7 +1404,7 @@ mod tests {
             ObliviousTree::new(vec![Split::ctr(1, border(0.5))], vec![3.0, 4.0])
                 .expect("tree is valid"),
         ];
-        Model::new(ModelParts {
+        ModelParts {
             trees,
             features: FeatureMap::new(vec![(FeatureKind::Category, None)]),
             scale_and_bias: ScaleAndBias::new(1.0, 0.0).expect("scale is finite"),
@@ -950,13 +1413,12 @@ mod tests {
             ctr_tables: vec![table],
             estimated: Vec::new(),
             text: None,
-        })
-        .expect("model is valid")
+        }
     }
 
     #[test]
     fn one_projection_and_one_table_are_shared_by_both_ctr_features() {
-        let model = ctr_model();
+        let model = Model::new(ctr_model_parts()).expect("model is valid");
         let mut batch = model.batch().expect("the plan builds");
         let mut scores = Vec::new();
         batch
@@ -972,6 +1434,197 @@ mod tests {
             single.to_bits(),
             "the shared plan changes the CTR value"
         );
+    }
+
+    #[test]
+    fn large_mixed_models_preserve_the_generic_scores() {
+        let mut parts = ctr_model_parts();
+        parts.features = FeatureMap::new(vec![
+            (FeatureKind::Category, None),
+            (FeatureKind::Float(NanMode::Max), None),
+        ]);
+        let one_hot = Split::one_hot(feature(0), category_hash("b"));
+        let float = Split::float(feature(1), border(0.5), NanMode::Max);
+        parts.trees.extend([
+            ObliviousTree::new(vec![one_hot, float], vec![0.0, 1.0, 2.0, 3.0])
+                .expect("tree is valid"),
+            ObliviousTree::new(vec![], vec![1e16]).expect("tree is valid"),
+            ObliviousTree::new(vec![], vec![1.0]).expect("tree is valid"),
+            ObliviousTree::new(vec![], vec![-1e16]).expect("tree is valid"),
+        ]);
+        parts.trees = parts.trees.iter().cycle().take(515).cloned().collect();
+        let model = Model::new(parts).expect("model is valid");
+        assert!(model.quantized_row.is_some(), "the large mixed plan is selected");
+        let mut generic = model.clone();
+        generic.quantized_row = None;
+        let next = f32::from_bits(0.5_f32.to_bits() + 1);
+        let midpoint = f64::from(next).midpoint(0.5);
+        let examples = [
+            Features::new().cat("a").float(midpoint),
+            Features::new().cat("b").float(f64::from(next)),
+            Features::new().cat("unseen").float(f64::NAN),
+        ];
+        let rows: Vec<_> = examples.into_iter().cycle().take(8_197).collect();
+        let expected: Vec<_> = rows
+            .iter()
+            .map(|row| generic.predict_features(row).expect("generic score").to_bits())
+            .collect();
+        let single: Vec<_> = rows
+            .iter()
+            .map(|row| model.predict_features(row).expect("quantized score").to_bits())
+            .collect();
+        let mut batch = model.batch().expect("batch");
+        let mut scores = Vec::new();
+        batch.predict_many_features(&rows, &mut scores).expect("batch scores");
+        assert_eq!(single, expected, "single-row quantization preserves the bits");
+        assert_eq!(
+            scores.iter().copied().map(f64::to_bits).collect::<Vec<_>>(),
+            expected,
+            "the batch preserves the bits across the block boundary"
+        );
+        let short = rows.get(..128).expect("short batch");
+        batch.predict_many_features(short, &mut scores).expect("short batch scores");
+        assert_eq!(
+            scores.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
+            expected.get(..128).expect("expected short batch"),
+            "reusing the batch for fewer rows preserves the bits"
+        );
+        assert!(batch.plan.is_none(), "the batch reuses the loaded plan");
+    }
+
+    fn many_ctr_model(count: usize) -> Model {
+        let mut parts = ctr_model_parts();
+        let first = parts.ctr_features.first().expect("one CTR feature").clone();
+        parts.ctr_features = (0..count)
+            .map(|index| {
+                let prior = f32::from(u16::try_from(index).expect("index fits in u16"));
+                CtrFeature { prior_num: prior, ..first.clone() }
+            })
+            .collect();
+        let trees = (0..count)
+            .map(|index| {
+                let feature = u32::try_from(index).expect("index fits in u32");
+                ObliviousTree::new(vec![Split::ctr(feature, border(0.5))], vec![1.0, 2.0])
+                    .expect("tree is valid")
+            })
+            .collect::<Vec<_>>();
+        parts.trees = trees.iter().cycle().take(515).cloned().collect();
+        Model::new(parts).expect("model is valid")
+    }
+
+    #[test]
+    fn the_stack_ctr_boundary_skips_the_quantized_row_plan() {
+        let at_limit = many_ctr_model(128);
+        assert!(at_limit.quantized_row.is_some(), "128 CTR slots fit the stack scratch");
+        let over_limit = many_ctr_model(129);
+        assert!(over_limit.quantized_row.is_none(), "129 CTR slots skip the discarded plan");
+        let row = Features::new().cat("a");
+        let mut batch = over_limit.batch().expect("batch");
+        let mut scores = Vec::new();
+        batch.predict_many_features(std::slice::from_ref(&row), &mut scores).expect("batch scores");
+        let single = over_limit.predict_features(&row).expect("single score");
+        assert_eq!(scores.first().copied().map(f64::to_bits), Some(single.to_bits()));
+    }
+
+    #[test]
+    fn a_large_mixed_multiclass_model_preserves_the_generic_vector_scores() {
+        let mut kinds = vec![(FeatureKind::Category, None)];
+        kinds.extend((0..33).map(|_| (FeatureKind::Float(NanMode::Min), None)));
+        let mut trees = vec![
+            ObliviousTree::with_dimension(
+                vec![Split::one_hot(feature(0), category_hash("b"))],
+                vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+                3,
+            )
+            .expect("tree is valid"),
+        ];
+        for index in 0..33_usize {
+            trees.push(
+                ObliviousTree::with_dimension(
+                    vec![Split::float(feature(index + 1), border(0.5), NanMode::Min)],
+                    vec![0.5, -0.25, 1.5, 2.0, -1.0, 0.75],
+                    3,
+                )
+                .expect("tree is valid"),
+            );
+        }
+        let trees = trees.iter().cycle().take(513).cloned().collect();
+        let model = Model::new(ModelParts {
+            trees,
+            features: FeatureMap::new(kinds),
+            scale_and_bias: ScaleAndBias::with_bias(1.0, vec![0.0, 0.0, 0.0])
+                .expect("scale is finite"),
+            loss: Loss::MultiClass,
+            ctr_features: Vec::new(),
+            ctr_tables: Vec::new(),
+            estimated: Vec::new(),
+            text: None,
+        })
+        .expect("model is valid");
+        assert!(model.quantized_row.is_some(), "the mixed multiclass plan is selected");
+        assert!(model.feature_kernel.is_none(), "the feature kernel does not cover this shape");
+        let mut generic = model.clone();
+        generic.quantized_row = None;
+        let build_row = |cat: &str, value: f64| {
+            let mut row = Features::new().cat(cat);
+            for _ in 0..33 {
+                row = row.float(value);
+            }
+            row
+        };
+        let examples = [build_row("a", 0.0), build_row("b", 1.0), build_row("unseen", f64::NAN)];
+        let rows: Vec<_> = examples.into_iter().cycle().take(8_197).collect();
+        let mut expected = Vec::new();
+        for row in &rows {
+            let generic_row = generic.predict_vector_features(row).expect("generic score");
+            let single_row = model.predict_vector_features(row).expect("quantized score");
+            assert_eq!(
+                generic_row.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
+                single_row.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
+                "single-row quantization preserves the vector bits"
+            );
+            expected.extend(generic_row.into_iter().map(f64::to_bits));
+        }
+        let mut batch = model.batch().expect("batch");
+        let mut scores = Vec::new();
+        batch.predict_vector_many_features(&rows, &mut scores).expect("batch scores");
+        assert_eq!(
+            scores.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
+            expected,
+            "the batch preserves the vector bits across the block boundary"
+        );
+    }
+
+    #[test]
+    fn a_category_with_more_than_255_values_keeps_the_predicate_path() {
+        let trees = (0..256_u32)
+            .map(|code| {
+                let hash = category_hash(&code.to_string());
+                ObliviousTree::new(vec![Split::one_hot(feature(0), hash)], vec![0.0, 1.0])
+                    .expect("tree is valid")
+            })
+            .collect();
+        let model = Model::new(ModelParts {
+            trees,
+            features: FeatureMap::new(vec![(FeatureKind::Category, None)]),
+            scale_and_bias: ScaleAndBias::new(1.0, 0.0).expect("scale is finite"),
+            loss: Loss::Rmse,
+            ctr_features: Vec::new(),
+            ctr_tables: Vec::new(),
+            estimated: Vec::new(),
+            text: None,
+        })
+        .expect("model is valid");
+        let mut batch = model.batch().expect("batch");
+        let plan = batch.ensure_plan().expect("plan");
+        assert!(
+            plan.columns.quantized().is_none(),
+            "256 category codes cannot fit with a miss code"
+        );
+        let rows = ["0", "255", "unseen"].map(|cat| Features::new().cat(cat));
+        let mut scores = Vec::new();
+        batch.predict_many_features(&rows, &mut scores).expect("batch scores");
+        assert_eq!(scores, [1.0, 1.0, 0.0], "known hashes match and the miss does not");
     }
 
     #[test]

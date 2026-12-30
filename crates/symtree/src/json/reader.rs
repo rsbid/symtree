@@ -6,7 +6,7 @@
 //! is a typed error rather than a silent skip.
 
 use crate::assemble::{
-    self, CatSpec, CtrSpec, FeatureSpec, FloatSpec, OneHotSpec, RawProjection, RawTree,
+    self, CatSpec, CtrSpec, FeatureSpec, FloatSpec, OneHotSpec, RawForest, RawProjection, RawTree,
 };
 use crate::ctr::{CtrBaseKey, CtrTable, CtrType, CtrValues};
 use crate::error::{Error, FormatError, UnsupportedError};
@@ -16,7 +16,7 @@ use crate::limits::{
     MAX_DEPTH, MAX_FEATURES, MAX_TREES,
 };
 use crate::loss::Loss;
-use crate::model::{Model, ModelParts, ScaleAndBias, Split};
+use crate::model::{Model, ModelFlatParts, ScaleAndBias, Split};
 use crate::types::{Border, narrow_to_f32};
 
 /// Read a CatBoost JSON export.
@@ -41,9 +41,10 @@ pub(crate) fn read(text: &str) -> Result<Model, Error> {
     let tables = parse_ctr_data(root)?;
     let layout = assemble::layout(&features, tables, None)?;
     let raw = parse_trees(root, &layout, dimension)?;
-    let trees = assemble::build_trees(&raw, &layout.bins, dimension)?;
-    Model::new(ModelParts {
-        trees,
+    let forest = assemble::build_trees(raw, &layout.bins, dimension)?;
+    Model::from_flat(ModelFlatParts {
+        trees: forest.trees,
+        leaf_values: forest.leaves,
         features: layout.features,
         scale_and_bias,
         loss,
@@ -466,22 +467,24 @@ fn parse_trees(
     root: &[(String, Value)],
     layout: &assemble::Layout,
     dimension: usize,
-) -> Result<Vec<RawTree>, Error> {
+) -> Result<RawForest, Error> {
     let entries = required_field(root, "oblivious_trees")?.as_array()?;
     if entries.len() > MAX_TREES {
         return Err(FormatError::LimitExceeded.into());
     }
     let mut trees = Vec::with_capacity(entries.len());
+    let mut leaves = Vec::new();
     for entry in entries {
-        trees.push(parse_tree(entry, layout, dimension)?);
+        trees.push(parse_tree(entry, layout, dimension, &mut leaves)?);
     }
-    Ok(trees)
+    Ok(RawForest { trees, leaves })
 }
 
 fn parse_tree(
     value: &Value,
     layout: &assemble::Layout,
     dimension: usize,
+    leaves: &mut Vec<f64>,
 ) -> Result<RawTree, Error> {
     let object = value.as_object()?;
     let split_entries = required_field(object, "splits")?.as_array()?;
@@ -495,8 +498,8 @@ fn parse_tree(
         return Err(FormatError::TreeShape.into());
     }
     let splits = parse_splits(split_entries, layout)?;
-    let leaves = parse_leaves(leaf_values)?;
-    Ok(RawTree { splits, leaves })
+    parse_leaves_into(leaf_values, leaves)?;
+    Ok(RawTree { splits })
 }
 
 fn parse_splits(entries: &[Value], layout: &assemble::Layout) -> Result<Vec<usize>, Error> {
@@ -553,8 +556,7 @@ fn parse_splits(entries: &[Value], layout: &assemble::Layout) -> Result<Vec<usiz
     Ok(splits)
 }
 
-fn parse_leaves(entries: &[Value]) -> Result<Vec<f64>, FormatError> {
-    let mut leaves = Vec::with_capacity(entries.len());
+fn parse_leaves_into(entries: &[Value], leaves: &mut Vec<f64>) -> Result<(), FormatError> {
     for entry in entries {
         let value = entry.as_f64()?;
         if !value.is_finite() {
@@ -562,7 +564,7 @@ fn parse_leaves(entries: &[Value]) -> Result<Vec<f64>, FormatError> {
         }
         leaves.push(value);
     }
-    Ok(leaves)
+    Ok(())
 }
 
 #[cfg(test)]
