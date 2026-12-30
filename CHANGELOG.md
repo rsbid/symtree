@@ -7,10 +7,18 @@ All notable changes to this project are documented here. The format follows
 Predictions are part of the public contract: a change that moves the number produced for an
 existing model is a minor release before 1.0, with a `BREAKING CHANGE:` note.
 
-## [Unreleased]
+## [0.6.0] - 2026-12-30
 
 Large-model loading limits and wider quantized single-row scoring. Valid-model
-predictions are unchanged and the golden corpus was not regenerated.
+predictions are unchanged; `corpus/v1` gains one new case and existing cases were
+not regenerated.
+
+### Breaking changes
+
+- BREAKING CHANGE: the default whole-file cap and the `.cbm` `FlatBuffers` core
+  limit grow from 256 MiB to the `FlatBuffers` maximum (2 147 483 647 bytes), so
+  inputs larger than 256 MiB now load instead of being rejected. Use
+  `LoadOptions::with_max_file_bytes` to restore a tighter cap.
 
 ### Added
 
@@ -34,10 +42,7 @@ predictions are unchanged and the golden corpus was not regenerated.
   and 128 CTR slots through a stack-to-heap scratch. Small models keep the stack
   feature kernel, and the model no longer stores both kernels. Declared but unused
   features do not disable the quantized row.
-- The `.cbm` `FlatBuffers` core limit is now the FlatBuffers maximum
-  (2 147 483 647 bytes) instead of a fixed 256 MiB cap.
-- The default whole-file cap is the FlatBuffers maximum instead of the old fixed
-  256 MiB limit. A path load reads at most the cap plus one byte, so an oversized
+- A path load reads at most the whole-file cap plus one byte, so an oversized
   file is rejected before it is buffered.
 - `from_path` and `from_bytes` now run the same load checks and options; a file
   accepted from memory is accepted from disk under the same options.
