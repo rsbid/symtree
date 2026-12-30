@@ -12,7 +12,7 @@ model is never scored approximately.
 
 ```toml
 [dependencies]
-symtree = "0.6"
+symtree = "0.7"
 ```
 
 ## Quickstart
