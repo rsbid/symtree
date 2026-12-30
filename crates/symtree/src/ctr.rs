@@ -449,10 +449,77 @@ impl CtrValues {
     }
 }
 
+/// Smallest table that gets a high-hash-bit prefix index.
+const PREFIX_MIN_ENTRIES: usize = 4096;
+
+/// Largest number of prefix bins; 21 bits is `8 MiB` of `u32` offsets.
+const PREFIX_MAX_BITS: u32 = 21;
+
+/// Target average entries per prefix bin.
+const PREFIX_ENTRIES_PER_BIN: usize = 4;
+
+/// Ranges of the sorted entries selected by the high bits of a hash.
+///
+/// A binary search over a multi-million-entry table follows a different cache
+/// line at almost every step. The prefix narrows it to a few entries first.
+#[derive(Debug, Clone, PartialEq)]
+struct PrefixIndex {
+    /// `offsets[bin]..offsets[bin + 1]` is the sorted range for that bin.
+    offsets: Vec<u32>,
+    /// Number of hash bits dropped to obtain the bin.
+    shift: u32,
+}
+
+impl PrefixIndex {
+    /// Build an index, or return `None` when the table is small enough or
+    /// cannot address every entry with `u32`.
+    fn build(entries: &[(u64, u32)]) -> Option<Self> {
+        if entries.len() < PREFIX_MIN_ENTRIES || u32::try_from(entries.len()).is_err() {
+            return None;
+        }
+        let target = entries.len() / PREFIX_ENTRIES_PER_BIN;
+        let bits = usize::BITS
+            .saturating_sub(1)
+            .saturating_sub(target.leading_zeros())
+            .min(PREFIX_MAX_BITS);
+        let shift = 64_u32.checked_sub(bits)?;
+        let bin_count = 1_usize.checked_shl(bits)?;
+        let offset_count = bin_count.checked_add(1)?;
+        let mut offsets = Vec::new();
+        offsets.try_reserve_exact(offset_count).ok()?;
+        offsets.resize(offset_count, 0_u32);
+        for (hash, _bucket) in entries {
+            let bin = usize::try_from(*hash >> shift).ok()?.checked_add(1)?;
+            let slot = offsets.get_mut(bin)?;
+            *slot = slot.checked_add(1)?;
+        }
+        let mut total = 0_u32;
+        for slot in &mut offsets {
+            total = total.checked_add(*slot)?;
+            *slot = total;
+        }
+        Some(Self { offsets, shift })
+    }
+
+    /// Narrow `entries` to the bin that can contain `hash`.
+    fn range<'entries>(
+        &self,
+        hash: u64,
+        entries: &'entries [(u64, u32)],
+    ) -> Option<&'entries [(u64, u32)]> {
+        let bin = usize::try_from(hash >> self.shift).ok()?;
+        let first_bin = usize::try_from(*self.offsets.get(bin)?).ok()?;
+        let next_bin = bin.checked_add(1)?;
+        let last_bin = usize::try_from(*self.offsets.get(next_bin)?).ok()?;
+        entries.get(first_bin..last_bin)
+    }
+}
+
 /// One CTR lookup table: sorted `(hash, bucket)` pairs and the bucket blob.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CtrTable {
     entries: Vec<(u64, u32)>,
+    prefix: Option<PrefixIndex>,
     values: CtrValues,
     counter_denominator: i32,
 }
@@ -509,7 +576,8 @@ impl CtrTable {
                 }
             }
         }
-        Ok(Self { entries, values, counter_denominator })
+        let prefix = PrefixIndex::build(&entries);
+        Ok(Self { entries, prefix, values, counter_denominator })
     }
 
     /// Validate that a feature's CTR type and target border exist in this table.
@@ -548,8 +616,12 @@ impl CtrTable {
     }
 
     pub(crate) fn lookup(&self, hash: u64) -> Option<usize> {
-        let position = self.entries.binary_search_by_key(&hash, |(stored, _)| *stored).ok()?;
-        let (_hash, index) = self.entries.get(position)?;
+        let entries = match &self.prefix {
+            Some(prefix) => prefix.range(hash, &self.entries)?,
+            None => self.entries.as_slice(),
+        };
+        let position = entries.binary_search_by_key(&hash, |(stored, _)| *stored).ok()?;
+        let (_hash, index) = entries.get(position)?;
         usize::try_from(*index).ok()
     }
 
@@ -637,11 +709,13 @@ mod tests {
     )]
 
     use super::{
-        CtrFeature, CtrMean, CtrTable, CtrType, CtrValues, FloatSplit, OneHotSplit, Projection,
+        CtrFeature, CtrMean, CtrTable, CtrType, CtrValues, FloatSplit, OneHotSplit, PrefixIndex,
+        Projection,
     };
     use crate::error::{FormatError, UnsupportedError};
     use crate::features::Features;
     use crate::hash::{category_hash, combine, sign_extend};
+    use crate::model::Model;
     use crate::row::{FeatureRow, FloatRow};
     use crate::types::{Border, FeatureIndex, NanMode};
 
@@ -887,6 +961,81 @@ mod tests {
             let result = CtrTable::new(Vec::new(), CtrValues::History { counts, classes }, 0);
             assert!(matches!(result, Err(FormatError::TreeShape)));
         }
+    }
+
+    #[test]
+    fn a_large_table_looks_up_through_the_prefix_index() {
+        let count = 10_000_usize;
+        let mix = |mut x: u64| {
+            x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            x ^ (x >> 31)
+        };
+        let entries: Vec<(u64, u32)> = (0..count)
+            .map(|index| {
+                let index = u64::try_from(index).expect("index fits u64");
+                let bucket = u32::try_from(index).expect("bucket index fits u32");
+                (mix(index), bucket)
+            })
+            .collect();
+        let table = CtrTable::new(entries.clone(), CtrValues::Count(vec![1_i32; count]), 0)
+            .expect("the table is valid");
+        let prefix = table.prefix.as_ref().expect("a large table gets a prefix index");
+        for (hash, bucket) in &entries {
+            let narrowed = prefix.range(*hash, &table.entries).expect("the bin exists");
+            assert!(
+                narrowed.len() < table.entries.len(),
+                "the prefix index must narrow the range it searches"
+            );
+            let expected = usize::try_from(*bucket).expect("bucket index fits usize");
+            assert_eq!(table.lookup(*hash), Some(expected));
+        }
+        for index in 0..count {
+            let index = u64::try_from(index).expect("index fits u64");
+            let missing = mix(index.wrapping_add(1_000_000));
+            assert_eq!(table.lookup(missing), None);
+        }
+    }
+
+    #[test]
+    fn lookup_is_confined_to_the_prefix_range() {
+        let mut entries: Vec<(u64, u32)> =
+            (0..4_096_u32).map(|index| (u64::from(index) << 1, index)).collect();
+        let prefix = PrefixIndex::build(&entries).expect("a 4096-entry table gets a prefix index");
+        let extra = (1_u64 << 63, 4_096_u32);
+        entries.push(extra);
+        let table = CtrTable {
+            entries,
+            prefix: Some(prefix),
+            values: CtrValues::Count(vec![1_i32; 4_097]),
+            counter_denominator: 0,
+        };
+        assert_eq!(
+            table.lookup(extra.0),
+            None,
+            "lookup must search the prefix range, not the whole table"
+        );
+    }
+
+    #[test]
+    fn the_large_corpus_table_uses_the_prefix_index() {
+        let fixture =
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../corpus/v1/cat-ctr-prefix/model.cbm");
+        let model = Model::from_path(fixture).expect("corpus model loads");
+        let indexed = model.ctr_features().iter().any(|feature| {
+            model.ctr_table(feature.table).is_ok_and(|table| table.prefix.is_some())
+        });
+        assert!(indexed, "the cat-ctr-prefix golden case must exercise the prefix index");
+    }
+
+    #[test]
+    fn a_small_table_looks_up_without_a_prefix_index() {
+        let table = CtrTable::new(vec![(7_u64, 0_u32)], CtrValues::Count(vec![1]), 0)
+            .expect("the table is valid");
+        assert!(table.prefix.is_none());
+        assert_eq!(table.lookup(7), Some(0));
+        assert_eq!(table.lookup(8), None);
     }
 
     #[test]

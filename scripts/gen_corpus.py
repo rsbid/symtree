@@ -209,6 +209,7 @@ class Case:
     scale: float = 1.0
     bias: float = 0.0
     probe_limit: int = 48
+    cat_probe_limit: int = 0
     seed: int = 7
     cat_cardinality: tuple[int, ...] = ()
     cat_positions: tuple[int, ...] = ()
@@ -223,6 +224,7 @@ class Case:
     feature_names: tuple[str, ...] | None = None
     json: bool = True
     classes: int = 2
+    min_ctr_entries: int = 0
 
     @property
     def multiclass(self) -> bool:
@@ -431,6 +433,24 @@ CASES = (
         cat_parity=True,
         probe_limit=16,
         seed=43,
+    ),
+    Case(
+        "cat-ctr-prefix",
+        "Logloss",
+        depth=2,
+        iterations=1,
+        features=0,
+        train_rows=30_000,
+        rows=48,
+        cat_cardinality=(4_200,),
+        cat_positions=(0,),
+        one_hot_max_size=2,
+        max_ctr_complexity=1,
+        simple_ctr=("Counter",),
+        probe_limit=8,
+        cat_probe_limit=32,
+        seed=127,
+        min_ctr_entries=4096,
     ),
     Case(
         "cat-ctr-buckets",
@@ -974,7 +994,8 @@ def build_rows(
 
     for cat_index, values in enumerate(vocabulary):
         flat = case.cat_positions[cat_index]
-        for value in values:
+        probes = values if case.cat_probe_limit == 0 else values[: case.cat_probe_limit]
+        for value in probes:
             row = list(base)
             row[flat] = value
             rows.append(row)
@@ -1076,6 +1097,17 @@ def write_manifest(
     (case_dir / "manifest.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def ctr_entry_count(ctr: dict) -> int:
+    stride = int(ctr["hash_stride"])
+    hashes = ctr["hash_map"]
+    empty = (1 << 64) - 1
+    return sum(
+        1
+        for position in range(0, len(hashes), stride)
+        if int(hashes[position]) != empty
+    )
+
+
 def generate(case: Case, corpus: Path) -> None:
     case_dir = corpus / case.name
     case_dir.mkdir(parents=True, exist_ok=True)
@@ -1098,6 +1130,16 @@ def generate(case: Case, corpus: Path) -> None:
             raise ValueError(
                 f"{case.name}: expected a {case.require_ctr_complexity}-feature CTR "
                 f"projection, found complexity {actual}"
+            )
+    if case.min_ctr_entries:
+        entries = max(
+            (ctr_entry_count(ctr) for ctr in document.get("ctr_data", {}).values()),
+            default=0,
+        )
+        if entries < case.min_ctr_entries:
+            raise ValueError(
+                f"{case.name}: expected at least {case.min_ctr_entries} CTR entries, "
+                f"found {entries}"
             )
 
     rows = build_rows(case, document, held_features, model.get_borders())
