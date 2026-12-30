@@ -221,9 +221,9 @@ pair of files:
   toolchain versions, participants and the checksum check used to confirm that
   every implementation scored the same rows.
 
-The run behind the current README is `2026-12-30-i5-7600-2p5ghz-4.*`: one pinned
+The run behind the current README is `2026-12-30-i5-7600-2p5ghz-5.*`: one pinned
 logical CPU, `performance` governor with a 2.5 GHz cap and turbo disabled, a 30-second
-warmup and 308 frequency samples, seven participants across 32 cases. It uses the uniform
+warmup and 313 frequency samples, seven participants across 33 cases. It uses the uniform
 checksum boundary, two-pass warmup and raw-repetition columns emitted by the harness.
 Older runs remain in `results/` under their original names.
 
@@ -240,7 +240,7 @@ PIN_CPU=2 ./ci/bench/compare.sh
 
 `compare.sh` builds the Rust benchmark, the C++ adapter and the four FFI
 adapters (the FFI build also reads `LIBCLANG_PATH` and `CPATH` as described in
-`reference/ffi/README.md`), runs all 32 cases from `corpus/v1` and `corpus/v2` with the same
+`reference/ffi/README.md`), runs all 33 cases from `corpus/v1` and `corpus/v2` with the same
 `--rows`, `--reps` and `--warmup`, writes `comparison.tsv` under
 `CI_BENCH_OUT/run` (default `/tmp/symtree-bench-comparison/run`), and runs
 `ci/bench/validate.py` to check coverage, shapes, repetition statistics and
