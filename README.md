@@ -191,96 +191,96 @@ training timestamp, are not rewritten.
 [`ci/bench`](https://github.com/rsbid/symtree/tree/main/ci/bench) measures the core on the checked-in
 corpus and compares it with the native CatBoost C API, Python-CatBoost and four crates.io wrappers
 — `catboost-sys 0.1.6`, `catboost-rs 0.1.8`, `catboost-portable 0.1.2` and `catboost-rust 0.4.0` —
-on the same `.cbm` models and rows. This run measures the **0.5.0** working tree with the feature,
-CTR and text single-row kernels, the compact float batch kernel and lazy batch planning on all 31
+on the same `.cbm` models and rows. This run measures the **0.5.0** working tree with large-model
+quantization and batch optimizations on all 31
 corpus cases, including `MultiLogloss`. Every participant scores raw outputs; probability links
 are outside the measurement. The symtree batch column uses a reusable `Model::batch()` scorer.
-See the [raw TSV](ci/bench/results/2026-12-29-i5-7600-2p5ghz-2.tsv),
-[run metadata](ci/bench/results/2026-12-29-i5-7600-2p5ghz-2.toml) and
+See the [raw TSV](ci/bench/results/2026-12-30-i5-7600-2p5ghz.tsv),
+[run metadata](ci/bench/results/2026-12-30-i5-7600-2p5ghz.toml) and
 [benchmark commands](ci/bench/README.md).
 
-Numbers are median nanoseconds per row, rounded to the nearest integer; lower is better.
+Each cell shows median [min–max] nanoseconds per row, rounded to the nearest integer.
 CatBoost 1.2.10, 100,000 rows per repetition, five repetitions, `thread_count = 1`. Model load
 and warmup are excluded. All processes ran on logical CPU 2 of an Intel Core i5-7600 with
-the `performance` governor, turbo disabled and a 2.5 GHz frequency cap. All 282 samples were
+the `performance` governor, turbo disabled and a 2.5 GHz frequency cap. All 278 samples were
 near 2.5 GHz; the sampling includes idle gaps.
 
 ### Single row
 
 | case | trees | symtree | C++ C API | catboost-sys | catboost-rs | catboost-portable | catboost-rust |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `cat-combo-ctr` | 50 | 1310 | 2526 | 3131 | 3095 | 3072 | 3138 |
-| `cat-ctr` | 40 | 1008 | 1873 | 2363 | 2356 | 2340 | 2422 |
-| `cat-ctr-buckets` | 40 | 1059 | 2162 | 2432 | 2433 | 2466 | 2524 |
-| `cat-ctr-mean` | 40 | 968 | 1761 | 2148 | 2107 | 2105 | 2294 |
-| `cat-mixed` | 40 | 989 | 1906 | 2382 | 2299 | 2299 | 2372 |
-| `cat-onehot` | 30 | 778 | 1123 | 1334 | 1487 | 1435 | 1562 |
-| `cat-only` | 30 | 660 | 1527 | 1923 | 1766 | 1770 | 2158 |
-| `cat-regression` | 40 | 1036 | 1927 | 2227 | 2184 | 2180 | 2319 |
-| `float-deep` | 40 | 794 | 1124 | 1358 | 1349 | 1345 | 1493 |
-| `float-nan-max` | 25 | 346 | 625 | 842 | 834 | 825 | 973 |
-| `float-nan-min` | 25 | 338 | 597 | 831 | 823 | 817 | 966 |
-| `float-regression` | 30 | 483 | 805 | 1057 | 1049 | 1031 | 1161 |
-| `float-shallow` | 20 | 188 | 411 | 638 | 626 | 618 | 765 |
-| `many-trees` | 1000 | 13003 | 13441 | 13654 | 13787 | 13807 | 13980 |
-| `multi-logloss` | 5 | 111 | 306 | 560 | — | — | 650 |
-| `multiclass` | 40 | 640 | 774 | 1021 | — | — | 1135 |
-| `multiclass-ovr` | 40 | 448 | 824 | 946 | — | — | 1065 |
-| `named-features` | 30 | 961 | 2018 | 2616 | — | — | 2552 |
-| `text-bigram-nb` | 70 | 2480 | 3254 | 4028 | — | — | 3691 |
-| `text-bm25` | 50 | 1386 | 1762 | 2202 | — | — | 2225 |
-| `text-bow` | 30 | 1028 | 1865 | 2184 | — | — | 2269 |
-| `text-letter2-bow` | 40 | 1915 | 2549 | 3114 | — | — | 3216 |
-| `text-letter2-eow-skip` | 40 | 1668 | 2306 | 2848 | — | — | 2900 |
-| `text-letter2-nb` | 70 | 3638 | 5158 | 5952 | — | — | 5691 |
-| `text-letter3-eow-bow` | 40 | 1861 | 2585 | 2992 | — | — | 3091 |
-| `text-lower-bow` | 30 | 1406 | 2727 | 2985 | — | — | 3297 |
-| `text-mixed-bow` | 40 | 1147 | 2129 | 2738 | — | — | 2714 |
-| `text-only-bow` | 30 | 877 | 1702 | 2091 | — | — | 2208 |
-| `text-word2-eos-insert` | 40 | 1439 | 2035 | 2422 | — | — | 2451 |
-| `text-word3-bow` | 40 | 1307 | 1778 | 2086 | — | — | 2328 |
-| `text-word5-skip-bow` | 40 | 1505 | 1903 | 2348 | — | — | 2409 |
+| `cat-combo-ctr` | 50 | 1321 [1321–1321] | 2523 [2522–2530] | 3012 [3010–3014] | 3081 [3073–3165] | 3065 [3059–3147] | 3138 [3136–3139] |
+| `cat-ctr` | 40 | 1019 [1017–1025] | 1864 [1864–1866] | 2634 [2632–2635] | 2431 [2363–2435] | 2410 [2344–2412] | 2421 [2420–2422] |
+| `cat-ctr-buckets` | 40 | 1064 [1064–1065] | 2169 [2167–2171] | 2480 [2480–2481] | 2474 [2450–2483] | 2434 [2427–2435] | 2554 [2553–2557] |
+| `cat-ctr-mean` | 40 | 973 [973–974] | 1760 [1759–1763] | 2163 [2162–2163] | 2127 [2065–2133] | 2103 [2034–2115] | 2228 [2227–2234] |
+| `cat-mixed` | 40 | 997 [996–997] | 1908 [1908–1909] | 2393 [2392–2393] | 2305 [2299–2425] | 2320 [2307–2437] | 2389 [2389–2394] |
+| `cat-onehot` | 30 | 790 [789–790] | 1124 [1124–1125] | 1322 [1322–1324] | 1442 [1440–1449] | 1415 [1415–1421] | 1631 [1631–1636] |
+| `cat-only` | 30 | 662 [661–662] | 1531 [1531–1535] | 1916 [1916–1917] | 1782 [1780–1872] | 1763 [1752–1835] | 2136 [2135–2136] |
+| `cat-regression` | 40 | 1040 [1040–1041] | 1942 [1942–1943] | 2237 [2235–2237] | 2211 [2200–2263] | 2251 [2248–2289] | 2298 [2297–2306] |
+| `float-deep` | 40 | 811 [810–811] | 1122 [1122–1124] | 1361 [1361–1361] | 1354 [1353–1362] | 1341 [1341–1347] | 1487 [1486–1487] |
+| `float-nan-max` | 25 | 276 [276–276] | 623 [623–623] | 848 [848–848] | 832 [832–835] | 833 [832–835] | 974 [973–974] |
+| `float-nan-min` | 25 | 268 [268–268] | 601 [600–601] | 837 [837–839] | 829 [828–832] | 811 [808–814] | 960 [960–963] |
+| `float-regression` | 30 | 414 [414–414] | 808 [808–809] | 1044 [1044–1044] | 1044 [1043–1047] | 1035 [1032–1036] | 1180 [1179–1180] |
+| `float-shallow` | 20 | 179 [179–179] | 417 [417–417] | 641 [641–641] | 624 [624–625] | 619 [618–622] | 769 [768–769] |
+| `many-trees` | 1000 | 11819 [11816–11825] | 13439 [13425–13443] | 13730 [13715–13741] | 13957 [13950–13965] | 13817 [13805–13833] | 13836 [13830–13848] |
+| `multi-logloss` | 5 | 114 [113–114] | 320 [320–321] | 558 [558–558] | — | — | 649 [649–650] |
+| `multiclass` | 40 | 597 [596–598] | 788 [788–790] | 1028 [1028–1028] | — | — | 1135 [1135–1135] |
+| `multiclass-ovr` | 40 | 538 [538–538] | 829 [829–830] | 947 [947–947] | — | — | 1065 [1064–1067] |
+| `named-features` | 30 | 952 [951–952] | 2019 [2018–2020] | 2573 [2573–2574] | — | — | 2590 [2589–2598] |
+| `text-bigram-nb` | 70 | 2409 [2408–2413] | 3284 [3283–3296] | 4005 [3998–4008] | — | — | 3792 [3789–3796] |
+| `text-bm25` | 50 | 1366 [1359–1366] | 1771 [1771–1771] | 2202 [2201–2207] | — | — | 2274 [2271–2279] |
+| `text-bow` | 30 | 1004 [1003–1009] | 1873 [1872–1874] | 2209 [2208–2210] | — | — | 2669 [2657–2686] |
+| `text-letter2-bow` | 40 | 1914 [1913–1914] | 2579 [2578–2635] | 3042 [3041–3052] | — | — | 3115 [3103–3128] |
+| `text-letter2-eow-skip` | 40 | 1667 [1665–1668] | 2304 [2303–2306] | 2809 [2809–2814] | — | — | 2937 [2935–2940] |
+| `text-letter2-nb` | 70 | 3579 [3577–3582] | 5186 [5185–5192] | 5882 [5875–5888] | — | — | 6128 [6101–6129] |
+| `text-letter3-eow-bow` | 40 | 1826 [1821–1827] | 2590 [2588–2593] | 3244 [3243–3250] | — | — | 3034 [3034–3035] |
+| `text-lower-bow` | 30 | 1399 [1398–1403] | 2517 [2515–2523] | 2945 [2945–2946] | — | — | 3009 [3008–3019] |
+| `text-mixed-bow` | 40 | 1089 [1088–1098] | 2174 [2173–2174] | 2749 [2745–2752] | — | — | 2672 [2670–2689] |
+| `text-only-bow` | 30 | 869 [869–870] | 1720 [1718–1720] | 2056 [2055–2059] | — | — | 2311 [2310–2318] |
+| `text-word2-eos-insert` | 40 | 1386 [1381–1389] | 2091 [2088–2095] | 2452 [2452–2453] | — | — | 2649 [2647–2652] |
+| `text-word3-bow` | 40 | 1293 [1282–1301] | 1795 [1794–1799] | 2112 [2112–2119] | — | — | 2248 [2248–2249] |
+| `text-word5-skip-bow` | 40 | 1381 [1381–1381] | 1891 [1890–1892] | 2215 [2215–2216] | — | — | 2489 [2457–2497] |
 
 ### Batch
 
 | case | trees | symtree | C++ C API | Python | catboost-sys | catboost-rs | catboost-portable | catboost-rust |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `cat-combo-ctr` | 50 | 985 | 272 | 170 | 257 | 358 | 358 | 258 |
-| `cat-ctr` | 40 | 651 | 230 | 132 | 212 | 312 | 311 | 211 |
-| `cat-ctr-buckets` | 40 | 731 | 267 | 172 | 256 | 355 | 363 | 249 |
-| `cat-ctr-mean` | 40 | 733 | 186 | 127 | 198 | 277 | 276 | 192 |
-| `cat-mixed` | 40 | 670 | 234 | 136 | 220 | 318 | 318 | 218 |
-| `cat-onehot` | 30 | 386 | 198 | 98 | 178 | 281 | 282 | 174 |
-| `cat-only` | 30 | 295 | 158 | 71 | 162 | 234 | 234 | 226 |
-| `cat-regression` | 40 | 828 | 199 | 141 | 212 | 289 | 289 | 207 |
-| `float-deep` | 40 | 262 | 92 | 530 | 168 | 174 | 165 | 222 |
-| `float-nan-max` | 25 | 110 | 44 | 214 | 133 | 115 | 123 | 176 |
-| `float-nan-min` | 25 | 104 | 42 | 207 | 131 | 122 | 122 | 174 |
-| `float-regression` | 30 | 143 | 60 | 235 | 149 | 141 | 140 | 161 |
-| `float-shallow` | 20 | 52 | 27 | 72 | 115 | 68 | 67 | 149 |
-| `many-trees` | 1000 | 1502 | 1048 | 1233 | 1144 | 1141 | 1125 | 1186 |
-| `multi-logloss` | 5 | 51 | 22 | 57 | 111 | — | — | 138 |
-| `multiclass` | 40 | 326 | 203 | 246 | 270 | — | — | 322 |
-| `multiclass-ovr` | 40 | 573 | 193 | 155 | 293 | — | — | 316 |
-| `named-features` | 30 | 694 | 693 | 477 | 783 | — | — | 754 |
-| `text-bigram-nb` | 70 | 1355 | 1544 | 1356 | 1623 | — | — | 1611 |
-| `text-bm25` | 50 | 731 | 654 | 508 | 736 | — | — | 717 |
-| `text-bow` | 30 | 684 | 617 | 478 | 699 | — | — | 686 |
-| `text-letter2-bow` | 40 | 1280 | 1267 | 1070 | 1346 | — | — | 1406 |
-| `text-letter2-eow-skip` | 40 | 1055 | 1034 | 843 | 1110 | — | — | 1094 |
-| `text-letter2-nb` | 70 | 2377 | 3182 | 2910 | 3274 | — | — | 3259 |
-| `text-letter3-eow-bow` | 40 | 1242 | 1191 | 1010 | 1275 | — | — | 1287 |
-| `text-lower-bow` | 30 | 945 | 1747 | 1135 | 1655 | — | — | 1814 |
-| `text-mixed-bow` | 40 | 794 | 722 | 503 | 824 | — | — | 777 |
-| `text-only-bow` | 30 | 394 | 551 | 405 | 625 | — | — | 626 |
-| `text-word2-eos-insert` | 40 | 793 | 673 | 541 | 757 | — | — | 743 |
-| `text-word3-bow` | 40 | 616 | 528 | 406 | 612 | — | — | 599 |
-| `text-word5-skip-bow` | 40 | 1089 | 802 | 668 | 902 | — | — | 866 |
+| `cat-combo-ctr` | 50 | 462 [462–467] | 273 [247–304] | 170 [170–173] | 257 [256–355] | 358 [357–416] | 358 [357–412] | 258 [250–361] |
+| `cat-ctr` | 40 | 323 [323–327] | 229 [203–259] | 131 [130–133] | 214 [211–312] | 311 [311–368] | 311 [311–365] | 212 [204–323] |
+| `cat-ctr-buckets` | 40 | 406 [404–407] | 267 [241–298] | 173 [173–178] | 256 [255–353] | 354 [354–400] | 355 [354–410] | 249 [248–370] |
+| `cat-ctr-mean` | 40 | 304 [304–305] | 186 [185–243] | 127 [127–130] | 196 [195–287] | 277 [276–333] | 276 [276–331] | 193 [193–303] |
+| `cat-mixed` | 40 | 329 [329–329] | 233 [208–266] | 136 [136–139] | 224 [219–320] | 317 [317–364] | 318 [317–372] | 217 [210–319] |
+| `cat-onehot` | 30 | 164 [163–164] | 199 [176–230] | 98 [98–101] | 178 [178–274] | 281 [281–337] | 281 [281–337] | 174 [173–283] |
+| `cat-only` | 30 | 225 [224–225] | 154 [153–202] | 72 [72–75] | 163 [162–253] | 234 [224–280] | 235 [224–279] | 228 [166–266] |
+| `cat-regression` | 40 | 370 [370–370] | 199 [198–248] | 140 [140–142] | 210 [210–303] | 288 [287–346] | 288 [286–342] | 205 [204–317] |
+| `float-deep` | 40 | 252 [251–252] | 92 [92–102] | 528 [525–538] | 179 [178–204] | 173 [173–174] | 163 [163–165] | 222 [222–229] |
+| `float-nan-max` | 25 | 112 [112–112] | 44 [44–54] | 213 [210–216] | 121 [121–157] | 124 [124–124] | 123 [123–123] | 176 [176–182] |
+| `float-nan-min` | 25 | 104 [104–104] | 42 [42–52] | 208 [207–211] | 131 [131–156] | 123 [122–123] | 122 [122–122] | 174 [170–174] |
+| `float-regression` | 30 | 140 [140–140] | 60 [60–70] | 236 [234–242] | 151 [150–175] | 141 [141–141] | 131 [131–131] | 184 [183–187] |
+| `float-shallow` | 20 | 56 [56–56] | 27 [27–36] | 73 [71–76] | 115 [114–138] | 67 [67–107] | 67 [66–105] | 159 [154–159] |
+| `many-trees` | 1000 | 1341 [1341–1342] | 1054 [1052–1064] | 1234 [1231–1236] | 1119 [1118–1135] | 1124 [1123–1127] | 1127 [1124–1127] | 1176 [1164–1178] |
+| `multi-logloss` | 5 | 30 [30–30] | 22 [22–32] | 56 [54–68] | 112 [112–135] | — | — | 159 [158–168] |
+| `multiclass` | 40 | 138 [138–139] | 203 [203–213] | 240 [239–261] | 291 [290–327] | — | — | 343 [339–343] |
+| `multiclass-ovr` | 40 | 445 [444–445] | 193 [192–235] | 156 [155–187] | 293 [291–312] | — | — | 316 [301–326] |
+| `named-features` | 30 | 487 [486–487] | 690 [685–764] | 477 [476–478] | 782 [778–902] | — | — | 752 [750–888] |
+| `text-bigram-nb` | 70 | 947 [947–948] | 1559 [1545–1607] | 1370 [1369–1372] | 1625 [1624–1734] | — | — | 1610 [1605–1734] |
+| `text-bm25` | 50 | 484 [483–484] | 648 [646–716] | 508 [507–509] | 755 [754–869] | — | — | 720 [718–824] |
+| `text-bow` | 30 | 526 [526–528] | 617 [615–678] | 479 [479–480] | 707 [702–804] | — | — | 685 [683–796] |
+| `text-letter2-bow` | 40 | 1096 [1095–1097] | 1265 [1253–1323] | 1070 [1069–1072] | 1367 [1366–1451] | — | — | 1391 [1330–1460] |
+| `text-letter2-eow-skip` | 40 | 946 [946–947] | 1023 [1021–1085] | 843 [842–844] | 1112 [1110–1218] | — | — | 1091 [1090–1199] |
+| `text-letter2-nb` | 70 | 2091 [2090–2098] | 3211 [3204–3273] | 2915 [2914–2916] | 3268 [3257–3370] | — | — | 3265 [3250–3377] |
+| `text-letter3-eow-bow` | 40 | 1040 [1039–1040] | 1190 [1189–1251] | 1018 [1017–1021] | 1275 [1274–1386] | — | — | 1276 [1260–1365] |
+| `text-lower-bow` | 30 | 782 [782–783] | 1579 [1574–1643] | 1133 [1131–1134] | 1666 [1650–1764] | — | — | 1648 [1637–1783] |
+| `text-mixed-bow` | 40 | 524 [524–524] | 721 [717–800] | 508 [508–509] | 824 [822–945] | — | — | 780 [777–903] |
+| `text-only-bow` | 30 | 388 [388–389] | 550 [547–613] | 411 [410–414] | 628 [625–727] | — | — | 622 [618–746] |
+| `text-word2-eos-insert` | 40 | 577 [574–578] | 672 [671–736] | 540 [539–541] | 760 [758–861] | — | — | 742 [741–871] |
+| `text-word3-bow` | 40 | 453 [453–454] | 530 [529–585] | 406 [406–407] | 614 [612–718] | — | — | 604 [595–703] |
+| `text-word5-skip-bow` | 40 | 841 [841–842] | 805 [803–865] | 673 [672–674] | 887 [887–993] | — | — | 871 [869–991] |
 
 In this run, symtree's median was lower than the C API's in 31 of 31 single-row cases and
-4 of 31 batch cases. Compared with looping over symtree's single-row API in the same run,
-its reusable batch scorer was 1.25–2.24× faster on the eight `cat-*` cases and 8.7× faster on
-`many-trees`; on `multiclass-ovr` the single-row vector kernel was faster than the batch path.
+15 of 31 batch cases. Compared with looping over symtree's single-row API in the same run,
+its reusable batch scorer was 2.62–4.81× as fast on the eight `cat-*`
+cases and 8.8× as fast on `many-trees`.
 
 The adapters measure different input APIs. symtree hashes categories before timing; the
 native adapters include hashing in their calls. Python builds its `Pool` before timing.
@@ -290,6 +290,29 @@ built from a fixed staging path with `--remap-path-prefix=<root>=/symtree`, so a
 path cannot shift code alignment or the binary hash between builds. `—` means the wrapper
 lacks text support or returns only one output per row. All native participants used the
 same CatBoost 1.2.10 shared library.
+
+A separate [production-scale matrix](ci/bench/production/README.md#current-results) covers
+35 models with 1,000–10,000 trees, 100–256 float features, 16 categorical features on mixed
+models, multiclass output and batch sizes from 8 to 20,000 rows. The
+[current production TSV](ci/bench/production/results/2026-12-30-i5-7600-2p5ghz.tsv) records all 400 measurements.
+Symtree had lower median latency than the C API in 24 of 35 single-row cases
+and 12 of 35 cases at a batch size of 20,000. The C API uses pre-hashed categories
+for this comparison on mixed models. The production report includes the baseline and
+reproduction steps.
+
+### Large models
+
+At 10,000 trees, each cell shows median [min–max] ns per row. Batch results use 20,000 rows.
+
+| case | symtree single | C API single | symtree batch | C API batch |
+|---|---:|---:|---:|---:|
+| `prod-float-d10-10000` | 340,958 [340,912–341,527] | 483,664 [483,569–483,696] | 32,873 [32,855–32,893] | 61,083 [61,079–61,318] |
+| `prod-float-d4-10000` | 79,872 [79,784–79,908] | 91,392 [91,295–91,443] | 13,338 [13,322–13,352] | 9,504 [9,501–9,509] |
+| `prod-float-d6-10000` | 160,124 [159,925–161,861] | 143,676 [141,875–144,394] | 15,499 [15,463–15,527] | 10,871 [10,761–10,894] |
+| `prod-float-d8-10000` | 331,398 [331,251–331,501] | 418,588 [418,028–418,717] | 20,231 [20,188–20,374] | 21,577 [21,564–21,660] |
+| `prod-mixed-d6-10000` | 260,523 [259,768–261,275] | 158,511 [158,178–160,264] | 15,298 [15,281–15,305] | 10,797 [10,780–10,814] |
+| `prod-mixed-d8-10000` | 436,134 [435,893–436,403] | 383,903 [383,091–384,064] | 18,533 [18,520–18,573] | 22,613 [22,586–22,681] |
+| `prod-multiclass-d6-10000` | 305,582 [305,249–305,780] | 373,685 [372,658–373,973] | 22,951 [22,921–22,969] | 49,882 [49,756–50,071] |
 
 ## Build
 

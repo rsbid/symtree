@@ -178,6 +178,18 @@ checksum. See the adapter README for the native-library build and the
 An implementation that cannot be built on the machine is reported as `-` with
 the reason; the native C API number remains the reference floor.
 
+## Production-scale matrix
+
+The checked-in corpus tops out at 1,000 trees and mostly uses models under 100
+trees. [`production/`](production/) adds a separate, on-demand matrix of 35
+models from 1,000 to 10,000 trees across float depths 4, 6, 8 and 10, mixed
+float/category/CTR depths 6 and 8, and multiclass depth 6, with 100–256 float
+features and 16 categorical features on mixed cases. It also measures batches
+of 8, 32, 128, 1,024 and 20,000 rows by default and compares the C API with pre-hashed
+categories against symtree's prepared `Features`. Generated models stay under
+`target/production-corpus`; only a published TSV and its metadata are meant to
+be committed. See [`production/README.md`](production/README.md).
+
 ## Committed results
 
 `ci/bench/results/` holds the raw runs that back the README table. A run is a
@@ -191,9 +203,9 @@ pair of files:
   toolchain versions, participants and the checksum check used to confirm that
   every implementation scored the same rows.
 
-The run behind the current README is `2026-12-29-i5-7600-2p5ghz-2.*`: one pinned
+The run behind the current README is `2026-12-30-i5-7600-2p5ghz.*`: one pinned
 logical CPU, `performance` governor with a 2.5 GHz cap and turbo disabled, a 30-second
-warmup and 282 frequency samples, seven participants across 31 cases. It uses the uniform
+warmup and 278 frequency samples, seven participants across 31 cases. It uses the uniform
 checksum boundary, two-pass warmup and raw-repetition columns emitted by the harness.
 Older runs remain in `results/` under their original names.
 

@@ -1,0 +1,76 @@
+# Metadata for 2026-12-29-i5-7600-2p5ghz.tsv (production-scale matrix).
+
+[run]
+date = "2026-12-29"
+base_commit = "00912304ceee811f7cc8d8aa1db3bb77075d911d"
+source = "symtree 0.5.0 working tree with production-scale benchmark scripts and native C API pre-hashed category mode"
+symtree_binary_sha256 = "f31d0409a421a86658c5ca8ca51f3756dfed280eabefd6cfd2f00d388d24b53f"
+capi_binary_sha256 = "2094607faef7469d4f6dca0283f84b28224f89632525b5f36371633800937861"
+tsv_sha256 = "c3b2aeea0e4db80b329835171408a4afed62b86d301888b0976fc3cc7dfd3b4c"
+corpus = "ci/bench/production/gen.py generated target/production-corpus"
+matrix = "7 model types x 5 tree counts (1000, 2000, 3000, 5000, 10000) = 35 cases"
+rows = 20000
+reps = 5
+warmup_percent = 10
+batch_sizes = [8, 32, 128, 1024, 20000]
+thread_count = 1
+pinned_logical_cpu = 2
+
+[frequency]
+driver = "intel_pstate"
+governor = "performance"
+no_turbo = true
+scaling_max_freq_khz = 2500000
+sample_interval_seconds = 1
+samples = 2041
+samples_near_2500_mhz = 2041
+sample_min_khz = 2499926
+sample_mean_khz = 2500000
+sample_median_khz = 2500000
+sample_max_khz = 2500044
+note = "All participants ran via taskset -c 2 after a 30-second CPU2 warmup. CPU2 was capped at 2.5 GHz with the performance governor and turbo disabled; samples from cpu2/cpufreq/scaling_cur_freq include idle gaps."
+
+[hardware]
+cpu = "Intel(R) Core(TM) i5-7600 CPU @ 3.50GHz"
+logical_cpus = 4
+thread_siblings_list = "2"
+kernel = "6.18.67-1-lts"
+
+[toolchain]
+rustc = "1.99.1 (58cf8f9c3 2026-10-13)"
+gcc = "16.2.1 (GCC)"
+catboost = "1.2.10"
+catboostmodel_sha256 = "de32f8e147ee8f969599a00b7145e8561b943e916b0132b811037f8f71952a0e"
+python = "3.14.10"
+numpy = "2.5.5"
+
+[corpus]
+generator = "ci/bench/production/gen.py"
+train_rows = 2048
+source_rows = 2048
+border_count = 128
+nan_fraction = 0.02
+train_threads = 4
+model_bytes = 622412168
+max_model_bytes = 165067240
+note = "Models generated with CatBoost 1.2.10; generated models and rows are not committed. Mixed models use 150 float and 16 categorical features, float models 100-256 float features, multiclass 128 float features and 3 classes."
+
+[participants]
+symtree = "0.5.0 working tree, release profile, single-row and reusable Batch APIs"
+catboost-cpp = "C API 1.2.10, built with g++ -O3 -std=c++17"
+catboost-cpp-hashed = "C API 1.2.10, category hashes computed before timing with GetStringCatFeatureHash and CalcModelPredictionWithHashedCatFeatures inside the timed loop; mixed cases only"
+
+[validation]
+coverage = "400 measurements across 35 cases and 5 batch sizes"
+protocol = "Each invocation warms each measured mode twice on the first 10 percent of rows, times 5 passes in both modes and includes the output checksum reduction. symtree additionally runs one single-row and one batch allocation probe."
+checksums = "Compared against expected.tsv cycled to the invocation row count."
+tolerance = "max(1e-9, 1e-12 * abs(expected)); C++ adapters have an additional absolute tolerance of 0.00051 for three-decimal output."
+largest_relative_error_symtree = 7.001e-12
+largest_relative_error_c_api = 6.335e-05
+largest_relative_error_c_api_hashed = 7.098e-06
+largest_absolute_error_c_api = 0.000499
+largest_absolute_error_c_api_hashed = 0.000499
+note = "Values are the median of the five repetitions; the 20000-row row supplies single-row latency and each rows value supplies batch latency."
+
+[notes]
+perf = "Hardware perf counters were unavailable on the benchmark host (kernel.perf_event_paranoid = 2 and no perf binary); cache and branch miss counts are not part of this run."
