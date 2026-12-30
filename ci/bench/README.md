@@ -221,9 +221,9 @@ pair of files:
   toolchain versions, participants and the checksum check used to confirm that
   every implementation scored the same rows.
 
-The run behind the current README is `2026-12-30-i5-7600-2p5ghz-3.*`: one pinned
+The run behind the current README is `2026-12-30-i5-7600-2p5ghz-4.*`: one pinned
 logical CPU, `performance` governor with a 2.5 GHz cap and turbo disabled, a 30-second
-warmup and 309 frequency samples, seven participants across 32 cases. It uses the uniform
+warmup and 308 frequency samples, seven participants across 32 cases. It uses the uniform
 checksum boundary, two-pass warmup and raw-repetition columns emitted by the harness.
 Older runs remain in `results/` under their original names.
 
