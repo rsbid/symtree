@@ -20,3 +20,7 @@ workspace = true
 [[example]]
 name = "01_quickstart"
 path = "examples/01_quickstart.rs"
+
+[[example]]
+name = "02_cat_hash"
+path = "examples/02_cat_hash.rs"

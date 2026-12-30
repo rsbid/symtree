@@ -178,6 +178,24 @@ checksum. See the adapter README for the native-library build and the
 An implementation that cannot be built on the machine is reported as `-` with
 the reason; the native C API number remains the reference floor.
 
+## Category hash reuse
+
+The production and golden harnesses prepare `Features` before timing prediction, so they do not
+measure category-string hashing. [`cat-hash/`](cat-hash/README.md) is a separate benchmark for
+`CatHash` and `Features::cat_hash`: it compares `string-build` with `hashed-build` over 1/8/32/128
+categories, 8/32/128-byte values and 0/50/90/100% shared values, and measures
+`string-end-to-end` versus `hashed-end-to-end` scoring on the 12 categorical/text corpus models.
+Unique values are hashed inside the timed loop in both variants, shared values are pre-hashed for
+the hashed variant, and preparation time is measured separately.
+
+```bash
+bash ci/bench/build.sh --bin cat_hash
+taskset -c 2 ./ci/bench/target/release/cat_hash --rows 8192 --reps 5 --format tsv
+```
+
+The committed run and full tables are in [`cat-hash/README.md`](cat-hash/README.md); existing
+benchmark results are unchanged.
+
 ## Production-scale matrix
 
 The checked-in corpus tops out at 1,000 trees and mostly uses models under 100

@@ -78,6 +78,8 @@ training version outside the list.
 | Read feature names or find a feature by name | `model.features().name(index)`, `.index_of("name")` |
 | List float, categorical or text feature indices | `.float_features()`, `.categorical_features()`, `.text_features()` |
 | Score a model with categorical or text features | `model.predict_features(&row)?` |
+| Hash a category once and reuse it in many rows | `let city = CatHash::new("Moscow"); Features::new().cat_hash(city)` |
+| Import or export a CatBoost C API category hash | `CatHash::from_raw(raw)`, `.to_raw()` |
 | Score many mixed rows | `model.predict_many_features(&rows)?` |
 | Reuse single-row scratch in a hot loop | `model.scorer()?.predict_features(&row)?` |
 | Score a batch with a reusable buffer | `model.batch()?.predict_many(&rows, &mut out)?` |
@@ -134,7 +136,32 @@ let row = Features::new().float(0.5).cat("Moscow");
 let score: f64 = model.predict_features(&row)?;
 ```
 
-The category string is hashed once when the value is pushed; prediction reuses the hash.
+The category string is hashed once when the value is pushed; prediction reuses the hash. To hash a
+category once and build many rows, hash it into a `CatHash` and pass it to `Features::cat_hash`. A
+whole `Features` row can also be reused by any model with the same flat feature layout, which keeps
+the shared part of a request out of the per-row hashing cost:
+
+```rust
+use symtree::{CatHash, Features, Model};
+
+let model = Model::from_path("model.cbm")?;
+let city = CatHash::new("Moscow");
+let device = CatHash::new("mobile");
+for candidate in candidates {
+    let row = Features::new()
+        .cat_hash(city)
+        .cat_hash(device)
+        .cat(&candidate.domain)
+        .float(candidate.price);
+    let score: f64 = model.predict_features(&row)?;
+    let _ = score;
+}
+```
+
+`CatHash::to_raw` returns the signed `i32` representation of CatBoost's `GetStringCatFeatureHash`,
+and `CatHash::from_raw` imports a hash computed by the C API or accepted by
+`CalcModelPredictionWithHashedCatFeatures`. `from_raw` accepts every `i32` without validating where
+it came from; an arbitrary value can produce a wrong prediction.
 
 A model with text features also takes a `Features` row; the model applies the tokenizer and the
 bag-of-words calcer stored in the `.cbm`:
@@ -328,6 +355,13 @@ Symtree had lower median latency than the C API in 23 of 35 single-row cases
 and 12 of 35 cases at a batch size of 20,000. The C API uses pre-hashed categories
 for this comparison on mixed models. The production report includes the baseline and
 reproduction steps.
+
+A separate [category hash benchmark](ci/bench/cat-hash/README.md) measures row building and
+end-to-end scoring on the categorical corpus with precomputed `CatHash` values. At 128 categories,
+128-byte values and 100% shared categories, reusing hashes made row building 2.7× faster; for
+short values and end-to-end scoring the hash is small next to `Features` allocation and tree
+inference. Its command, matrix and preparation cost are recorded next to the
+[raw TSV](ci/bench/cat-hash/results/2026-12-30-i9-12900h.tsv).
 
 ### Large models
 

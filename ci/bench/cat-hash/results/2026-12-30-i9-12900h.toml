@@ -1,0 +1,42 @@
+# Metadata for 2026-12-30-i9-12900h.tsv (category hash reuse benchmark).
+
+[run]
+date = "2026-12-30"
+source = "symtree 0.6.0 working tree with CatHash and Features::cat_hash"
+command = "taskset -c 2 ./ci/bench/target/release/cat_hash --rows 8192 --reps 5 --format tsv"
+build_command = "bash ci/bench/build.sh --bin cat_hash"
+tsv_sha256 = "622af6945f7d26d36616922324279de1632f224572c16dc116f60ca6a97c8d3d"
+rows = 8192
+reps = 5
+warmup_percent = 10
+build_matrix = "4 category counts (1, 8, 32, 128) x 3 byte lengths (8, 32, 128) x 4 requested repeat shares (0, 50, 90, 100%)"
+build_matrix_cases = 48
+scoring_cases = 12
+scoring_source = "corpus/v1 categorical, CTR, multiclass and text-mixed cases"
+pinned_logical_cpu = 2
+
+[frequency]
+driver = "intel_pstate"
+governor = "powersave"
+sample_interval_seconds = 0.02
+samples = 113
+sample_min_khz = 3902326
+sample_mean_khz = 4464135
+sample_median_khz = 4412432
+sample_max_khz = 4779692
+note = "The host did not cap the CPU frequency; the governor was powersave. Absolute times are specific to this run; the string/hashed ratio is measured by alternating blocks inside the same process."
+
+[hardware]
+cpu = "12th Gen Intel(R) Core(TM) i9-12900H"
+logical_cpus = 20
+kernel = "7.3.11-1-arch1-2"
+
+[toolchain]
+rustc = "1.99.1 (58cf8f9c3 2026-10-13)"
+gcc = "16.2.1 (GCC)"
+
+[validation]
+coverage = "60 measurements: 48 build configurations and 12 end-to-end scoring models"
+protocol = "Two warmup passes per mode, five timed repetitions per configuration, alternating chunk order for building and repetition order for scoring. Shared hashes are prepared before timing; their preparation cost is measured separately."
+equality = "Build configurations check the first and last row for equal Features debug values; scoring checks every source row for equal debug values and bit-identical predictions, and the timed output checksums must match. All 60 rows report verified=true."
+tolerance = "No numeric tolerance is used in the benchmark comparison; predictions are compared by to_bits."

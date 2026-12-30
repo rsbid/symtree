@@ -7,6 +7,19 @@ All notable changes to this project are documented here. The format follows
 Predictions are part of the public contract: a change that moves the number produced for an
 existing model is a minor release before 1.0, with a `BREAKING CHANGE:` note.
 
+## [Unreleased]
+
+### Added
+
+- `CatHash`, `Features::cat_hash`, `CatHash::new`, `CatHash::from_raw` and `CatHash::to_raw` for
+  hashing a category once and reusing it across rows and models, including signed hashes from the
+  CatBoost C API (`GetStringCatFeatureHash`, `CalcModelPredictionWithHashedCatFeatures`).
+  Predictions and existing APIs are unchanged. A new example, `02_cat_hash`, shows row and hash
+  reuse and the C API signed representation.
+- A separate category-hash benchmark under `ci/bench/` that measures string building and
+  end-to-end scoring against precomputed hashes, with shared-hash preparation time measured
+  separately. Existing benchmark results are unchanged.
+
 ## [0.6.0] - 2026-12-30
 
 Large-model loading limits and wider quantized single-row scoring. Valid-model

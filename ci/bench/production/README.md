@@ -91,6 +91,11 @@ cases. Python-CatBoost and the Rust FFI wrappers are intentionally left to the
 small golden comparison: this matrix is about model size, depth, feature count
 and batch size, not binding overhead.
 
+Because `Features` is prepared before timing, this matrix does not measure the
+cost of hashing category strings or the saving from `CatHash` reuse. The
+dedicated [category hash benchmark](../cat-hash/README.md) measures that
+separately, for row building and end-to-end scoring.
+
 ## Results and validation
 
 The output TSV keeps the 24-column schema from `symtree-bench --format tsv`.

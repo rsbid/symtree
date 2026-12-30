@@ -42,6 +42,11 @@ fn main() -> Result<(), symtree::Error> {
   then `predict_features`, `verdict_features`, `predict_many_features` or
   `leaf_indexes_features`. Do not invent a hash: the category string is hashed with CatBoost's
   `CityHash` version 1 at the boundary, and the text string is tokenized by the model.
+- To hash a category once and reuse it across rows or models, keep `let city = CatHash::new("Moscow")`
+  and call `.cat_hash(city)`; a whole `Features` row can be reused by any model with the same flat
+  layout. `CatHash::to_raw` / `CatHash::from_raw` exchange the signed `i32` of the CatBoost C API
+  (`GetStringCatFeatureHash`, `CalcModelPredictionWithHashedCatFeatures`); `from_raw` accepts any
+  `i32` without checking its origin, so an arbitrary value can produce a wrong prediction.
 - For a probability, use `model.verdict(&features)?.probability()`; it is `None` for regression
   losses by design.
 - A `MultiClass`/`MultiClassOneVsAll` model produces one value per class; `MultiLogloss` produces

@@ -40,6 +40,33 @@
 //! frame's column order. `Model::features()` reports the expected length, the
 //! kind of every feature and the names CatBoost recorded; an empty
 //! `feature_id` is reported as no name.
+//!
+//! # Category hashes
+//!
+//! [`Features::cat`] hashes a category string when it is pushed. To hash a
+//! value once and reuse it across rows or models, keep a [`CatHash`] and pass
+//! it to [`Features::cat_hash`]. A whole [`Features`] row can also be reused
+//! directly by any model with the same flat feature layout.
+//!
+//! ```no_run
+//! use symtree::{CatHash, Features, Model};
+//!
+//! fn main() -> Result<(), symtree::Error> {
+//!     let model = Model::from_path("model.cbm")?;
+//!     let city = CatHash::new("Moscow");
+//!     let device = CatHash::new("mobile");
+//!     let row = Features::new().cat_hash(city).cat_hash(device).float(0.5);
+//!     let score: f64 = model.predict_features(&row)?;
+//!     println!("{score}");
+//!     Ok(())
+//! }
+//! ```
+//!
+//! [`CatHash::to_raw`] returns the signed `i32` representation of CatBoost's
+//! `GetStringCatFeatureHash`, and [`CatHash::from_raw`] imports a hash from the
+//! C API or `CalcModelPredictionWithHashedCatFeatures`. `from_raw` accepts
+//! every `i32` without validating where it came from; an arbitrary value can
+//! produce a wrong prediction.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
@@ -133,7 +160,7 @@ mod types;
 
 pub use batch::Batch;
 pub use error::{Error, FormatError, ShapeError, UnsupportedError};
-pub use features::Features;
+pub use features::{CatHash, Features};
 pub use limits::LoadOptions;
 pub use loss::Loss;
 pub use model::{Bias, FeatureMap, Model, OutputIndex, Scale, VectorVerdict, Verdict};

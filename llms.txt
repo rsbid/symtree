@@ -49,6 +49,24 @@ let row = Features::new().float(0.5).cat("Moscow");
 let score: f64 = model.predict_features(&row)?;
 ```
 
+To hash a category once and reuse it across rows or models, keep a `CatHash` and push it with
+`Features::cat_hash`; `Features::cat` is `cat_hash(CatHash::new(value))`. A `Features` row itself
+can be reused by any model with the same flat feature layout:
+
+```rust
+use symtree::{CatHash, Features, Model};
+
+let city = CatHash::new("Moscow");
+let device = CatHash::new("mobile");
+let row = Features::new().cat_hash(city).cat_hash(device).float(0.5);
+let score: f64 = model.predict_features(&row)?;
+```
+
+`CatHash::to_raw` / `CatHash::from_raw` convert to and from the signed `i32` of CatBoost's
+`GetStringCatFeatureHash` and `CalcModelPredictionWithHashedCatFeatures`. `from_raw` accepts any
+`i32` without validation; a value that did not come from CatBoost's hash can produce a wrong
+prediction.
+
 A text feature takes the raw string; the model applies the tokenizer and the text calcer stored in
 the `.cbm`:
 

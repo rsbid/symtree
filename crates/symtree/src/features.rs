@@ -6,9 +6,61 @@
 //!
 //! The category hash is computed when the value is pushed, at the boundary
 //! between user input and the kernel: prediction then never re-hashes a string
-//! and never allocates.
+//! and never allocates. A category hash can be computed once with [`CatHash`]
+//! and reused across rows and models through [`Features::cat_hash`].
 
 use crate::hash::category_hash;
+
+/// A CatBoost category hash that can be reused across rows and models.
+///
+/// `CatHash::new` runs CatBoost's `CityHash` version 1 once; the resulting
+/// value can be pushed into any number of [`Features`] rows with
+/// [`Features::cat_hash`]. A whole `Features` row can also be reused directly
+/// by another model with the same flat feature layout.
+///
+/// The raw signed representation matches `GetStringCatFeatureHash` from the
+/// CatBoost C API and `CalcModelPredictionWithHashedCatFeatures`:
+///
+/// ```
+/// use symtree::{CatHash, Features};
+///
+/// let city = CatHash::new("Moscow");
+/// let row = Features::new().cat_hash(city);
+/// assert_eq!(row.len(), 1);
+/// ```
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CatHash(u32);
+
+impl CatHash {
+    /// Compute the CatBoost hash of a category value.
+    #[must_use]
+    #[inline]
+    pub fn new(value: &str) -> Self {
+        Self(category_hash(value))
+    }
+
+    /// Build a hash from the signed representation used by the CatBoost C API.
+    ///
+    /// All 32-bit values are accepted and preserved bit for bit. A value that
+    /// was not produced by CatBoost's category hash is not validated and can
+    /// lead to a wrong prediction.
+    #[must_use]
+    #[inline]
+    pub const fn from_raw(value: i32) -> Self {
+        Self(u32::from_ne_bytes(value.to_ne_bytes()))
+    }
+
+    /// Return the signed representation used by the CatBoost C API.
+    ///
+    /// This is the value `GetStringCatFeatureHash` returns and
+    /// `CalcModelPredictionWithHashedCatFeatures` accepts.
+    #[must_use]
+    #[inline]
+    pub const fn to_raw(self) -> i32 {
+        i32::from_ne_bytes(self.0.to_ne_bytes())
+    }
+}
 
 /// One value in a row, already carrying its category hash.
 #[derive(Debug, Clone)]
@@ -60,9 +112,23 @@ impl Features {
     }
 
     /// Append a categorical feature value.
+    ///
+    /// The string is hashed with CatBoost's category hash when it is pushed.
+    /// Use [`Self::cat_hash`] to hash a value once and reuse it across rows.
     #[must_use]
-    pub fn cat(mut self, value: &str) -> Self {
-        self.values.push(FeatureValue::Category { hash: category_hash(value) });
+    #[inline]
+    pub fn cat(self, value: &str) -> Self {
+        self.cat_hash(CatHash::new(value))
+    }
+
+    /// Append a categorical feature value from a precomputed [`CatHash`].
+    ///
+    /// This does not run `CityHash`; the cost of hashing is paid once in
+    /// [`CatHash::new`] (or in the CatBoost C API that produced the value).
+    #[must_use]
+    #[inline]
+    pub fn cat_hash(mut self, value: CatHash) -> Self {
+        self.values.push(FeatureValue::Category { hash: value.0 });
         self
     }
 
@@ -102,7 +168,101 @@ mod tests {
         reason = "test literals are exact and compared against exact inputs"
     )]
 
-    use super::{FeatureValue, Features};
+    use std::hash::Hash;
+
+    use super::{CatHash, FeatureValue, Features};
+
+    /// Reference values from CatBoost 1.2.10 `GetStringCatFeatureHash`, the
+    /// call shown in `ci/bench/reference/capi_bench.cpp`. The values were
+    /// collected with the CatBoost C API; the ordinary tests never link it.
+    #[test]
+    fn cat_hash_matches_catboost_c_api_reference_values() {
+        let cases = [
+            ("", 797_982_799),
+            ("Moscow", 605_890_862),
+            ("alpha", 1_296_865_003),
+            ("beta", 1_564_428_181),
+            ("gamma", -1_422_732_714),
+            ("delta", 1_773_912_545),
+            ("a", -805_065_478),
+            ("mobile", -898_883_819),
+            ("hello world", 1_807_130_789),
+            ("Москва", -630_735_754),
+            ("a\0b", 723_434_961),
+            ("0123456789abcdefghij", -1_017_816_078),
+            ("The quick brown fox jumps over the lazy dog!!", 1_612_613_062),
+        ];
+        for (text, expected) in cases {
+            let first = CatHash::new(text);
+            let second = CatHash::new(text);
+            assert_eq!(first, second, "{text:?}: the hash must be deterministic");
+            assert_eq!(first.to_raw(), expected, "{text:?}: signed C API hash differs");
+            assert_eq!(
+                CatHash::from_raw(expected),
+                first,
+                "{text:?}: signed raw hash does not reconstruct the value"
+            );
+        }
+        let long = "q".repeat(130);
+        assert_eq!(CatHash::new(&long).to_raw(), 2_070_528_039, "long value");
+        let eight_m = "M".repeat(8);
+        assert_eq!(CatHash::new(&eight_m).to_raw(), -1_693_167_512, "eight bytes");
+    }
+
+    #[test]
+    fn cat_hash_round_trips_the_signed_raw_representation() {
+        for raw in [i32::MIN, -1, 0, 1, i32::MAX] {
+            assert_eq!(CatHash::from_raw(raw).to_raw(), raw, "{raw} did not round trip");
+        }
+        let high_bit = CatHash::new("gamma");
+        assert!(high_bit.to_raw() < 0, "the fixture has the high bit set");
+        assert_eq!(
+            CatHash::from_raw(high_bit.to_raw()),
+            high_bit,
+            "a signed high-bit hash keeps every bit"
+        );
+        assert_eq!(CatHash::from_raw(-1).to_raw(), -1, "all bits set stay all bits set");
+        assert_eq!(CatHash::from_raw(i32::MIN).to_raw(), i32::MIN, "sign bit only");
+    }
+
+    #[test]
+    fn cat_hash_has_the_c_api_layout_and_value_traits() {
+        fn assert_traits<T: Copy + Send + Sync + Hash>() {}
+        assert_traits::<CatHash>();
+        assert_eq!(size_of::<CatHash>(), 4, "CatHash is one 32-bit word");
+        let original = CatHash::new("Moscow");
+        let copied = original;
+        assert_eq!(original, copied, "CatHash is Copy");
+        assert_eq!(original.to_raw(), copied.to_raw(), "copy preserves the hash");
+    }
+
+    #[test]
+    fn cat_and_cat_hash_build_the_same_mixed_row() {
+        let from_string = Features::new().float(0.5).cat("gamma").text("red apple");
+        let from_hash =
+            Features::new().float(0.5).cat_hash(CatHash::new("gamma")).text("red apple");
+        let from_raw = Features::new()
+            .float(0.5)
+            .cat_hash(CatHash::from_raw(-1_422_732_714))
+            .text("red apple");
+        assert_eq!(from_string.values.len(), 3, "mixed row keeps every field");
+        assert!(matches!(from_string.get(0), Some(FeatureValue::Float(value)) if *value == 0.5));
+        let string_hash = match from_string.get(1) {
+            Some(FeatureValue::Category { hash }) => *hash,
+            _ => 0,
+        };
+        assert_eq!(string_hash, 2_872_234_582, "gamma has the high bit set");
+        for row in [&from_hash, &from_raw] {
+            assert!(matches!(
+                row.get(1),
+                Some(FeatureValue::Category { hash }) if *hash == string_hash
+            ));
+            assert!(matches!(
+                row.get(2),
+                Some(FeatureValue::Text(value)) if value == "red apple"
+            ));
+        }
+    }
 
     #[test]
     fn a_row_keeps_the_order_it_was_built_in() {
