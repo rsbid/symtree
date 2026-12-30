@@ -15,7 +15,7 @@ use std::io::Write;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use symtree::{Batch, Model};
+use symtree::{Batch, Model, Scorer};
 
 use crate::cli::{Args, Format};
 use crate::corpus::{Case, SourceRows};
@@ -98,27 +98,28 @@ fn measure_load(found: &corpus::Found, args: &Args) -> Result<f64, Box<dyn std::
 /// classes of one row can sum to zero). The vector path allocates its result
 /// vector by design, which the allocation column reports.
 enum Scores<'model> {
-    Scalar(&'model Model),
-    Vector(&'model Model),
+    Scalar(Scorer<'model>),
+    Vector(Scorer<'model>),
 }
 
 impl<'model> Scores<'model> {
-    fn for_model(model: &'model Model) -> Self {
-        if model.dimension() == 1 { Self::Scalar(model) } else { Self::Vector(model) }
+    fn for_model(model: &'model Model) -> Result<Self, symtree::Error> {
+        let scorer = model.scorer()?;
+        Ok(if model.dimension() == 1 { Self::Scalar(scorer) } else { Self::Vector(scorer) })
     }
 
-    fn float(&self, row: &[f64]) -> Result<f64, symtree::Error> {
+    fn float(&mut self, row: &[f64]) -> Result<f64, symtree::Error> {
         match self {
-            Self::Scalar(model) => model.predict(row),
-            Self::Vector(model) => Ok(model.predict_vector(row)?.iter().map(|v| v.abs()).sum()),
+            Self::Scalar(scorer) => scorer.predict(row),
+            Self::Vector(scorer) => Ok(scorer.predict_vector(row)?.iter().map(|v| v.abs()).sum()),
         }
     }
 
-    fn mixed(&self, row: &symtree::Features) -> Result<f64, symtree::Error> {
+    fn mixed(&mut self, row: &symtree::Features) -> Result<f64, symtree::Error> {
         match self {
-            Self::Scalar(model) => model.predict_features(row),
-            Self::Vector(model) => {
-                Ok(model.predict_vector_features(row)?.iter().map(|v| v.abs()).sum())
+            Self::Scalar(scorer) => scorer.predict_features(row),
+            Self::Vector(scorer) => {
+                Ok(scorer.predict_vector_features(row)?.iter().map(|v| v.abs()).sum())
             }
         }
     }
@@ -132,11 +133,11 @@ impl<'model> Scores<'model> {
         flat: &mut Vec<f64>,
     ) -> Result<f64, symtree::Error> {
         match self {
-            Self::Scalar(_model) => {
+            Self::Scalar(_scorer) => {
                 batch.predict_many(rows, flat)?;
                 Ok(flat.iter().sum())
             }
-            Self::Vector(_model) => {
+            Self::Vector(_scorer) => {
                 batch.predict_vector_many(rows, flat)?;
                 Ok(flat.iter().map(|value| value.abs()).sum())
             }
@@ -150,11 +151,11 @@ impl<'model> Scores<'model> {
         flat: &mut Vec<f64>,
     ) -> Result<f64, symtree::Error> {
         match self {
-            Self::Scalar(_model) => {
+            Self::Scalar(_scorer) => {
                 batch.predict_many_features(rows, flat)?;
                 Ok(flat.iter().sum())
             }
-            Self::Vector(_model) => {
+            Self::Vector(_scorer) => {
                 batch.predict_vector_many_features(rows, flat)?;
                 Ok(flat.iter().map(|value| value.abs()).sum())
             }
@@ -167,7 +168,7 @@ fn measure_float(
     source: &[Vec<f64>],
 ) -> Result<Measurement, Box<dyn std::error::Error>> {
     let args = context.args;
-    let scores = Scores::for_model(context.model);
+    let mut scores = Scores::for_model(context.model)?;
     let rows = corpus::materialize(source, args.rows);
     let refs: Vec<&[f64]> = rows.iter().map(Vec::as_slice).collect();
     let first = refs.first().copied().ok_or("a benchmark case must have at least one row")?;
@@ -224,7 +225,7 @@ fn measure_mixed(
     source: &[symtree::Features],
 ) -> Result<Measurement, Box<dyn std::error::Error>> {
     let args = context.args;
-    let scores = Scores::for_model(context.model);
+    let mut scores = Scores::for_model(context.model)?;
     let rows = corpus::materialize(source, args.rows);
     let first = rows.first().ok_or("a benchmark case must have at least one row")?;
     let warm_rows = (rows.len() * args.warmup_percent / 100).max(1);
@@ -344,13 +345,14 @@ mod tests {
 
     #[test]
     fn a_scalar_model_keeps_the_scalar_path() {
-        assert!(matches!(Scores::for_model(&model("float-shallow")), Scores::Scalar(_)));
+        let model = model("float-shallow");
+        assert!(matches!(Scores::for_model(&model).expect("the scorer builds"), Scores::Scalar(_)));
     }
 
     #[test]
     fn a_multiclass_model_is_scored_through_the_vector_api() {
         let model = model("multiclass");
-        let scores = Scores::for_model(&model);
+        let mut scores = Scores::for_model(&model).expect("the scorer builds");
         assert!(matches!(scores, Scores::Vector(_)));
         let row = [0.0_f64, 0.0, 0.0, 0.0, 0.0];
         let expected: f64 =

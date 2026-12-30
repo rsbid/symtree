@@ -17,7 +17,11 @@
 //! model that is not supported is rejected at load with a typed error rather
 //! than scored approximately. A model with categorical or text features is
 //! scored through [`Features`], which carries the category strings and text
-//! values.
+//! values. Loading applies protective limits; [`LoadOptions`] adjusts them
+//! through [`Model::from_path_with_options`], [`Model::from_bytes_with_options`]
+//! and [`Model::from_json_with_options`], while the default entry points keep
+//! the documented limits and a whole-file cap equal to the `FlatBuffers`
+//! maximum (2 147 483 647 bytes).
 //!
 //! # Example
 //!
@@ -105,12 +109,17 @@ mod loss;
     reason = "the module is crate-private; `pub` would trip `unreachable_pub`"
 )]
 mod model;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "the module is crate-private; `pub` would trip `unreachable_pub`"
+)]
 mod predict;
 #[expect(
     clippy::redundant_pub_crate,
     reason = "the module is crate-private; `pub` would trip `unreachable_pub`"
 )]
 mod row;
+mod scorer;
 #[expect(
     clippy::redundant_pub_crate,
     reason = "the module is crate-private; `pub` would trip `unreachable_pub`"
@@ -125,6 +134,8 @@ mod types;
 pub use batch::Batch;
 pub use error::{Error, FormatError, ShapeError, UnsupportedError};
 pub use features::Features;
+pub use limits::LoadOptions;
 pub use loss::Loss;
 pub use model::{Bias, FeatureMap, Model, OutputIndex, Scale, VectorVerdict, Verdict};
+pub use scorer::Scorer;
 pub use types::{FeatureKind, NanMode};

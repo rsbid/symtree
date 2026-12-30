@@ -23,10 +23,7 @@ use crate::assemble::{
 use crate::ctr::{CtrBaseKey, CtrTable, CtrType, CtrValues};
 use crate::error::{Error, FormatError, UnsupportedError};
 use crate::json;
-use crate::limits::{
-    MAX_APPROX_DIMENSION, MAX_BORDERS, MAX_CATEGORICAL_VALUES, MAX_CORE_BYTES, MAX_CTR_BUCKETS,
-    MAX_CTR_TABLES, MAX_DEPTH, MAX_FEATURES, MAX_TREES,
-};
+use crate::limits::LoadOptions;
 use crate::loss::Loss;
 use crate::model::{Model, ModelFlatParts, ScaleAndBias};
 use crate::types::{Border, NanMode};
@@ -45,26 +42,29 @@ const CTR_PART: &str = "static_provider_v1";
 const TEXT_PART: &str = "text_process_v2\0";
 
 /// Read a CatBoost `.cbm` file.
-pub(crate) fn read(bytes: &[u8]) -> Result<Model, Error> {
-    let (core, tail) = split(bytes)?;
+pub(crate) fn read(bytes: &[u8], options: &LoadOptions) -> Result<Model, Error> {
+    let (core, tail) = split(bytes, options)?;
     let buffer = Buffer::new(core);
     let root = buffer.root()?;
     check_version(buffer, root)?;
     let trees = buffer.table_field(root, 1)?.ok_or(FormatError::MissingField)?;
     let parts = read_part_ids(buffer, root)?;
-    let dimension = read_dimension(buffer, trees)?;
+    let dimension = read_dimension(buffer, trees, options)?;
     let info = read_model_info(buffer, root)?;
-    let loss = parse_loss(info.params)?;
+    let loss = parse_loss(info.params, options)?;
     if dimension > 1 {
         if let Some(params) = info.class_params.or(info.multiclass_params) {
-            json::check_class_layout(&json::value::parse(params)?, dimension)?;
+            json::check_class_layout(
+                &json::value::parse_with_options(params, options)?,
+                dimension,
+            )?;
         }
     }
     reject_unsupported_tables(buffer, trees)?;
-    let features = read_features(buffer, trees)?;
-    let parts = read_tables(&parts, tail)?;
-    let layout = assemble::layout(&features, parts.ctr, parts.text)?;
-    let raw = read_forest(buffer, trees, dimension)?;
+    let features = read_features(buffer, trees, options)?;
+    let parts = read_tables(&parts, tail, options)?;
+    let layout = assemble::layout(&features, parts.ctr, parts.text, options)?;
+    let raw = read_forest(buffer, trees, dimension, options)?;
     let forest = assemble::build_trees(raw, &layout.bins, dimension)?;
     let scale_and_bias = read_scale_and_bias(buffer, trees, dimension)?;
     Model::from_flat(ModelFlatParts {
@@ -81,7 +81,10 @@ pub(crate) fn read(bytes: &[u8]) -> Result<Model, Error> {
 }
 
 /// Split `CBM1` from its `FlatBuffers` core, checking the declared core length.
-fn split(bytes: &[u8]) -> Result<(&[u8], &[u8]), Error> {
+fn split<'bytes>(
+    bytes: &'bytes [u8],
+    options: &LoadOptions,
+) -> Result<(&'bytes [u8], &'bytes [u8]), Error> {
     if bytes.len() < 8_usize {
         return Err(FormatError::Truncated.into());
     }
@@ -93,7 +96,7 @@ fn split(bytes: &[u8]) -> Result<(&[u8], &[u8]), Error> {
     let length: [u8; 4] = length.try_into().map_err(|_error| FormatError::Truncated)?;
     let length =
         usize::try_from(u32::from_le_bytes(length)).map_err(|_error| FormatError::LimitExceeded)?;
-    if length > MAX_CORE_BYTES {
+    if length > options.max_core_bytes() {
         return Err(FormatError::LimitExceeded.into());
     }
     let end = 8_usize.checked_add(length).ok_or(FormatError::LimitExceeded)?;
@@ -131,7 +134,7 @@ struct Parts {
 
 /// Parse the declared model parts in order. An unknown part name is a model
 /// this crate does not read, not a model to skip.
-fn read_tables(parts: &[&str], tail: &[u8]) -> Result<Parts, Error> {
+fn read_tables(parts: &[&str], tail: &[u8], options: &LoadOptions) -> Result<Parts, Error> {
     let mut position = 0_usize;
     let mut ctr: Option<Vec<(CtrBaseKey, CtrTable)>> = None;
     let mut text = None;
@@ -142,7 +145,7 @@ fn read_tables(parts: &[&str], tail: &[u8]) -> Result<Parts, Error> {
                 if ctr.is_some() {
                     return Err(FormatError::DuplicateKey.into());
                 }
-                let (tables, used) = read_ctr_data(rest)?;
+                let (tables, used) = read_ctr_data(rest, options)?;
                 position = position.checked_add(used).ok_or(FormatError::LimitExceeded)?;
                 ctr = Some(tables);
             }
@@ -150,7 +153,7 @@ fn read_tables(parts: &[&str], tail: &[u8]) -> Result<Parts, Error> {
                 if text.is_some() {
                     return Err(FormatError::DuplicateKey.into());
                 }
-                let (model, used) = text::read(rest)?;
+                let (model, used) = text::read(rest, options)?;
                 position = position.checked_add(used).ok_or(FormatError::LimitExceeded)?;
                 text = Some(model);
             }
@@ -163,20 +166,29 @@ fn read_tables(parts: &[&str], tail: &[u8]) -> Result<Parts, Error> {
     Ok(Parts { ctr: ctr.unwrap_or_default(), text })
 }
 
-fn read_ctr_data(tail: &[u8]) -> Result<(Vec<(CtrBaseKey, CtrTable)>, usize), Error> {
+fn read_ctr_data(
+    tail: &[u8],
+    options: &LoadOptions,
+) -> Result<(Vec<(CtrBaseKey, CtrTable)>, usize), Error> {
     let (count, mut position) = read_u32(tail, 0_usize)?;
     let count = usize::try_from(count).map_err(|_error| FormatError::LimitExceeded)?;
-    if count > MAX_CTR_TABLES {
+    if count > options.max_ctr_tables() {
         return Err(FormatError::LimitExceeded.into());
     }
-    let mut tables = Vec::with_capacity(count);
+    let remaining = tail.len().checked_sub(position).ok_or(FormatError::Truncated)?;
+    let minimum = count.checked_mul(4_usize).ok_or(FormatError::LimitExceeded)?;
+    if remaining < minimum {
+        return Err(FormatError::Truncated.into());
+    }
+    let mut tables = Vec::new();
+    tables.try_reserve_exact(count).map_err(|_error| FormatError::LimitExceeded)?;
     for _table in 0_usize..count {
         let (size, next) = read_u32(tail, position)?;
         let size = usize::try_from(size).map_err(|_error| FormatError::LimitExceeded)?;
         let end = next.checked_add(size).ok_or(FormatError::LimitExceeded)?;
         let slice = tail.get(next..end).ok_or(FormatError::Truncated)?;
         position = end;
-        let (key, table) = read_ctr_table(slice)?;
+        let (key, table) = read_ctr_table(slice, options)?;
         tables.push((key, table));
     }
     Ok((tables, position))
@@ -189,11 +201,11 @@ fn read_u32(bytes: &[u8], position: usize) -> Result<(u32, usize), FormatError> 
     Ok((u32::from_le_bytes(array), end))
 }
 
-fn read_ctr_table(slice: &[u8]) -> Result<(CtrBaseKey, CtrTable), Error> {
+fn read_ctr_table(slice: &[u8], options: &LoadOptions) -> Result<(CtrBaseKey, CtrTable), Error> {
     let buffer = Buffer::new(slice);
     let root = buffer.root()?;
     let base = buffer.table_field(root, 0_usize)?.ok_or(FormatError::MissingField)?;
-    let key = read_base_key(buffer, base)?;
+    let key = read_base_key(buffer, base, options)?;
     let indexes = buffer.vector(root, 1_usize, 1_usize)?;
     let indexes = match indexes {
         Some(vector) => buffer.raw_bytes(vector)?,
@@ -202,6 +214,10 @@ fn read_ctr_table(slice: &[u8]) -> Result<(CtrBaseKey, CtrTable), Error> {
     if indexes.len() % 12_usize != 0 {
         return Err(FormatError::Truncated.into());
     }
+    let entry_count = indexes.len() / 12;
+    if entry_count > options.max_ctr_buckets() {
+        return Err(FormatError::LimitExceeded.into());
+    }
     let blob = buffer.vector(root, 2_usize, 1_usize)?;
     let blob = match blob {
         Some(vector) => buffer.raw_bytes(vector)?,
@@ -209,8 +225,9 @@ fn read_ctr_table(slice: &[u8]) -> Result<(CtrBaseKey, CtrTable), Error> {
     };
     let counter_denominator = buffer.i32_field(root, 3_usize)?.unwrap_or(0_i32);
     let classes = buffer.i32_field(root, 4_usize)?.unwrap_or(0_i32);
-    let values = parse_blob(blob, key.ctr_type, classes)?;
-    let mut entries = Vec::with_capacity(indexes.len() / 12);
+    let values = parse_blob(blob, key.ctr_type, classes, options.max_ctr_buckets())?;
+    let mut entries = Vec::new();
+    entries.try_reserve_exact(entry_count).map_err(|_error| FormatError::LimitExceeded)?;
     for chunk in indexes.chunks_exact(12) {
         let hash = chunk.get(0_usize..8_usize).ok_or(FormatError::Truncated)?;
         let hash: [u8; 8] = hash.try_into().map_err(|_error| FormatError::Truncated)?;
@@ -226,9 +243,13 @@ fn read_ctr_table(slice: &[u8]) -> Result<(CtrBaseKey, CtrTable), Error> {
     Ok((key, table))
 }
 
-fn read_base_key(buffer: Buffer<'_>, base: Table) -> Result<CtrBaseKey, Error> {
+fn read_base_key(
+    buffer: Buffer<'_>,
+    base: Table,
+    options: &LoadOptions,
+) -> Result<CtrBaseKey, Error> {
     let combination = buffer.table_field(base, 0_usize)?.ok_or(FormatError::MissingField)?;
-    let projection = read_projection(buffer, combination)?;
+    let projection = read_projection(buffer, combination, options)?;
     let ctr_type = CtrType::from_u8(buffer.u8_field(base, 1_usize)?.unwrap_or(0_u8))?;
     let classifier = buffer.i32_field(base, 2_usize)?.unwrap_or(0_i32);
     let target_classifier =
@@ -246,12 +267,21 @@ fn read_base_key(buffer: Buffer<'_>, base: Table) -> Result<CtrBaseKey, Error> {
     })
 }
 
-fn parse_blob(blob: &[u8], ctr_type: CtrType, classes: i32) -> Result<CtrValues, Error> {
+fn parse_blob(
+    blob: &[u8],
+    ctr_type: CtrType,
+    classes: i32,
+    max_buckets: usize,
+) -> Result<CtrValues, Error> {
     if ctr_type.is_mean() {
         if blob.len() % 8_usize != 0 {
             return Err(FormatError::Truncated.into());
         }
-        let mut values = Vec::with_capacity(blob.len() / 8);
+        let buckets = blob.len() / 8;
+        if buckets > max_buckets {
+            return Err(FormatError::LimitExceeded.into());
+        }
+        let mut values = Vec::with_capacity(buckets);
         for chunk in blob.chunks_exact(8) {
             let sum = chunk.get(0_usize..4_usize).ok_or(FormatError::Truncated)?;
             let sum: [u8; 4] = sum.try_into().map_err(|_error| FormatError::Truncated)?;
@@ -269,7 +299,11 @@ fn parse_blob(blob: &[u8], ctr_type: CtrType, classes: i32) -> Result<CtrValues,
         if blob.len() % 4_usize != 0 {
             return Err(FormatError::Truncated.into());
         }
-        let mut values = Vec::with_capacity(blob.len() / 4);
+        let buckets = blob.len() / 4;
+        if buckets > max_buckets {
+            return Err(FormatError::LimitExceeded.into());
+        }
+        let mut values = Vec::with_capacity(buckets);
         for chunk in blob.chunks_exact(4) {
             let value: [u8; 4] = chunk.try_into().map_err(|_error| FormatError::Truncated)?;
             values.push(i32::from_le_bytes(value));
@@ -285,7 +319,7 @@ fn parse_blob(blob: &[u8], ctr_type: CtrType, classes: i32) -> Result<CtrValues,
         return Err(FormatError::Truncated.into());
     }
     let buckets = blob.len() / stride;
-    if buckets > MAX_CTR_BUCKETS {
+    if buckets > max_buckets {
         return Err(FormatError::LimitExceeded.into());
     }
     let mut counts = Vec::with_capacity(blob.len() / 4);
@@ -296,11 +330,15 @@ fn parse_blob(blob: &[u8], ctr_type: CtrType, classes: i32) -> Result<CtrValues,
     Ok(CtrValues::History { counts, classes })
 }
 
-fn read_projection(buffer: Buffer<'_>, table: Table) -> Result<RawProjection, Error> {
+fn read_projection(
+    buffer: Buffer<'_>,
+    table: Table,
+    options: &LoadOptions,
+) -> Result<RawProjection, Error> {
     let mut projection =
         RawProjection { cats: Vec::new(), floats: Vec::new(), one_hots: Vec::new() };
     if let Some(vector) = buffer.vector(table, 0_usize, 4_usize)? {
-        if vector.len() > MAX_FEATURES {
+        if vector.len() > options.max_features() {
             return Err(FormatError::LimitExceeded.into());
         }
         for index in 0_usize..vector.len() {
@@ -311,7 +349,7 @@ fn read_projection(buffer: Buffer<'_>, table: Table) -> Result<RawProjection, Er
         }
     }
     if let Some(vector) = buffer.vector(table, 1_usize, 8_usize)? {
-        if vector.len() > MAX_FEATURES {
+        if vector.len() > options.max_features() {
             return Err(FormatError::LimitExceeded.into());
         }
         for index in 0_usize..vector.len() {
@@ -322,7 +360,7 @@ fn read_projection(buffer: Buffer<'_>, table: Table) -> Result<RawProjection, Er
         }
     }
     if let Some(vector) = buffer.vector(table, 2_usize, 8_usize)? {
-        if vector.len() > MAX_FEATURES {
+        if vector.len() > options.max_features() {
             return Err(FormatError::LimitExceeded.into());
         }
         for index in 0_usize..vector.len() {
@@ -376,23 +414,23 @@ impl<'input> ModelInfo<'input> {
     }
 }
 
-fn parse_loss(params: Option<&str>) -> Result<Loss, Error> {
+fn parse_loss(params: Option<&str>, options: &LoadOptions) -> Result<Loss, Error> {
     let Some(text) = params else {
         return Ok(Loss::Unknown);
     };
-    let document = json::value::parse(text)?;
+    let document = json::value::parse_with_options(text, options)?;
     json::loss_from_params(document.as_object()?)
 }
 
 /// `ApproxDimension` (field 0 of `TModelTrees`) is the number of values one
 /// prediction produces. CatBoost defaults it to one.
-fn read_dimension(buffer: Buffer<'_>, table: Table) -> Result<usize, Error> {
+fn read_dimension(buffer: Buffer<'_>, table: Table, options: &LoadOptions) -> Result<usize, Error> {
     let value = buffer.i32_field(table, 0_usize)?.unwrap_or(1_i32);
     let dimension = usize::try_from(value).map_err(|_error| FormatError::TreeShape)?;
     if dimension == 0 {
         return Err(FormatError::TreeShape.into());
     }
-    if dimension > MAX_APPROX_DIMENSION {
+    if dimension > options.max_approx_dimension() {
         return Err(FormatError::LimitExceeded.into());
     }
     Ok(dimension)
@@ -416,21 +454,29 @@ fn non_empty_vector(buffer: Buffer<'_>, table: Table, index: usize) -> Result<bo
     Ok(buffer.vector(table, index, 4_usize)?.is_some_and(|vector| vector.len() > 0_usize))
 }
 
-fn read_features(buffer: Buffer<'_>, table: Table) -> Result<FeatureSpec, Error> {
-    let floats = read_float_features(buffer, table)?;
-    let cats = read_cat_features(buffer, table)?;
-    let one_hots = read_one_hot_features(buffer, table)?;
-    let ctrs = read_ctr_features(buffer, table)?;
-    let texts = read_text_features(buffer, table)?;
-    let estimated = read_estimated_features(buffer, table)?;
+fn read_features(
+    buffer: Buffer<'_>,
+    table: Table,
+    options: &LoadOptions,
+) -> Result<FeatureSpec, Error> {
+    let floats = read_float_features(buffer, table, options)?;
+    let cats = read_cat_features(buffer, table, options)?;
+    let one_hots = read_one_hot_features(buffer, table, options)?;
+    let ctrs = read_ctr_features(buffer, table, options)?;
+    let texts = read_text_features(buffer, table, options)?;
+    let estimated = read_estimated_features(buffer, table, options)?;
     Ok(FeatureSpec { floats, cats, one_hots, ctrs, texts, estimated })
 }
 
-fn read_text_features(buffer: Buffer<'_>, table: Table) -> Result<Vec<TextSpec>, Error> {
+fn read_text_features(
+    buffer: Buffer<'_>,
+    table: Table,
+    options: &LoadOptions,
+) -> Result<Vec<TextSpec>, Error> {
     let Some(vector) = buffer.vector(table, 12_usize, 4_usize)? else {
         return Ok(Vec::new());
     };
-    if vector.len() > MAX_FEATURES {
+    if vector.len() > options.max_features() {
         return Err(FormatError::LimitExceeded.into());
     }
     let mut features = Vec::with_capacity(vector.len());
@@ -440,7 +486,7 @@ fn read_text_features(buffer: Buffer<'_>, table: Table) -> Result<Vec<TextSpec>,
         let index = usize::try_from(index).map_err(|_error| FormatError::UnexpectedType)?;
         let flat = buffer.i32_field(feature, 1_usize)?.unwrap_or(-1_i32);
         let flat = usize::try_from(flat).map_err(|_error| FormatError::UnexpectedType)?;
-        if index >= MAX_FEATURES || flat >= MAX_FEATURES {
+        if index >= options.max_features() || flat >= options.max_features() {
             return Err(FormatError::LimitExceeded.into());
         }
         let name = feature_name(buffer, feature, 2_usize)?;
@@ -449,15 +495,19 @@ fn read_text_features(buffer: Buffer<'_>, table: Table) -> Result<Vec<TextSpec>,
     Ok(features)
 }
 
-fn read_estimated_features(buffer: Buffer<'_>, table: Table) -> Result<Vec<EstimatedSpec>, Error> {
+fn read_estimated_features(
+    buffer: Buffer<'_>,
+    table: Table,
+    options: &LoadOptions,
+) -> Result<Vec<EstimatedSpec>, Error> {
     let Some(vector) = buffer.vector(table, 13_usize, 4_usize)? else {
         return Ok(Vec::new());
     };
-    if vector.len() > MAX_FEATURES {
+    if vector.len() > options.max_features() {
         return Err(FormatError::LimitExceeded.into());
     }
     let mut features = Vec::with_capacity(vector.len());
-    let mut total_borders = 0_usize;
+    let mut borders = BorderCounter::new(options.max_borders());
     for position in 0_usize..vector.len() {
         let feature = buffer.table_element(vector, position)?;
         let source = buffer.i32_field(feature, 0_usize)?.unwrap_or(-1_i32);
@@ -470,8 +520,8 @@ fn read_estimated_features(buffer: Buffer<'_>, table: Table) -> Result<Vec<Estim
         if source_type != 0 {
             return Err(UnsupportedError::FeatureType.into());
         }
-        let borders = read_borders(buffer, feature, 3_usize, &mut total_borders)?;
-        features.push(EstimatedSpec { text_index, calcer, local_id, borders });
+        let feature_borders = read_borders(buffer, feature, 3_usize, &mut borders)?;
+        features.push(EstimatedSpec { text_index, calcer, local_id, borders: feature_borders });
     }
     Ok(features)
 }
@@ -486,38 +536,52 @@ fn feature_name(
     Ok(buffer.string(table, field)?.filter(|name| !name.is_empty()).map(str::to_owned))
 }
 
-fn read_float_features(buffer: Buffer<'_>, table: Table) -> Result<Vec<FloatSpec>, Error> {
+fn read_float_features(
+    buffer: Buffer<'_>,
+    table: Table,
+    options: &LoadOptions,
+) -> Result<Vec<FloatSpec>, Error> {
     let Some(vector) = buffer.vector(table, 5_usize, 4_usize)? else {
         return Ok(Vec::new());
     };
-    if vector.len() > MAX_FEATURES {
+    if vector.len() > options.max_features() {
         return Err(FormatError::LimitExceeded.into());
     }
     let mut features = Vec::with_capacity(vector.len());
-    let mut total_borders = 0_usize;
+    let mut borders = BorderCounter::new(options.max_borders());
     for index in 0_usize..vector.len() {
         let feature = buffer.table_element(vector, index)?;
         let position = buffer.i32_field(feature, 1_usize)?.unwrap_or(-1_i32);
         let position = usize::try_from(position).map_err(|_error| FormatError::UnexpectedType)?;
         let flat = buffer.i32_field(feature, 2_usize)?.unwrap_or(-1_i32);
         let flat = usize::try_from(flat).map_err(|_error| FormatError::UnexpectedType)?;
-        if position >= MAX_FEATURES || flat >= MAX_FEATURES {
+        if position >= options.max_features() || flat >= options.max_features() {
             return Err(FormatError::LimitExceeded.into());
         }
         let treatment = buffer.u8_field(feature, 5_usize)?.unwrap_or(0_u8);
         let nan_mode = nan_mode(treatment)?;
         let name = feature_name(buffer, feature, 4_usize)?;
-        let borders = read_borders(buffer, feature, 3_usize, &mut total_borders)?;
-        features.push(FloatSpec { index: position, flat, nan_mode, name, borders });
+        let feature_borders = read_borders(buffer, feature, 3_usize, &mut borders)?;
+        features.push(FloatSpec {
+            index: position,
+            flat,
+            nan_mode,
+            name,
+            borders: feature_borders,
+        });
     }
     Ok(features)
 }
 
-fn read_cat_features(buffer: Buffer<'_>, table: Table) -> Result<Vec<CatSpec>, Error> {
+fn read_cat_features(
+    buffer: Buffer<'_>,
+    table: Table,
+    options: &LoadOptions,
+) -> Result<Vec<CatSpec>, Error> {
     let Some(vector) = buffer.vector(table, 4_usize, 4_usize)? else {
         return Ok(Vec::new());
     };
-    if vector.len() > MAX_FEATURES {
+    if vector.len() > options.max_features() {
         return Err(FormatError::LimitExceeded.into());
     }
     let mut features = Vec::with_capacity(vector.len());
@@ -527,7 +591,7 @@ fn read_cat_features(buffer: Buffer<'_>, table: Table) -> Result<Vec<CatSpec>, E
         let position = usize::try_from(position).map_err(|_error| FormatError::UnexpectedType)?;
         let flat = buffer.i32_field(feature, 1_usize)?.unwrap_or(-1_i32);
         let flat = usize::try_from(flat).map_err(|_error| FormatError::UnexpectedType)?;
-        if position >= MAX_FEATURES || flat >= MAX_FEATURES {
+        if position >= options.max_features() || flat >= options.max_features() {
             return Err(FormatError::LimitExceeded.into());
         }
         let name = feature_name(buffer, feature, 2_usize)?;
@@ -536,11 +600,15 @@ fn read_cat_features(buffer: Buffer<'_>, table: Table) -> Result<Vec<CatSpec>, E
     Ok(features)
 }
 
-fn read_one_hot_features(buffer: Buffer<'_>, table: Table) -> Result<Vec<OneHotSpec>, Error> {
+fn read_one_hot_features(
+    buffer: Buffer<'_>,
+    table: Table,
+    options: &LoadOptions,
+) -> Result<Vec<OneHotSpec>, Error> {
     let Some(vector) = buffer.vector(table, 6_usize, 4_usize)? else {
         return Ok(Vec::new());
     };
-    if vector.len() > MAX_FEATURES {
+    if vector.len() > options.max_features() {
         return Err(FormatError::LimitExceeded.into());
     }
     let mut features = Vec::with_capacity(vector.len());
@@ -554,7 +622,7 @@ fn read_one_hot_features(buffer: Buffer<'_>, table: Table) -> Result<Vec<OneHotS
             continue;
         };
         total_values = total_values.checked_add(values.len()).ok_or(FormatError::LimitExceeded)?;
-        if total_values > MAX_CATEGORICAL_VALUES {
+        if total_values > options.max_categorical_values() {
             return Err(FormatError::LimitExceeded.into());
         }
         let mut hashes = Vec::with_capacity(values.len());
@@ -566,21 +634,25 @@ fn read_one_hot_features(buffer: Buffer<'_>, table: Table) -> Result<Vec<OneHotS
     Ok(features)
 }
 
-fn read_ctr_features(buffer: Buffer<'_>, table: Table) -> Result<Vec<CtrSpec>, Error> {
+fn read_ctr_features(
+    buffer: Buffer<'_>,
+    table: Table,
+    options: &LoadOptions,
+) -> Result<Vec<CtrSpec>, Error> {
     let Some(vector) = buffer.vector(table, 7_usize, 4_usize)? else {
         return Ok(Vec::new());
     };
-    if vector.len() > MAX_CTR_TABLES {
+    if vector.len() > options.max_ctr_features() {
         return Err(FormatError::LimitExceeded.into());
     }
     let mut features = Vec::with_capacity(vector.len());
-    let mut total_borders = 0_usize;
+    let mut borders = BorderCounter::new(options.max_borders());
     for index in 0_usize..vector.len() {
         let feature = buffer.table_element(vector, index)?;
         let ctr = buffer.table_field(feature, 0_usize)?.ok_or(FormatError::MissingField)?;
         let base = buffer.table_field(ctr, 0_usize)?.ok_or(FormatError::MissingField)?;
         let combination = buffer.table_field(base, 0_usize)?.ok_or(FormatError::MissingField)?;
-        let projection = read_projection(buffer, combination)?;
+        let projection = read_projection(buffer, combination, options)?;
         let ctr_type = CtrType::from_u8(buffer.u8_field(base, 1_usize)?.unwrap_or(0_u8))?;
         let classifier = buffer.i32_field(base, 2_usize)?.unwrap_or(0_i32);
         let target_classifier =
@@ -592,7 +664,7 @@ fn read_ctr_features(buffer: Buffer<'_>, table: Table) -> Result<Vec<CtrSpec>, E
         let prior_denom = buffer.f32_field(ctr, 3_usize)?.unwrap_or(1.0_f32);
         let shift = buffer.f32_field(ctr, 4_usize)?.unwrap_or(0.0_f32);
         let scale = buffer.f32_field(ctr, 5_usize)?.unwrap_or(1.0_f32);
-        let borders = read_borders(buffer, feature, 1_usize, &mut total_borders)?;
+        let feature_borders = read_borders(buffer, feature, 1_usize, &mut borders)?;
         features.push(CtrSpec {
             projection,
             ctr_type,
@@ -602,23 +674,34 @@ fn read_ctr_features(buffer: Buffer<'_>, table: Table) -> Result<Vec<CtrSpec>, E
             prior_denom,
             shift,
             scale,
-            borders,
+            borders: feature_borders,
         });
     }
     Ok(features)
+}
+
+struct BorderCounter {
+    total: usize,
+    limit: usize,
+}
+
+impl BorderCounter {
+    const fn new(limit: usize) -> Self {
+        Self { total: 0, limit }
+    }
 }
 
 fn read_borders(
     buffer: Buffer<'_>,
     table: Table,
     field: usize,
-    total: &mut usize,
+    counter: &mut BorderCounter,
 ) -> Result<Vec<Border>, Error> {
     let Some(vector) = buffer.vector(table, field, 4_usize)? else {
         return Ok(Vec::new());
     };
-    *total = total.checked_add(vector.len()).ok_or(FormatError::LimitExceeded)?;
-    if *total > MAX_BORDERS {
+    counter.total = counter.total.checked_add(vector.len()).ok_or(FormatError::LimitExceeded)?;
+    if counter.total > counter.limit {
         return Err(FormatError::LimitExceeded.into());
     }
     let mut borders = Vec::with_capacity(vector.len());
@@ -646,9 +729,14 @@ struct Forest {
     leaves: Vec<f64>,
 }
 
-fn read_forest(buffer: Buffer<'_>, table: Table, dimension: usize) -> Result<RawForest, Error> {
-    let sizes = read_sizes(buffer, table)?;
-    let offsets = read_offsets(buffer, table, &sizes)?;
+fn read_forest(
+    buffer: Buffer<'_>,
+    table: Table,
+    dimension: usize,
+    options: &LoadOptions,
+) -> Result<RawForest, Error> {
+    let sizes = read_sizes(buffer, table, options)?;
+    let offsets = read_offsets(buffer, table, &sizes, options)?;
     let splits = read_splits(buffer, table, &sizes)?;
     let leaves = read_leaves(buffer, table, &sizes, dimension)?;
     let forest = Forest { sizes, offsets, splits, leaves };
@@ -676,18 +764,22 @@ fn build_forest(forest: Forest, dimension: usize) -> Result<RawForest, Error> {
     Ok(RawForest { trees, leaves: forest.leaves })
 }
 
-fn read_sizes(buffer: Buffer<'_>, table: Table) -> Result<Vec<usize>, Error> {
+fn read_sizes(
+    buffer: Buffer<'_>,
+    table: Table,
+    options: &LoadOptions,
+) -> Result<Vec<usize>, Error> {
     let Some(vector) = buffer.vector(table, 2_usize, 4_usize)? else {
         return Ok(Vec::new());
     };
-    if vector.len() > MAX_TREES {
+    if vector.len() > options.max_trees() {
         return Err(FormatError::LimitExceeded.into());
     }
     let mut sizes = Vec::with_capacity(vector.len());
     for index in 0_usize..vector.len() {
         let value = buffer.i32_element(vector, index)?;
         let depth = usize::try_from(value).map_err(|_error| FormatError::TreeShape)?;
-        if depth > MAX_DEPTH {
+        if depth > options.max_depth() {
             return Err(FormatError::LimitExceeded.into());
         }
         sizes.push(depth);
@@ -698,9 +790,14 @@ fn read_sizes(buffer: Buffer<'_>, table: Table) -> Result<Vec<usize>, Error> {
 /// Tree start offsets are derivable from the sizes; the schema marks the stored vector as
 /// optional ("unnecessary, but useful for zero copy"). Derive them and, when the vector is
 /// present, require it to agree instead of trusting it.
-fn read_offsets(buffer: Buffer<'_>, table: Table, sizes: &[usize]) -> Result<Vec<usize>, Error> {
+fn read_offsets(
+    buffer: Buffer<'_>,
+    table: Table,
+    sizes: &[usize],
+    options: &LoadOptions,
+) -> Result<Vec<usize>, Error> {
     let derived = derive_offsets(sizes)?;
-    let values = read_i32_vector(buffer, table, 3_usize, MAX_TREES)?;
+    let values = read_i32_vector(buffer, table, 3_usize, options.max_trees())?;
     if values.is_empty() {
         return Ok(derived);
     }
@@ -840,14 +937,18 @@ mod tests {
 
     use super::flatbuffers::Buffer;
     use super::{
-        ModelInfo, derive_offsets, feature_name, nan_mode, parse_blob, read, read_dimension,
-        read_tables, reject_unsupported_tables,
+        ModelInfo, derive_offsets, feature_name, nan_mode, parse_blob, read_ctr_data,
+        read_dimension, read_tables, reject_unsupported_tables,
     };
     use crate::ctr::CtrType;
     use crate::error::{Error, FormatError, UnsupportedError};
-    use crate::limits::MAX_APPROX_DIMENSION;
+    use crate::limits::{FLATBUFFERS_MAX_BUFFER_SIZE, LoadOptions, MAX_APPROX_DIMENSION};
     use crate::loss::Loss;
     use crate::types::NanMode;
+
+    fn read(bytes: &[u8]) -> Result<crate::Model, Error> {
+        super::read(bytes, &LoadOptions::default())
+    }
 
     const FIXTURE: &str =
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../corpus/v1/float-shallow/model.cbm");
@@ -990,6 +1091,31 @@ mod tests {
             .expect("header is present")
             .copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(matches!(read(&bytes), Err(Error::Format(FormatError::LimitExceeded))));
+    }
+
+    #[test]
+    fn the_core_limit_is_the_flatbuffers_maximum() {
+        let mut bytes = fixture();
+        let over = u32::try_from(FLATBUFFERS_MAX_BUFFER_SIZE + 1_usize)
+            .expect("one above the limit fits u32");
+        bytes
+            .get_mut(4_usize..8_usize)
+            .expect("header is present")
+            .copy_from_slice(&over.to_le_bytes());
+        assert!(
+            matches!(read(&bytes), Err(Error::Format(FormatError::LimitExceeded))),
+            "one byte above the FlatBuffers maximum is rejected by the limit"
+        );
+        let at_limit =
+            u32::try_from(FLATBUFFERS_MAX_BUFFER_SIZE).expect("the FlatBuffers maximum fits u32");
+        bytes
+            .get_mut(4_usize..8_usize)
+            .expect("header is present")
+            .copy_from_slice(&at_limit.to_le_bytes());
+        assert!(
+            matches!(read(&bytes), Err(Error::Format(FormatError::Truncated))),
+            "the FlatBuffers maximum itself passes the limit and fails as truncated input"
+        );
     }
 
     #[test]
@@ -1173,7 +1299,8 @@ mod tests {
             if dimension == max {
                 let mutated = Buffer::new(bytes.get(8_usize..).expect("core is present"));
                 assert_eq!(
-                    read_dimension(mutated, trees).expect("the limit is inclusive"),
+                    read_dimension(mutated, trees, &LoadOptions::default())
+                        .expect("the limit is inclusive"),
                     MAX_APPROX_DIMENSION
                 );
             } else {
@@ -1192,7 +1319,7 @@ mod tests {
     #[test]
     fn a_part_identifier_this_crate_does_not_read_is_unsupported() {
         assert!(matches!(
-            read_tables(&["text_provider_v1"], &[]),
+            read_tables(&["text_provider_v1"], &[], &LoadOptions::default()),
             Err(Error::Unsupported(UnsupportedError::FeatureType))
         ));
     }
@@ -1200,9 +1327,15 @@ mod tests {
     #[test]
     fn a_float_model_has_no_ctr_part() {
         let bytes = fixture();
-        let (_, tail) = super::split(&bytes).expect("fixture splits");
+        let (_, tail) = super::split(&bytes, &LoadOptions::default()).expect("fixture splits");
         assert!(tail.is_empty(), "the float fixture has no model parts");
-        assert_eq!(read_tables(&[], tail).expect("no parts and no tail").ctr.len(), 0);
+        assert_eq!(
+            read_tables(&[], tail, &LoadOptions::default())
+                .expect("no parts and no tail")
+                .ctr
+                .len(),
+            0
+        );
     }
 
     #[test]
@@ -1210,9 +1343,44 @@ mod tests {
         let blob = 0_i32.to_le_bytes();
         for (ctr_type, classes) in [(CtrType::Borders, 1_i32), (CtrType::Buckets, 0_i32)] {
             assert!(matches!(
-                parse_blob(&blob, ctr_type, classes),
+                parse_blob(&blob, ctr_type, classes, LoadOptions::default().max_ctr_buckets()),
                 Err(Error::Format(FormatError::TreeShape))
             ));
+        }
+    }
+
+    #[test]
+    fn a_ctr_table_count_larger_than_the_tail_is_truncated_before_allocating() {
+        let tail = 1_000_u32.to_le_bytes();
+        assert!(matches!(
+            read_ctr_data(&tail, &LoadOptions::default()),
+            Err(Error::Format(FormatError::Truncated))
+        ));
+        let over_limit = u32::try_from(LoadOptions::default().max_ctr_tables() + 1_usize)
+            .expect("limit fits u32")
+            .to_le_bytes();
+        assert!(matches!(
+            read_ctr_data(&over_limit, &LoadOptions::default()),
+            Err(Error::Format(FormatError::LimitExceeded))
+        ));
+    }
+
+    #[test]
+    fn every_blob_kind_enforces_the_bucket_limit_before_allocating() {
+        let mean = [0_u8; 16];
+        let counter = [0_u8; 8];
+        let history = [0_u8; 16];
+        for (blob, ctr_type, classes) in [
+            (mean.as_slice(), CtrType::BinarizedTargetMeanValue, 0_i32),
+            (counter.as_slice(), CtrType::Counter, 0_i32),
+            (history.as_slice(), CtrType::Borders, 2_i32),
+        ] {
+            assert!(matches!(
+                parse_blob(blob, ctr_type, classes, 1_usize),
+                Err(Error::Format(FormatError::LimitExceeded))
+            ));
+            let _values =
+                parse_blob(blob, ctr_type, classes, 2_usize).expect("two buckets fit the limit");
         }
     }
 }

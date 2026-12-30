@@ -54,9 +54,15 @@ fn main() -> Result<(), symtree::Error> {
   `predict_many_features`, `predict_vector_many` or `predict_vector_many_features`: the plan
   and scratch buffers are reused, so a steady float or categorical call does not allocate (a text
   model still allocates its tokenizer buffers per row).
+- Score single rows in a service with one `model.scorer()?` handle: `predict_features`,
+  `verdict_features` and the vector variants reuse the row scratch, including the quantized-row
+  heap buffer for mixed models wider than the inline capacity, without changing the predictions.
 - Do not enable any feature flags: the crate has none that change behaviour.
 - Do not parse or post-process the model file yourself; `Model::from_path` is the supported entry
-  point.
+  point. For a model above a default protective limit, pass `LoadOptions` to
+  `Model::from_path_with_options` or `Model::from_bytes_with_options` instead of bypassing the
+  reader. The default whole-file cap is the FlatBuffers maximum; `with_max_file_bytes(None)`
+  removes it explicitly.
 
 ## When not to use
 

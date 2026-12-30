@@ -65,6 +65,30 @@ plan and the scratch buffers are reused, and a steady float or categorical call 
 single-row methods. The convenience `predict_many` / `predict_many_features`
 methods use the same plan from 64 rows.
 
+Small mixed models keep the stack feature kernel. Mixed models without text whose feature kernel
+does not fit its stack scratch use the quantized single-row kernel at any tree count; a wider plan
+grows a heap scratch once and reuses it. For single-row scoring in a service, keep one
+`Model::scorer()` handle and call `predict_features` or `verdict_features` (and the vector
+variants) on it; after the buffers reach their size, repeated calls allocate no scratch.
+Predictions stay bit-identical to the one-call methods.
+
+Loading applies protective limits to counts, JSON budgets and allocation sizes. The defaults keep
+the documented limits. The default whole-file cap is the FlatBuffers maximum (2 147 483 647 bytes),
+replacing the old fixed 256 MiB cap; `with_max_file_bytes(None)` removes that cap explicitly for a
+larger trusted file. Use `LoadOptions` when a valid CatBoost model is larger than a default limit
+or when an untrusted input needs a tighter one:
+
+```rust
+use symtree::{LoadOptions, Model};
+
+let options = LoadOptions::default().with_max_trees(500_000).with_max_borders(50_000_000);
+let model = Model::from_path_with_options("large.cbm", &options)?;
+```
+
+`Model::from_bytes_with_options` and `Model::from_json_with_options` accept the same options and
+apply the same checks, including `with_max_file_bytes(Some(n))`. CTR tables and CTR features have
+separate limits: `with_max_ctr_tables` and `with_max_ctr_features`.
+
 ## Supported now
 
 - CatBoost `.cbm` (`CBM1`);

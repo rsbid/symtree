@@ -10,24 +10,24 @@ use crate::assemble::{
 };
 use crate::ctr::{CtrBaseKey, CtrTable, CtrType, CtrValues};
 use crate::error::{Error, FormatError, UnsupportedError};
-use crate::json::value::{Value, optional_field, parse, required_field};
-use crate::limits::{
-    MAX_APPROX_DIMENSION, MAX_BORDERS, MAX_CATEGORICAL_VALUES, MAX_CTR_BUCKETS, MAX_CTR_TABLES,
-    MAX_DEPTH, MAX_FEATURES, MAX_TREES,
-};
+use crate::json::value::{Value, optional_field, parse_with_options, required_field};
+use crate::limits::LoadOptions;
 use crate::loss::Loss;
 use crate::model::{Model, ModelFlatParts, ScaleAndBias, Split};
 use crate::types::{Border, narrow_to_f32};
 
 /// Read a CatBoost JSON export.
-pub(crate) fn read(text: &str) -> Result<Model, Error> {
-    let document = parse(text)?;
+pub(crate) fn read(text: &str, options: &LoadOptions) -> Result<Model, Error> {
+    let document = parse_with_options(text, options)?;
     let root = document.as_object()?;
     let model_info =
         optional_field(root, "model_info").map(Value::as_object).transpose()?.unwrap_or_default();
     let loss = parse_loss(model_info)?;
-    let scale_and_bias = parse_scale_and_bias(root)?;
+    let scale_and_bias = parse_scale_and_bias(root, options)?;
     let dimension = scale_and_bias.len();
+    if dimension > options.max_approx_dimension() {
+        return Err(FormatError::LimitExceeded.into());
+    }
     if dimension > 1 {
         let params = optional_field(model_info, "class_params")
             .or_else(|| optional_field(model_info, "multiclass_params"));
@@ -37,10 +37,10 @@ pub(crate) fn read(text: &str) -> Result<Model, Error> {
     }
     let features_info = required_field(root, "features_info")?.as_object()?;
     reject_unsupported_features(features_info)?;
-    let features = parse_features(features_info)?;
-    let tables = parse_ctr_data(root)?;
-    let layout = assemble::layout(&features, tables, None)?;
-    let raw = parse_trees(root, &layout, dimension)?;
+    let features = parse_features(features_info, options)?;
+    let tables = parse_ctr_data(root, options)?;
+    let layout = assemble::layout(&features, tables, None, options)?;
+    let raw = parse_trees(root, &layout, dimension, options)?;
     let forest = assemble::build_trees(raw, &layout.bins, dimension)?;
     Model::from_flat(ModelFlatParts {
         trees: forest.trees,
@@ -67,24 +67,27 @@ fn reject_unsupported_features(features_info: &[(String, Value)]) -> Result<(), 
     Ok(())
 }
 
-fn parse_features(features_info: &[(String, Value)]) -> Result<FeatureSpec, Error> {
+fn parse_features(
+    features_info: &[(String, Value)],
+    options: &LoadOptions,
+) -> Result<FeatureSpec, Error> {
     let mut spec = FeatureSpec::default();
     if let Some(value) = optional_field(features_info, "float_features") {
-        spec.floats = parse_float_features(value.as_array()?)?;
+        spec.floats = parse_float_features(value.as_array()?, options)?;
     }
     if let Some(value) = optional_field(features_info, "categorical_features") {
-        let (cats, one_hots) = parse_cat_features(value.as_array()?)?;
+        let (cats, one_hots) = parse_cat_features(value.as_array()?, options)?;
         spec.cats = cats;
         spec.one_hots = one_hots;
     }
     if let Some(value) = optional_field(features_info, "ctrs") {
-        spec.ctrs = parse_ctrs(value.as_array()?)?;
+        spec.ctrs = parse_ctrs(value.as_array()?, options)?;
     }
     Ok(spec)
 }
 
-fn parse_float_features(entries: &[Value]) -> Result<Vec<FloatSpec>, Error> {
-    if entries.len() > MAX_FEATURES {
+fn parse_float_features(entries: &[Value], options: &LoadOptions) -> Result<Vec<FloatSpec>, Error> {
+    if entries.len() > options.max_features() {
         return Err(FormatError::LimitExceeded.into());
     }
     let mut features = Vec::with_capacity(entries.len());
@@ -93,7 +96,7 @@ fn parse_float_features(entries: &[Value]) -> Result<Vec<FloatSpec>, Error> {
         let object = entry.as_object()?;
         let index = required_field(object, "feature_index")?.as_usize()?;
         let flat = required_field(object, "flat_feature_index")?.as_usize()?;
-        if index >= MAX_FEATURES || flat >= MAX_FEATURES {
+        if index >= options.max_features() || flat >= options.max_features() {
             return Err(FormatError::LimitExceeded.into());
         }
         let treatment = required_field(object, "nan_value_treatment")?.as_str()?;
@@ -102,7 +105,7 @@ fn parse_float_features(entries: &[Value]) -> Result<Vec<FloatSpec>, Error> {
         let borders = required_field(object, "borders")?.as_array()?;
         total_borders =
             total_borders.checked_add(borders.len()).ok_or(FormatError::LimitExceeded)?;
-        if total_borders > MAX_BORDERS {
+        if total_borders > options.max_borders() {
             return Err(FormatError::LimitExceeded.into());
         }
         let mut parsed = Vec::with_capacity(borders.len());
@@ -122,8 +125,11 @@ fn parse_feature_name(object: &[(String, Value)]) -> Result<Option<String>, Form
     if name.is_empty() { Ok(None) } else { Ok(Some(name.to_owned())) }
 }
 
-fn parse_cat_features(entries: &[Value]) -> Result<(Vec<CatSpec>, Vec<OneHotSpec>), Error> {
-    if entries.len() > MAX_FEATURES {
+fn parse_cat_features(
+    entries: &[Value],
+    options: &LoadOptions,
+) -> Result<(Vec<CatSpec>, Vec<OneHotSpec>), Error> {
+    if entries.len() > options.max_features() {
         return Err(FormatError::LimitExceeded.into());
     }
     let mut cats = Vec::with_capacity(entries.len());
@@ -133,7 +139,7 @@ fn parse_cat_features(entries: &[Value]) -> Result<(Vec<CatSpec>, Vec<OneHotSpec
         let object = entry.as_object()?;
         let index = required_field(object, "feature_index")?.as_usize()?;
         let flat = required_field(object, "flat_feature_index")?.as_usize()?;
-        if index >= MAX_FEATURES || flat >= MAX_FEATURES {
+        if index >= options.max_features() || flat >= options.max_features() {
             return Err(FormatError::LimitExceeded.into());
         }
         cats.push(CatSpec { index, flat, name: parse_feature_name(object)? });
@@ -141,7 +147,7 @@ fn parse_cat_features(entries: &[Value]) -> Result<(Vec<CatSpec>, Vec<OneHotSpec
             let values = values.as_array()?;
             total_values =
                 total_values.checked_add(values.len()).ok_or(FormatError::LimitExceeded)?;
-            if total_values > MAX_CATEGORICAL_VALUES {
+            if total_values > options.max_categorical_values() {
                 return Err(FormatError::LimitExceeded.into());
             }
             let mut hashes = Vec::with_capacity(values.len());
@@ -159,8 +165,8 @@ const fn u32_bits(value: i32) -> u32 {
     u32::from_le_bytes(value.to_le_bytes())
 }
 
-fn parse_ctrs(entries: &[Value]) -> Result<Vec<CtrSpec>, Error> {
-    if entries.len() > MAX_CTR_TABLES {
+fn parse_ctrs(entries: &[Value], options: &LoadOptions) -> Result<Vec<CtrSpec>, Error> {
+    if entries.len() > options.max_ctr_features() {
         return Err(FormatError::LimitExceeded.into());
     }
     let mut ctrs = Vec::with_capacity(entries.len());
@@ -180,7 +186,7 @@ fn parse_ctrs(entries: &[Value]) -> Result<Vec<CtrSpec>, Error> {
         let borders = required_field(object, "borders")?.as_array()?;
         total_borders =
             total_borders.checked_add(borders.len()).ok_or(FormatError::LimitExceeded)?;
-        if total_borders > MAX_BORDERS {
+        if total_borders > options.max_borders() {
             return Err(FormatError::LimitExceeded.into());
         }
         let mut parsed = Vec::with_capacity(borders.len());
@@ -297,14 +303,17 @@ pub(crate) fn check_class_layout(params: &Value, dimension: usize) -> Result<(),
     Ok(())
 }
 
-fn parse_scale_and_bias(root: &[(String, Value)]) -> Result<ScaleAndBias, Error> {
+fn parse_scale_and_bias(
+    root: &[(String, Value)],
+    options: &LoadOptions,
+) -> Result<ScaleAndBias, Error> {
     let value = required_field(root, "scale_and_bias")?.as_array()?;
     let scale = value.first().ok_or(FormatError::UnexpectedType)?.as_f64()?;
     let bias = value.get(1).ok_or(FormatError::UnexpectedType)?;
     match bias {
         Value::Number { value: number, .. } => Ok(ScaleAndBias::new(scale, *number)?),
         Value::Array(values) => {
-            if values.len() > MAX_APPROX_DIMENSION {
+            if values.len() > options.max_approx_dimension() {
                 return Err(FormatError::LimitExceeded.into());
             }
             let mut vector = Vec::with_capacity(values.len());
@@ -320,21 +329,24 @@ fn parse_scale_and_bias(root: &[(String, Value)]) -> Result<ScaleAndBias, Error>
 }
 
 /// Parse `ctr_data`: a map from a CTR identifier to its hash table.
-fn parse_ctr_data(root: &[(String, Value)]) -> Result<Vec<(CtrBaseKey, CtrTable)>, Error> {
+fn parse_ctr_data(
+    root: &[(String, Value)],
+    options: &LoadOptions,
+) -> Result<Vec<(CtrBaseKey, CtrTable)>, Error> {
     let Some(value) = optional_field(root, "ctr_data") else {
         return Ok(Vec::new());
     };
     let entries = value.as_object()?;
-    if entries.len() > MAX_CTR_TABLES {
+    if entries.len() > options.max_ctr_tables() {
         return Err(FormatError::LimitExceeded.into());
     }
     let mut tables = Vec::with_capacity(entries.len());
     for (identifier, table) in entries {
-        let key = parse_table_key(identifier)?;
+        let key = parse_table_key(identifier, options)?;
         if tables.iter().any(|(stored, _table): &(CtrBaseKey, CtrTable)| *stored == key) {
             return Err(FormatError::DuplicateKey.into());
         }
-        let parsed = parse_table(table, key.ctr_type)?;
+        let parsed = parse_table(table, key.ctr_type, options)?;
         tables.push((key, parsed));
     }
     Ok(tables)
@@ -342,8 +354,8 @@ fn parse_ctr_data(root: &[(String, Value)]) -> Result<Vec<(CtrBaseKey, CtrTable)
 
 /// A `ctr_data` key is the model's text form of a CTR base: a projection and a
 /// type. The JSON export omits the target classifier, so it is `0`.
-fn parse_table_key(identifier: &str) -> Result<CtrBaseKey, Error> {
-    let key = parse(identifier)?;
+fn parse_table_key(identifier: &str, options: &LoadOptions) -> Result<CtrBaseKey, Error> {
+    let key = parse_with_options(identifier, options)?;
     let object = key.as_object()?;
     let projection =
         parse_projection(required_field(object, "identifier")?.as_array()?, "combination_element")?;
@@ -361,7 +373,7 @@ fn parse_table_key(identifier: &str) -> Result<CtrBaseKey, Error> {
     })
 }
 
-fn parse_table(value: &Value, ctr_type: CtrType) -> Result<CtrTable, Error> {
+fn parse_table(value: &Value, ctr_type: CtrType, options: &LoadOptions) -> Result<CtrTable, Error> {
     let object = value.as_object()?;
     let stride = required_field(object, "hash_stride")?.as_usize()?;
     if stride < 2_usize {
@@ -372,7 +384,7 @@ fn parse_table(value: &Value, ctr_type: CtrType) -> Result<CtrTable, Error> {
         return Err(FormatError::UnexpectedType.into());
     }
     let buckets = hashes.len() / stride;
-    if buckets > MAX_CTR_BUCKETS {
+    if buckets > options.max_ctr_buckets() {
         return Err(FormatError::LimitExceeded.into());
     }
     let counter_denominator = if ctr_type.is_counter() {
@@ -463,42 +475,47 @@ fn parse_hash(text: &str) -> Result<u64, FormatError> {
     text.parse::<u64>().map_err(|_invalid_hash| FormatError::UnexpectedType)
 }
 
+struct TreeContext<'layout> {
+    layout: &'layout assemble::Layout,
+    dimension: usize,
+    max_depth: usize,
+    leaves: Vec<f64>,
+}
+
 fn parse_trees(
     root: &[(String, Value)],
     layout: &assemble::Layout,
     dimension: usize,
+    options: &LoadOptions,
 ) -> Result<RawForest, Error> {
     let entries = required_field(root, "oblivious_trees")?.as_array()?;
-    if entries.len() > MAX_TREES {
+    if entries.len() > options.max_trees() {
         return Err(FormatError::LimitExceeded.into());
     }
     let mut trees = Vec::with_capacity(entries.len());
-    let mut leaves = Vec::new();
+    let mut context =
+        TreeContext { layout, dimension, max_depth: options.max_depth(), leaves: Vec::new() };
     for entry in entries {
-        trees.push(parse_tree(entry, layout, dimension, &mut leaves)?);
+        trees.push(parse_tree(entry, &mut context)?);
     }
-    Ok(RawForest { trees, leaves })
+    Ok(RawForest { trees, leaves: context.leaves })
 }
 
-fn parse_tree(
-    value: &Value,
-    layout: &assemble::Layout,
-    dimension: usize,
-    leaves: &mut Vec<f64>,
-) -> Result<RawTree, Error> {
+fn parse_tree(value: &Value, context: &mut TreeContext<'_>) -> Result<RawTree, Error> {
     let object = value.as_object()?;
     let split_entries = required_field(object, "splits")?.as_array()?;
     let depth = split_entries.len();
-    if depth > MAX_DEPTH {
+    if depth > context.max_depth {
         return Err(FormatError::LimitExceeded.into());
     }
     let leaf_values = required_field(object, "leaf_values")?.as_array()?;
-    let expected = (1_usize << depth).checked_mul(dimension).ok_or(FormatError::LimitExceeded)?;
+    let expected =
+        (1_usize << depth).checked_mul(context.dimension).ok_or(FormatError::LimitExceeded)?;
     if leaf_values.len() != expected {
         return Err(FormatError::TreeShape.into());
     }
-    let splits = parse_splits(split_entries, layout)?;
-    parse_leaves_into(leaf_values, leaves)?;
+    let splits = parse_splits(split_entries, context.layout)?;
+    parse_leaves_into(leaf_values, &mut context.leaves)?;
     Ok(RawTree { splits })
 }
 
@@ -575,13 +592,17 @@ mod tests {
         reason = "test literals are inferred from the API and a panic is a failed test"
     )]
 
-    use super::{parse_blob, parse_ctr_data, parse_projection, read};
+    use super::{parse_blob, parse_ctr_data, parse_projection};
     use crate::ctr::{CtrMean, CtrType, CtrValues};
     use crate::error::{Error, FormatError, UnsupportedError};
     use crate::json::value::parse;
-    use crate::limits::MAX_APPROX_DIMENSION;
+    use crate::limits::{LoadOptions, MAX_APPROX_DIMENSION};
     use crate::loss::Loss;
     use crate::types::FeatureKind;
+
+    fn read(text: &str) -> Result<crate::Model, Error> {
+        super::read(text, &LoadOptions::default())
+    }
 
     const MINIMAL: &str = r#"{
         "features_info": {
@@ -1067,7 +1088,10 @@ mod tests {
         }}"#;
         let document = parse(text).expect("test JSON is valid");
         let root = document.as_object().expect("the value is an object");
-        assert!(matches!(parse_ctr_data(root), Err(Error::Format(FormatError::DuplicateKey))));
+        assert!(matches!(
+            parse_ctr_data(root, &LoadOptions::default()),
+            Err(Error::Format(FormatError::DuplicateKey))
+        ));
     }
 
     #[test]

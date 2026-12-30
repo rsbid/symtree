@@ -11,7 +11,7 @@
 
 use crate::ctr::{CtrBaseKey, CtrFeature, CtrTable, CtrType, FloatSplit, OneHotSplit, Projection};
 use crate::error::{Error, FormatError};
-use crate::limits::{MAX_CTR_TABLES, MAX_FEATURES};
+use crate::limits::LoadOptions;
 use crate::model::{FeatureMap, Split, TreeLayout};
 use crate::text::{Guid, TextModel};
 use crate::types::{Border, FeatureIndex, FeatureKind, NanMode};
@@ -158,8 +158,9 @@ pub(crate) fn layout(
     features: &FeatureSpec,
     mut tables: Vec<(CtrBaseKey, CtrTable)>,
     mut text: Option<TextModel>,
+    options: &LoadOptions,
 ) -> Result<Layout, Error> {
-    if tables.len() > MAX_CTR_TABLES {
+    if tables.len() > options.max_ctr_tables() {
         return Err(FormatError::LimitExceeded.into());
     }
     tables.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
@@ -179,7 +180,7 @@ pub(crate) fn layout(
     if text.is_none() && !features.estimated.is_empty() {
         return Err(FormatError::MissingField.into());
     }
-    let (float_flats, cat_flats, text_flats) = validate_indices(features)?;
+    let (float_flats, cat_flats, text_flats) = validate_indices(features, options.max_features())?;
     let map = build_map(features, &float_flats, &cat_flats, &text_flats)?;
     let (estimated, text) = match text.as_mut() {
         Some(model) => {
@@ -247,12 +248,15 @@ pub(crate) fn build_trees(
 /// Flat index of every float, categorical and text feature, in that order.
 type FlatIndices = (Vec<usize>, Vec<usize>, Vec<usize>);
 
-fn validate_indices(features: &FeatureSpec) -> Result<FlatIndices, FormatError> {
+fn validate_indices(
+    features: &FeatureSpec,
+    max_features: usize,
+) -> Result<FlatIndices, FormatError> {
     let float_flats = contiguous(features.floats.iter().map(|f| (f.index, f.flat)))?;
     let cat_flats = contiguous(features.cats.iter().map(|c| (c.index, c.flat)))?;
     let text_flats = contiguous(features.texts.iter().map(|t| (t.index, t.flat)))?;
     let total = float_flats.len().saturating_add(cat_flats.len()).saturating_add(text_flats.len());
-    if total > MAX_FEATURES {
+    if total > max_features {
         return Err(FormatError::LimitExceeded);
     }
     let mut seen = vec![false; total];
@@ -450,13 +454,22 @@ mod tests {
 
     use super::{
         CatSpec, CtrSpec, EstimatedSpec, FeatureSpec, FloatSpec, Layout, OneHotSpec, RawForest,
-        RawProjection, RawTree, TextSpec, build_trees, layout,
+        RawProjection, RawTree, TextSpec, build_trees,
     };
     use crate::ctr::{CtrBaseKey, CtrTable, CtrType, CtrValues};
-    use crate::error::{FormatError, UnsupportedError};
+    use crate::error::{Error, FormatError, UnsupportedError};
+    use crate::limits::LoadOptions;
     use crate::model::{FeatureMap, Split};
     use crate::text::Guid;
     use crate::types::{Border, FeatureKind, NanMode};
+
+    fn layout(
+        features: &FeatureSpec,
+        tables: Vec<(CtrBaseKey, CtrTable)>,
+        text: Option<crate::text::TextModel>,
+    ) -> Result<Layout, Error> {
+        super::layout(features, tables, text, &LoadOptions::default())
+    }
 
     fn border(value: f64) -> Border {
         Border::new(value).expect("border is finite")
@@ -492,7 +505,7 @@ mod tests {
         spec.cats[0].flat = 0;
         assert!(matches!(
             layout(&spec, Vec::new(), None),
-            Err(crate::Error::Format(FormatError::DuplicateKey))
+            Err(Error::Format(FormatError::DuplicateKey))
         ));
     }
 
@@ -502,7 +515,7 @@ mod tests {
         spec.cats[0].flat = 2;
         assert!(matches!(
             layout(&spec, Vec::new(), None),
-            Err(crate::Error::Format(FormatError::MissingField))
+            Err(Error::Format(FormatError::MissingField))
         ));
     }
 
@@ -526,7 +539,7 @@ mod tests {
         });
         assert!(matches!(
             layout(&spec, Vec::new(), None),
-            Err(crate::Error::Format(FormatError::MissingField))
+            Err(Error::Format(FormatError::MissingField))
         ));
     }
 
@@ -589,7 +602,7 @@ mod tests {
             CtrTable::new(Vec::new(), CtrValues::History { counts: vec![1, 2], classes: 2 }, 0)
                 .expect("table is valid");
         let result = layout(&spec, vec![(key, table)], None);
-        assert!(matches!(result, Err(crate::Error::Format(FormatError::TreeShape))));
+        assert!(matches!(result, Err(Error::Format(FormatError::TreeShape))));
     }
 
     #[test]
@@ -611,7 +624,7 @@ mod tests {
             borders: Vec::new(),
         });
         let result = layout(&spec, Vec::new(), None);
-        assert!(matches!(result, Err(crate::Error::Format(FormatError::NonFiniteValue))));
+        assert!(matches!(result, Err(Error::Format(FormatError::NonFiniteValue))));
     }
 
     #[test]
@@ -625,7 +638,7 @@ mod tests {
         let raw = RawForest { trees: vec![RawTree { splits: vec![9] }], leaves: vec![1.0, 2.0] };
         assert!(matches!(
             build_trees(raw, &layout.bins, 1),
-            Err(crate::Error::Format(FormatError::TreeShape))
+            Err(Error::Format(FormatError::TreeShape))
         ));
     }
 
@@ -662,7 +675,7 @@ mod tests {
         });
         assert!(matches!(
             layout(&spec, Vec::new(), None),
-            Err(crate::Error::Format(FormatError::MissingField))
+            Err(Error::Format(FormatError::MissingField))
         ));
     }
 }

@@ -44,17 +44,17 @@ Options:
 | `--case NAME` | run only this case; repeatable |
 | `--format table\|tsv` | human table (default) or the comparison format |
 
-Float, categorical and text cases are benchmarked. A one-value float model is
-scored through `Model::predict(&[f64])`; a model with categorical or text
-features goes through `Model::predict_features(&Features)`, with the category
-hash and text values prepared before the timed region. A multiclass model uses
-`Model::predict_vector` or `Model::predict_vector_features`, and every class is
-summed into the checksum.
+Float, categorical and text cases are benchmarked. Every case scores through
+one reusable `Model::scorer()` handle: a one-value float model uses
+`Scorer::predict`, a mixed or text model uses `Scorer::predict_features`, and a
+multiclass model uses the vector counterpart, summing every class into the
+checksum. Category hashes and text values are prepared before the timed region.
 
-The per-row mode uses the single-call methods. The batch mode uses the reusable
-`Model::batch()` scorer and its caller-buffer methods. The split plan is built
-before timing, and every call writes into the same caller-owned vector. The
-allocation columns measure one single-row call and one batch after timing.
+The per-row mode reuses the `Scorer` scratch across the batch. The batch mode
+uses the reusable `Model::batch()` scorer and its caller-buffer methods. The
+split plan is built before timing, and every call writes into the same
+caller-owned vector. The allocation columns measure one single-row call and
+one batch after timing and after the warmup has grown the scratch.
 
 An empty line in `rows.tsv` is a row whose only field is an empty string, not a
 line to skip: `text-only-bow` contains one, and dropping it in only one harness
@@ -63,8 +63,8 @@ silently changes the row cycle and the checksum.
 ## What is measured
 
 - **model load**: `Model::from_path` in milliseconds, separate from prediction;
-- **per-row**: a loop of `Model::predict` / `Model::predict_features` over the
-  whole batch, or the vector equivalent for a multiclass model;
+- **per-row**: a loop of `Scorer::predict` / `Scorer::predict_features` over
+  the whole batch, or the vector equivalent for a multiclass model;
 - **batch**: one `Batch::predict_many` / `Batch::predict_many_features` call, or
   the vector equivalent, over the whole batch;
 - **allocation**: allocation events and requested bytes for one single-row call
@@ -203,15 +203,15 @@ pair of files:
   toolchain versions, participants and the checksum check used to confirm that
   every implementation scored the same rows.
 
-The run behind the current README is `2026-12-30-i5-7600-2p5ghz.*`: one pinned
+The run behind the current README is `2026-12-30-i5-7600-2p5ghz-3.*`: one pinned
 logical CPU, `performance` governor with a 2.5 GHz cap and turbo disabled, a 30-second
-warmup and 278 frequency samples, seven participants across 31 cases. It uses the uniform
+warmup and 309 frequency samples, seven participants across 32 cases. It uses the uniform
 checksum boundary, two-pass warmup and raw-repetition columns emitted by the harness.
 Older runs remain in `results/` under their original names.
 
-Results are artifacts, not gates: the gates check predictions against the
-golden corpus, while latency depends on the machine and is never a contract.
-Run every participant and validate the combined TSV with one command:
+Published results are reference measurements. The regression gate uses fresh
+baseline and candidate measurements on the same runner. Run every external
+participant and validate the combined reference TSV with one command:
 
 ```bash
 export CATBOOST_INCLUDE=/path/to/capi  # contains c_api.h
@@ -222,11 +222,66 @@ PIN_CPU=2 ./ci/bench/compare.sh
 
 `compare.sh` builds the Rust benchmark, the C++ adapter and the four FFI
 adapters (the FFI build also reads `LIBCLANG_PATH` and `CPATH` as described in
-`reference/ffi/README.md`), runs all 31 cases from `corpus/v1` and `corpus/v2` with the same
+`reference/ffi/README.md`), runs all 32 cases from `corpus/v1` and `corpus/v2` with the same
 `--rows`, `--reps` and `--warmup`, writes `comparison.tsv` under
 `CI_BENCH_OUT/run` (default `/tmp/symtree-bench-comparison/run`), and runs
 `ci/bench/validate.py` to check coverage, shapes, repetition statistics and
 every checksum against `expected.tsv`. The `.toml` next to a committed TSV
 records the pinned CPU, governor and frequency samples. Compare absolute times
 across runs only under comparable frequency settings.
+
+## Performance regression gate
+
+The GitHub Actions `performance` job compares the tested tree with the PR base
+or the commit before the push (`HEAD^` on manual runs). It builds both with the
+same toolchain, pins inference to one logical CPU and runs four A/B pairs,
+reversing the order every pair. It covers all checked-in golden cases, including
+cases added after the baseline, at 20,000 rows and three generated production
+models at 32 and 2,048 rows. Each measurement uses five timed repetitions after
+two warmup passes per mode. Tiny batches below 32 rows are too short for a
+stable cross-process A/B gate and stay in the reference matrix instead.
+
+For single-row and batch latency separately, the hosted job fails on a median
+slowdown above 15% for any case or 5% for the suite median, when at least three
+of the four paired comparisons are slower. An increase in steady allocation
+count or bytes fails without a tolerance. A candidate checksum that differs
+from the baseline by more than a relative `1e-9` also fails. Raw TSVs and the build identifiers
+are uploaded as the `performance-ab` artifact. The hosted runner's relative
+results are for regression detection; use the dedicated benchmark host for
+numbers meant to be published.
+
+`bash ci/local-gates.sh` runs the performance gate by default. It compares
+local edits against `HEAD` (or `HEAD^` with a clean checkout) and saves the TSVs
+under `target/performance.*`. Set `PERF_BASE=<rev>` to choose another baseline.
+The checked-in cases always run. The same three production controls as in CI
+run when they already exist in `target/production-corpus`:
+
+```bash
+python3 ci/bench/production/gen.py \
+    --case prod-float-d10-1000 --case prod-float-d8-2000 --case prod-mixed-d8-1000
+bash ci/local-gates.sh
+```
+
+Set `PERF_CORPUS=<dir>` to benchmark every case in another generated corpus.
+On a dedicated host, set `PIN_CPU` and use `PERF_CASE_LIMIT=3 PERF_SUITE_LIMIT=3`
+for a tighter gate. `PERF_GATE=0` runs only the correctness checks; GitHub
+Actions uses this setting for the `gates` job because `performance` runs separately.
+
+On a dedicated host with a fixed CPU frequency, use a tighter threshold and
+the full generated corpus:
+
+```bash
+base=v0.5.1                  # or the commit before the change
+work=$(mktemp -d)
+bash ci/bench/regression.sh build "$base" "$work/build"
+PIN_CPU=2 bash ci/bench/regression.sh measure "$work/build/baseline" \
+    "$work/build/candidate" target/production-corpus "$work/production" 32 2048
+python3 ci/bench/regression.py "$work/production" --case-limit 3 --suite-limit 3
+```
+
+`build`, `measure` and the Python check can run on separate machines. Copy the
+two binaries to the benchmark host and copy the measurement directory back
+for analysis. Use `$work/build/golden` as the corpus to check the checked-in
+cases (copy `baseline-corpus` alongside it if staging remotely), or add more
+batch sizes as arguments to `measure` when needed.
 

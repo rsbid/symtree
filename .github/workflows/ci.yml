@@ -31,8 +31,70 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Every gate in the order CI runs them
-        run: bash ci/local-gates.sh
+      - name: Correctness gates
+        run: PERF_GATE=0 bash ci/local-gates.sh
+
+  performance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Build the baseline and candidate
+        env:
+          BASE_REV: ${{ github.event.pull_request.base.sha || github.event.before || 'HEAD^' }}
+        run: |
+          base="$BASE_REV"
+          if [[ "$base" =~ ^0+$ ]]; then base=HEAD^; fi
+          bash ci/bench/regression.sh build "$base" "$RUNNER_TEMP/perf-build"
+          mkdir "$RUNNER_TEMP/performance"
+          cp "$RUNNER_TEMP/perf-build/revisions.txt" "$RUNNER_TEMP/performance/"
+
+      - name: Generate the large-model controls
+        run: |
+          python -m pip install catboost==1.2.10 numpy==2.5.5
+          python ci/bench/production/gen.py \
+            --output "$RUNNER_TEMP/perf-corpus" --threads 2 \
+            --case prod-float-d10-1000 --case prod-float-d8-2000 --case prod-mixed-d8-1000
+
+      - name: Measure alternating baseline and candidate pairs
+        run: |
+          build="$RUNNER_TEMP/perf-build"
+          output="$RUNNER_TEMP/performance"
+          PIN_CPU=$(python -c 'import os; print(min(os.sched_getaffinity(0)))')
+          export PIN_CPU
+          bash ci/bench/regression.sh measure "$build/baseline" "$build/candidate" \
+            "$build/golden" "$output/golden" 20000
+          bash ci/bench/regression.sh measure "$build/baseline" "$build/candidate" \
+            "$RUNNER_TEMP/perf-corpus" "$output/production" 32 2048
+
+      - name: Check latency and allocation regressions
+        shell: bash
+        run: |
+          status=0
+          for suite in golden production; do
+            printf '### Performance: %s\n\n```\n' "$suite" >> "$GITHUB_STEP_SUMMARY"
+            python ci/bench/regression.py "$RUNNER_TEMP/performance/$suite" \
+              2>&1 | tee -a "$GITHUB_STEP_SUMMARY" || status=1
+            printf '```\n\n' >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$status"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: performance-ab
+          path: ${{ runner.temp }}/performance/
+          if-no-files-found: warn
 
   coverage:
     # Informational only: the number is not a contract and never blocks a pull request.

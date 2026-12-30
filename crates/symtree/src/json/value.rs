@@ -6,7 +6,7 @@
 //! because the whole model file is already in memory.
 
 use crate::error::FormatError;
-use crate::limits::{MAX_JSON_BYTES, MAX_JSON_DEPTH, MAX_JSON_NODES};
+use crate::limits::LoadOptions;
 
 /// A parsed JSON value.
 #[derive(Debug, Clone, PartialEq)]
@@ -112,18 +112,31 @@ pub(crate) fn optional_field<'object>(
     object.iter().find(|(key, _)| key == name).map(|(_, value)| value)
 }
 
-/// Parse one JSON value. Trailing non-whitespace bytes are an error.
+/// Parse one JSON value with the default [`LoadOptions`].
+/// Trailing non-whitespace bytes are an error.
+#[cfg(test)]
 pub(crate) fn parse(text: &str) -> Result<Value, FormatError> {
-    parse_within(text, MAX_JSON_BYTES, MAX_JSON_NODES)
+    parse_with_options(text, &LoadOptions::default())
 }
 
-/// Parse with explicit limits so the byte and node budgets are testable without a
+/// Parse one JSON value with explicit byte, node and depth budgets.
+/// Trailing non-whitespace bytes are an error.
+pub(crate) fn parse_with_options(text: &str, options: &LoadOptions) -> Result<Value, FormatError> {
+    parse_within(text, options.max_json_bytes(), options.max_json_nodes(), options.max_json_depth())
+}
+
+/// Parse with explicit limits so the byte, node and depth budgets are testable without a
 /// quarter-gigabyte fixture.
-fn parse_within(text: &str, max_bytes: usize, max_nodes: usize) -> Result<Value, FormatError> {
+fn parse_within(
+    text: &str,
+    max_bytes: usize,
+    max_nodes: usize,
+    max_depth: usize,
+) -> Result<Value, FormatError> {
     if text.len() > max_bytes {
         return Err(FormatError::LimitExceeded);
     }
-    let mut parser = Parser { bytes: text.as_bytes(), position: 0, nodes: 0, max_nodes };
+    let mut parser = Parser { bytes: text.as_bytes(), position: 0, nodes: 0, max_nodes, max_depth };
     parser.skip_whitespace();
     let value = parser.parse_value(0)?;
     parser.skip_whitespace();
@@ -135,6 +148,7 @@ struct Parser<'input> {
     position: usize,
     nodes: usize,
     max_nodes: usize,
+    max_depth: usize,
 }
 
 impl Parser<'_> {
@@ -168,7 +182,7 @@ impl Parser<'_> {
     }
 
     fn parse_value(&mut self, depth: usize) -> Result<Value, FormatError> {
-        if depth > MAX_JSON_DEPTH {
+        if depth > self.max_depth {
             return Err(FormatError::LimitExceeded);
         }
         self.nodes = self.nodes.checked_add(1).ok_or(FormatError::LimitExceeded)?;
@@ -380,6 +394,7 @@ mod tests {
 
     use super::{Value, optional_field, parse, parse_within, required_field};
     use crate::error::FormatError;
+    use crate::limits::MAX_JSON_DEPTH;
 
     fn object(value: &Value) -> &[(String, Value)] {
         value.as_object().expect("value is an object")
@@ -445,15 +460,27 @@ mod tests {
 
     #[test]
     fn enforces_the_byte_limit_before_parsing() {
-        assert!(matches!(parse_within("{}", 1, 10), Err(FormatError::LimitExceeded)));
-        assert!(matches!(parse_within("{}", 2, 10), Ok(Value::Object(_))));
+        assert!(matches!(
+            parse_within("{}", 1, 10, MAX_JSON_DEPTH),
+            Err(FormatError::LimitExceeded)
+        ));
+        assert!(matches!(parse_within("{}", 2, 10, MAX_JSON_DEPTH), Ok(Value::Object(_))));
     }
 
     #[test]
     fn enforces_the_node_budget_before_allocating_a_dense_array() {
         // `[1,2,3]` is four values: the array and three numbers.
-        assert!(matches!(parse_within("[1,2,3]", 64, 3), Err(FormatError::LimitExceeded)));
-        assert!(matches!(parse_within("[1,2,3]", 64, 4), Ok(Value::Array(_))));
+        assert!(matches!(
+            parse_within("[1,2,3]", 64, 3, MAX_JSON_DEPTH),
+            Err(FormatError::LimitExceeded)
+        ));
+        assert!(matches!(parse_within("[1,2,3]", 64, 4, MAX_JSON_DEPTH), Ok(Value::Array(_))));
+    }
+
+    #[test]
+    fn enforces_a_configured_depth_limit() {
+        assert!(matches!(parse_within("[[[]]]", 64, 10, 1), Err(FormatError::LimitExceeded)));
+        assert!(matches!(parse_within("[[[]]]", 64, 10, 2), Ok(Value::Array(_))));
     }
 
     #[test]

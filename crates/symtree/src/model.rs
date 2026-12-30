@@ -3,6 +3,7 @@
 //! A model is compiled once at load. Prediction only reads these arrays; it
 //! does not parse, allocate or consult any map.
 
+use std::io::Read;
 use std::path::Path;
 
 use crate::batch::QuantizedRow;
@@ -12,7 +13,7 @@ use crate::error::{Error, FormatError, UnsupportedError};
 use crate::feature_kernel::FeatureKernel;
 use crate::float_kernel::FloatKernel;
 use crate::json;
-use crate::limits::{MAX_APPROX_DIMENSION, MAX_DEPTH, MAX_FILE_BYTES};
+use crate::limits::{LoadOptions, MAX_APPROX_DIMENSION, MAX_DEPTH};
 use crate::loss::Loss;
 use crate::text::TextModel;
 use crate::types::{Border, FeatureIndex, FeatureKind, NanMode};
@@ -39,59 +40,111 @@ pub struct Model {
 }
 
 impl Model {
-    /// Load a model from a file.
+    /// Load a model from a file with the default [`LoadOptions`].
     ///
     /// The format is detected from the bytes: the CatBoost `.cbm` container
-    /// and the JSON export are both supported.
+    /// and the JSON export are both supported. The same checks run as in
+    /// [`Model::from_path_with_options`] and [`Model::from_bytes`].
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`] when the file cannot be read, [`FormatError::LimitExceeded`]
-    /// when the file exceeds the documented size limit, and any load error documented on
-    /// [`Model::from_bytes`].
+    /// Returns [`Error::Io`] when the file cannot be read and any load error
+    /// documented on [`Model::from_bytes`].
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self, Error> {
-        let path = path.as_ref();
-        let length = usize::try_from(std::fs::metadata(path)?.len())
-            .map_err(|_error| FormatError::LimitExceeded)?;
-        if length > MAX_FILE_BYTES {
-            return Err(FormatError::LimitExceeded.into());
-        }
-        let bytes = std::fs::read(path)?;
-        Self::from_bytes(&bytes)
+        Self::from_path_with_options(path, &LoadOptions::default())
     }
 
-    /// Load a model from its bytes.
+    /// Load a model from a file with explicit protective limits.
+    ///
+    /// The whole-file cap, the container core limit and every reader count are
+    /// the same ones [`Model::from_bytes_with_options`] applies. The path form
+    /// reads at most the whole-file cap plus one byte, so an oversized file is
+    /// rejected before it is buffered; `with_max_file_bytes(None)` removes the
+    /// cap explicitly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] when the file cannot be read, and any load error
+    /// documented on [`Model::from_bytes_with_options`].
+    pub fn from_path_with_options(
+        path: impl AsRef<Path>,
+        options: &LoadOptions,
+    ) -> Result<Self, Error> {
+        let bytes = read_bounded(path.as_ref(), options.max_file_bytes())?;
+        Self::from_bytes_with_options(&bytes, options)
+    }
+
+    /// Load a model from its bytes with the default [`LoadOptions`].
     ///
     /// A `CBM1` container is read from its `FlatBuffers` core; any other input
-    /// is parsed as the CatBoost JSON export.
+    /// is parsed as the CatBoost JSON export. The default whole-file cap is
+    /// the `FlatBuffers` maximum (2 147 483 647 bytes); a `.cbm` core is
+    /// limited only by the `FlatBuffers` format bound and every reader count is
+    /// validated before allocation. Pass `with_max_file_bytes(None)` to
+    /// remove the whole-file cap explicitly.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Format`] for an unknown signature, invalid UTF-8, a
-    /// truncated or trailing input or a malformed model, and
+    /// truncated or trailing input, a limit exceeded or a malformed model, and
     /// [`Error::Unsupported`] when the model is well formed but uses a feature
     /// type, tree structure, container version, class layout or loss this API does not support.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        Self::from_bytes_with_options(bytes, &LoadOptions::default())
+    }
+
+    /// Load a model from its bytes with explicit protective limits.
+    ///
+    /// The format is detected from the bytes exactly as in [`Model::from_bytes`].
+    /// The optional whole-file cap is checked here too, so path and byte loads
+    /// accept and reject the same input under the same options.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Format`] for an unknown signature, invalid UTF-8, a
+    /// truncated or trailing input, a limit exceeded or a malformed model, and
+    /// [`Error::Unsupported`] when the model is well formed but uses a feature
+    /// type, tree structure, container version, class layout or loss this API does not support.
+    pub fn from_bytes_with_options(bytes: &[u8], options: &LoadOptions) -> Result<Self, Error> {
+        if options.max_file_bytes().is_some_and(|limit| bytes.len() > limit) {
+            return Err(FormatError::LimitExceeded.into());
+        }
         if bytes.starts_with(b"CBM1") {
-            return cbm::read(bytes);
+            return cbm::read(bytes, options);
         }
         let text = std::str::from_utf8(bytes).map_err(|_utf8_error| FormatError::Json)?;
         let trimmed = text.trim_start_matches(char::is_whitespace);
         if !trimmed.starts_with('{') {
             return Err(FormatError::UnknownSignature.into());
         }
-        Self::from_json(text)
+        json::read(text, options)
     }
 
-    /// Load a model from CatBoost JSON text.
+    /// Load a model from CatBoost JSON text with the default [`LoadOptions`].
     ///
     /// # Errors
     ///
     /// Returns [`Error::Format`] when the JSON is malformed, a required key is
-    /// absent, a tree is inconsistent or a model value is non-finite, and
-    /// [`Error::Unsupported`] for an unsupported feature type, CTR type, class layout or loss.
+    /// absent, a tree is inconsistent, a limit is exceeded or a model value is
+    /// non-finite, and [`Error::Unsupported`] for an unsupported feature type,
+    /// CTR type, class layout or loss.
     pub fn from_json(text: &str) -> Result<Self, Error> {
-        json::read(text)
+        Self::from_json_with_options(text, &LoadOptions::default())
+    }
+
+    /// Load a model from CatBoost JSON text with explicit protective limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Format`] when the JSON is malformed, a required key is
+    /// absent, a tree is inconsistent, a limit is exceeded or a model value is
+    /// non-finite, and [`Error::Unsupported`] for an unsupported feature type,
+    /// CTR type, class layout or loss.
+    pub fn from_json_with_options(text: &str, options: &LoadOptions) -> Result<Self, Error> {
+        if options.max_file_bytes().is_some_and(|limit| text.len() > limit) {
+            return Err(FormatError::LimitExceeded.into());
+        }
+        json::read(text, options)
     }
 
     /// The loss recorded in the model.
@@ -228,6 +281,7 @@ impl Model {
         } else {
             None
         };
+        let build_quantized_row = float_kernel.is_none() && feature_kernel.is_none();
         let mut model = Self {
             trees: parts.trees,
             leaf_values: parts.leaf_values,
@@ -246,8 +300,11 @@ impl Model {
             float_kernel,
             quantized_row: None,
         };
-        if model.float_kernel.is_none() && model.feature_kernel.is_none() {
+        if build_quantized_row {
             model.quantized_row = QuantizedRow::new(&model).map(Box::new);
+        }
+        if model.quantized_row.is_some() {
+            model.ctr_kernel = None;
         }
         Ok(model)
     }
@@ -285,6 +342,33 @@ impl Model {
     #[must_use]
     pub(crate) fn leaf_bytes(&self) -> usize {
         self.leaf_values.len().saturating_mul(size_of::<f64>())
+    }
+}
+
+/// Read a file without buffering more than the configured whole-file cap.
+///
+/// One extra byte is requested when the limit is reached so an oversized file
+/// is rejected without reading it to the end.
+fn read_bounded(path: &Path, limit: Option<usize>) -> Result<Vec<u8>, Error> {
+    const CHUNK: usize = 64 * 1024;
+    let mut file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    let mut chunk = vec![0_u8; CHUNK];
+    loop {
+        let wanted =
+            limit.map_or(CHUNK, |max| max.saturating_sub(bytes.len()).saturating_add(1).min(CHUNK));
+        let portion = chunk.get_mut(..wanted).ok_or(FormatError::LimitExceeded)?;
+        let count = file.read(portion)?;
+        if count == 0 {
+            return Ok(bytes);
+        }
+        let next = bytes.len().checked_add(count).ok_or(FormatError::LimitExceeded)?;
+        if limit.is_some_and(|max| next > max) {
+            return Err(FormatError::LimitExceeded.into());
+        }
+        let part = chunk.get(..count).ok_or(FormatError::LimitExceeded)?;
+        bytes.try_reserve(count).map_err(|_error| FormatError::LimitExceeded)?;
+        bytes.extend_from_slice(part);
     }
 }
 
@@ -772,6 +856,7 @@ mod tests {
 
     use super::{FeatureMap, Model, ModelParts, ObliviousTree, ScaleAndBias, Split};
     use crate::error::{Error, FormatError};
+    use crate::limits::LoadOptions;
     use crate::loss::Loss;
     use crate::types::{Border, FeatureIndex, FeatureKind, NanMode};
 
@@ -898,6 +983,186 @@ mod tests {
     fn from_path_reports_a_missing_file() {
         let path = format!("{FIXTURE_DIR}/does-not-exist.cbm");
         assert!(matches!(Model::from_path(path), Err(Error::Io(_))));
+    }
+
+    #[test]
+    fn path_and_bytes_apply_the_same_file_and_tree_limits() {
+        let path = format!("{FIXTURE_DIR}/model.cbm");
+        let bytes = fixture("model.cbm");
+        let exact = LoadOptions::default().with_max_file_bytes(Some(bytes.len()));
+        assert!(Model::from_path_with_options(&path, &exact).is_ok(), "the exact cap is inclusive");
+        assert!(
+            Model::from_bytes_with_options(&bytes, &exact).is_ok(),
+            "bytes accept the exact cap too"
+        );
+        let below = LoadOptions::default().with_max_file_bytes(Some(bytes.len() - 1_usize));
+        assert!(
+            matches!(
+                Model::from_path_with_options(&path, &below),
+                Err(Error::Format(FormatError::LimitExceeded))
+            ),
+            "the path load rejects an oversized file before parsing"
+        );
+        assert!(
+            matches!(
+                Model::from_bytes_with_options(&bytes, &below),
+                Err(Error::Format(FormatError::LimitExceeded))
+            ),
+            "the byte load rejects the same file with the same error"
+        );
+        let too_few_trees = LoadOptions::default().with_max_trees(19_usize);
+        assert!(
+            matches!(
+                Model::from_path_with_options(&path, &too_few_trees),
+                Err(Error::Format(FormatError::LimitExceeded))
+            ),
+            "the path load applies the tree limit"
+        );
+        assert!(
+            matches!(
+                Model::from_bytes_with_options(&bytes, &too_few_trees),
+                Err(Error::Format(FormatError::LimitExceeded))
+            ),
+            "the byte load applies the same tree limit"
+        );
+        let inclusive = LoadOptions::default().with_max_trees(20_usize);
+        assert!(
+            Model::from_path_with_options(&path, &inclusive).is_ok(),
+            "the tree cap is inclusive"
+        );
+        assert!(Model::from_bytes_with_options(&bytes, &inclusive).is_ok(), "bytes accept the cap");
+        let uncapped = LoadOptions::default().with_max_file_bytes(None);
+        assert!(
+            Model::from_path_with_options(&path, &uncapped).is_ok(),
+            "an explicit None removes the whole-file cap"
+        );
+    }
+
+    #[test]
+    fn ctr_table_and_feature_limits_are_independent() {
+        let directory =
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../corpus/v1/cat-combo-ctr-depth10");
+        let cbm = std::fs::read(format!("{directory}/model.cbm")).expect("fixture is readable");
+        let json = std::fs::read(format!("{directory}/model.json")).expect("fixture is readable");
+        let text = std::str::from_utf8(&json).expect("fixture is UTF-8");
+        let tables = LoadOptions::default().with_max_ctr_tables(27_usize);
+        assert!(
+            Model::from_bytes_with_options(&cbm, &tables).is_ok(),
+            "27 tables and 63 CTR features fit the table budget"
+        );
+        assert!(
+            Model::from_json_with_options(text, &tables).is_ok(),
+            "JSON applies the table budget independently of the feature count"
+        );
+        let features = LoadOptions::default().with_max_ctr_features(62_usize);
+        assert!(
+            matches!(
+                Model::from_bytes_with_options(&cbm, &features),
+                Err(Error::Format(FormatError::LimitExceeded))
+            ),
+            "the CTR feature budget rejects 63 features"
+        );
+        assert!(
+            matches!(
+                Model::from_json_with_options(text, &features),
+                Err(Error::Format(FormatError::LimitExceeded))
+            ),
+            "JSON applies the CTR feature budget"
+        );
+    }
+
+    #[test]
+    fn a_file_cap_applies_to_json_text() {
+        let json = fixture("model.json");
+        let text = std::str::from_utf8(&json).expect("the fixture is UTF-8");
+        let exact = LoadOptions::default().with_max_file_bytes(Some(json.len()));
+        assert!(
+            Model::from_json_with_options(text, &exact).is_ok(),
+            "the exact cap is inclusive for JSON text"
+        );
+        let below = LoadOptions::default().with_max_file_bytes(Some(json.len() - 1_usize));
+        assert!(
+            matches!(
+                Model::from_json_with_options(text, &below),
+                Err(Error::Format(FormatError::LimitExceeded))
+            ),
+            "JSON text applies the same file cap as bytes"
+        );
+    }
+
+    #[test]
+    fn load_options_tighten_the_reader_budgets_for_both_formats() {
+        let cbm = fixture("model.cbm");
+        let json = fixture("model.json");
+        let text = std::str::from_utf8(&json).expect("the fixture is UTF-8");
+        let options = LoadOptions::default().with_max_borders(0_usize);
+        assert!(
+            matches!(
+                Model::from_bytes_with_options(&cbm, &options),
+                Err(Error::Format(FormatError::LimitExceeded))
+            ),
+            "CBM rejects a model with borders under a zero border budget"
+        );
+        assert!(
+            matches!(
+                Model::from_json_with_options(text, &options),
+                Err(Error::Format(FormatError::LimitExceeded))
+            ),
+            "JSON applies the same border budget"
+        );
+        let too_small = LoadOptions::default().with_max_core_bytes(8_usize);
+        assert!(
+            matches!(
+                Model::from_bytes_with_options(&cbm, &too_small),
+                Err(Error::Format(FormatError::LimitExceeded))
+            ),
+            "the CBM core byte limit is configurable"
+        );
+        let json_cap = LoadOptions::default().with_max_json_bytes(json.len() - 1_usize);
+        assert!(
+            matches!(
+                Model::from_bytes_with_options(&json, &json_cap),
+                Err(Error::Format(FormatError::LimitExceeded))
+            ),
+            "the JSON byte budget is configurable through from_bytes"
+        );
+        let depth = LoadOptions::default().with_max_depth(1_usize);
+        assert!(
+            matches!(
+                Model::from_bytes_with_options(&cbm, &depth),
+                Err(Error::Format(FormatError::LimitExceeded))
+            ),
+            "the tree depth limit is configurable"
+        );
+        assert!(
+            matches!(
+                Model::from_bytes_with_options(&json, &depth),
+                Err(Error::Format(FormatError::LimitExceeded))
+            ),
+            "JSON applies the same tree depth limit"
+        );
+    }
+
+    #[test]
+    fn a_zero_dimension_budget_rejects_a_scalar_bias_in_both_formats() {
+        let cbm = fixture("model.cbm");
+        let json = fixture("model.json");
+        let text = std::str::from_utf8(&json).expect("the fixture is UTF-8");
+        let dimension = LoadOptions::default().with_max_approx_dimension(0_usize);
+        assert!(
+            matches!(
+                Model::from_bytes_with_options(&cbm, &dimension),
+                Err(Error::Format(FormatError::LimitExceeded))
+            ),
+            "CBM rejects a scalar model under a zero dimension budget"
+        );
+        assert!(
+            matches!(
+                Model::from_json_with_options(text, &dimension),
+                Err(Error::Format(FormatError::LimitExceeded))
+            ),
+            "JSON rejects a scalar bias under the same dimension budget"
+        );
     }
 
     #[test]

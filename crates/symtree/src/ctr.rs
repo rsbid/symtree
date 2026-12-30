@@ -668,7 +668,8 @@ mod tests {
         use crate::model::{FeatureMap, Model, ModelParts, ObliviousTree, ScaleAndBias, Split};
         use crate::types::FeatureKind;
         let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../../corpus/v1/cat-ctr/model.cbm");
-        let model = Model::from_path(fixture).expect("corpus model loads");
+        let mut model = Model::from_path(fixture).expect("corpus model loads");
+        model.quantized_row = None;
         assert!(model.ctr_kernel.is_some(), "a small CTR model fits the stack scratch");
         let table = CtrTable::new(
             vec![(0_u64, 0_u32)],
@@ -703,6 +704,7 @@ mod tests {
         };
         let row = Features::new().cat("row");
         let mut small = build(12);
+        small.quantized_row = None;
         assert!(small.ctr_kernel.is_some(), "twelve used CTRs fit the stack scratch");
         let fast = small.predict_features(&row).expect("the row is valid");
         assert_eq!(fast.to_bits(), 24.0_f64.to_bits(), "twelve CTRs select the right leaves");
@@ -714,8 +716,12 @@ mod tests {
             fast.to_bits(),
             "the stack CTR kernel changed the prediction"
         );
-        let large = build(13);
+        let mut large = build(13);
         assert!(large.ctr_kernel.is_none(), "thirteen used CTRs exceed the stack scratch");
+        assert!(large.quantized_row.is_some(), "thirteen used CTRs fit the quantized row");
+        let quantized = large.predict_features(&row).expect("the quantized row is valid");
+        assert_eq!(quantized.to_bits(), 26.0_f64.to_bits(), "quantized selects every leaf");
+        large.quantized_row = None;
         let fallback = large.predict_features(&row).expect("the fallback row is valid");
         assert_eq!(fallback.to_bits(), 26.0_f64.to_bits(), "the fallback selects every leaf");
     }

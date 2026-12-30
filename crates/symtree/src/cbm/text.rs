@@ -7,13 +7,11 @@
 
 use super::flatbuffers::{Buffer, Table};
 use crate::error::{Error, FormatError, UnsupportedError};
-use crate::limits::{
-    MAX_CALCER_OUTPUTS, MAX_DICTIONARY_BUCKETS, MAX_TEXT_CALCERS, MAX_TEXT_FEATURES,
-};
+use crate::limits::LoadOptions;
 use crate::text::{
-    Bm25, Calcer, DelimiterMode, Dictionary, DictionaryPolicies, EmptyTokens, Guid, Lowercasing,
-    MAX_WORD_GRAM_ORDER, MultigramTables, NaiveBayes, NumberPolicy, TextModel, Tokenizer,
-    TokenizerOptions,
+    Bm25, Calcer, DelimiterMode, Dictionary, DictionaryPolicies, EmptyTokens, Guid, LetterPolicy,
+    Lowercasing, MAX_WORD_GRAM_ORDER, MultigramTables, NaiveBayes, NumberPolicy, TextModel,
+    Tokenizer, TokenizerOptions,
 };
 
 const PART_ID: &[u8; 16] = b"text_process_v2\0";
@@ -69,7 +67,7 @@ impl<'bytes> Cursor<'bytes> {
 }
 
 /// Read the whole text part and return the model plus the bytes consumed.
-pub(crate) fn read(bytes: &[u8]) -> Result<(TextModel, usize), Error> {
+pub(crate) fn read(bytes: &[u8], options: &LoadOptions) -> Result<(TextModel, usize), Error> {
     let mut cursor = Cursor::new(bytes);
     let identifier = cursor.take(16)?;
     if identifier != PART_ID {
@@ -83,11 +81,11 @@ pub(crate) fn read(bytes: &[u8]) -> Result<(TextModel, usize), Error> {
     let header = Buffer::new(cursor.take(header_length)?);
     let root = header.root()?;
 
-    let tokenizer_ids = read_guid_vector(header, root, 0, MAX_TEXT_FEATURES)?;
-    let dictionary_ids = read_guid_vector(header, root, 1, MAX_TEXT_FEATURES)?;
-    let calcer_ids = read_guid_vector(header, root, 2, MAX_TEXT_CALCERS)?;
-    let per_feature = read_adjacency(header, root, 3, MAX_TEXT_FEATURES)?;
-    let per_tokenized = read_adjacency(header, root, 4, MAX_TEXT_FEATURES)?;
+    let tokenizer_ids = read_guid_vector(header, root, 0, options.max_text_features())?;
+    let dictionary_ids = read_guid_vector(header, root, 1, options.max_text_features())?;
+    let calcer_ids = read_guid_vector(header, root, 2, options.max_text_calcers())?;
+    let per_feature = read_adjacency(header, root, 3, options.max_text_features())?;
+    let per_tokenized = read_adjacency(header, root, 4, options.max_text_features())?;
 
     let mut tokenizers: Vec<Option<Tokenizer>> = tokenizer_ids.iter().map(|_id| None).collect();
     let mut dictionaries: Vec<Option<Dictionary>> = dictionary_ids.iter().map(|_id| None).collect();
@@ -114,14 +112,14 @@ pub(crate) fn read(bytes: &[u8]) -> Result<(TextModel, usize), Error> {
                 store_component(&tokenizer_ids, &mut tokenizers, guid, tokenizer)?;
             }
             1 => {
-                let (component_guid, dictionary) = read_dictionary(&mut cursor)?;
+                let (component_guid, dictionary) = read_dictionary(&mut cursor, options)?;
                 if component_guid != guid {
                     return Err(FormatError::MissingField.into());
                 }
                 store_component(&dictionary_ids, &mut dictionaries, guid, dictionary)?;
             }
             2 => {
-                let (component_guid, calcer) = read_calcer(&mut cursor)?;
+                let (component_guid, calcer) = read_calcer(&mut cursor, options)?;
                 if component_guid != guid {
                     return Err(FormatError::MissingField.into());
                 }
@@ -135,8 +133,15 @@ pub(crate) fn read(bytes: &[u8]) -> Result<(TextModel, usize), Error> {
     let tokenizers = collect_components(tokenizers)?;
     let dictionaries = collect_components(dictionaries)?;
     let calcers = collect_components(calcers)?;
-    let model =
-        TextModel::new(tokenizers, dictionaries, calcers, calcer_ids, per_feature, &per_tokenized)?;
+    let model = TextModel::new(
+        tokenizers,
+        dictionaries,
+        calcers,
+        calcer_ids,
+        per_feature,
+        &per_tokenized,
+        options,
+    )?;
     Ok((model, cursor.position()))
 }
 
@@ -303,15 +308,19 @@ struct DictionaryOptions {
 }
 
 impl DictionaryOptions {
-    const fn policies(self) -> DictionaryPolicies {
+    const fn policies(self, max_buckets: usize) -> DictionaryPolicies {
         DictionaryPolicies {
             end_of_sentence: self.end_of_sentence,
             insert_end_of_sentence: self.end_of_sentence_policy.is_insert(),
+            max_buckets,
         }
     }
 }
 
-fn read_dictionary(cursor: &mut Cursor<'_>) -> Result<(Guid, Dictionary), Error> {
+fn read_dictionary(
+    cursor: &mut Cursor<'_>,
+    limits: &LoadOptions,
+) -> Result<(Guid, Dictionary), Error> {
     check_magic(cursor.take(16)?, DICTIONARY_MAGIC)?;
     let guid = Guid::from_bytes(cursor.take(16)?)?;
     check_magic(cursor.take(16)?, MMAP_MAGIC)?;
@@ -320,7 +329,8 @@ fn read_dictionary(cursor: &mut Cursor<'_>) -> Result<(Guid, Dictionary), Error>
     let meta =
         cursor.take(usize::try_from(meta_length).map_err(|_error| FormatError::LimitExceeded)?)?;
     let options = read_dictionary_options(meta)?;
-    let (first, first_seed, first_length) = read_bucket_table(cursor)?;
+    let max_buckets = limits.max_dictionary_buckets();
+    let (first, first_seed, first_length) = read_bucket_table(cursor, max_buckets)?;
     let mut expected = 16_u64
         .checked_add(meta_length)
         .and_then(|value| value.checked_add(16))
@@ -333,15 +343,18 @@ fn read_dictionary(cursor: &mut Cursor<'_>) -> Result<(Guid, Dictionary), Error>
                 first,
                 first_seed,
                 options.gram_order,
-                options.end_of_word_policy.is_insert(),
+                LetterPolicy {
+                    insert_end_of_word: options.end_of_word_policy.is_insert(),
+                    max_buckets,
+                },
             )?
         }
         TokenLevel::Word if options.gram_order == 1 => {
             validate_token_ids(&first, options.dictionary_size)?;
-            Dictionary::new_unigram(first, first_seed, options.policies())?
+            Dictionary::new_unigram(first, first_seed, options.policies(max_buckets))?
         }
         TokenLevel::Word => {
-            let (grams, gram_seed, gram_length) = read_bucket_table(cursor)?;
+            let (grams, gram_seed, gram_length) = read_bucket_table(cursor, max_buckets)?;
             expected = expected
                 .checked_add(16)
                 .and_then(|value| value.checked_add(gram_length))
@@ -351,7 +364,7 @@ fn read_dictionary(cursor: &mut Cursor<'_>) -> Result<(Guid, Dictionary), Error>
                 MultigramTables { tokens: first, token_seed: first_seed, grams, gram_seed },
                 options.gram_order,
                 options.skip_step,
-                options.policies(),
+                options.policies(max_buckets),
             )?
         }
     };
@@ -433,7 +446,7 @@ fn validate_dictionary_options(
 
 type BucketData = (Vec<(u64, u32)>, u64, u64);
 
-fn read_bucket_table(cursor: &mut Cursor<'_>) -> Result<BucketData, Error> {
+fn read_bucket_table(cursor: &mut Cursor<'_>, max_buckets: usize) -> Result<BucketData, Error> {
     let length = cursor.u64()?;
     let seed = cursor.u64()?;
     let bytes =
@@ -442,7 +455,7 @@ fn read_bucket_table(cursor: &mut Cursor<'_>) -> Result<BucketData, Error> {
         return Err(FormatError::Truncated.into());
     }
     let count = usize::try_from(length / 16).map_err(|_error| FormatError::LimitExceeded)?;
-    if count > MAX_DICTIONARY_BUCKETS {
+    if count > max_buckets {
         return Err(FormatError::LimitExceeded.into());
     }
     let mut buckets = Vec::with_capacity(count);
@@ -470,7 +483,7 @@ fn validate_token_ids(buckets: &[(u64, u32)], dictionary_size: usize) -> Result<
     Ok(())
 }
 
-fn read_calcer(cursor: &mut Cursor<'_>) -> Result<(Guid, Calcer), Error> {
+fn read_calcer(cursor: &mut Cursor<'_>, limits: &LoadOptions) -> Result<(Guid, Calcer), Error> {
     check_magic(cursor.take(16)?, CALCER_MAGIC)?;
     let calcer_type = cursor.u32()?;
     let length = usize::try_from(cursor.u64()?).map_err(|_error| FormatError::LimitExceeded)?;
@@ -479,7 +492,7 @@ fn read_calcer(cursor: &mut Cursor<'_>) -> Result<(Guid, Calcer), Error> {
     let root = buffer.root()?;
     let guid =
         Guid::from_bytes(buffer.struct_field(root, 0, 16)?.ok_or(FormatError::MissingField)?)?;
-    let active = read_indices(buffer, root, 1, MAX_CALCER_OUTPUTS)?
+    let active = read_indices(buffer, root, 1, limits.max_calcer_outputs())?
         .into_iter()
         .map(|token_id| u32::try_from(token_id).map_err(|_error| FormatError::UnexpectedType))
         .collect::<Result<Vec<u32>, FormatError>>()?;
@@ -502,7 +515,7 @@ fn read_calcer(cursor: &mut Cursor<'_>) -> Result<(Guid, Calcer), Error> {
             let num_seen_tokens = buffer.u64_field(parameters, 3)?.unwrap_or(0_u64);
             let class_docs = read_u32_values(buffer, parameters, 4, num_classes)?;
             let class_total_tokens = read_u64_values(buffer, parameters, 5, num_classes)?;
-            let frequencies = read_frequencies(cursor)?;
+            let frequencies = read_frequencies(cursor, limits)?;
             Calcer::NaiveBayes(NaiveBayes::new(
                 active,
                 num_classes,
@@ -521,7 +534,7 @@ fn read_calcer(cursor: &mut Cursor<'_>) -> Result<(Guid, Calcer), Error> {
             let truncate_border = f64::from(buffer.f32_field(parameters, 3)?.unwrap_or(0.001_f32));
             let total_tokens = buffer.u64_field(parameters, 4)?.unwrap_or(0_u64);
             let class_total_tokens = read_u64_values(buffer, parameters, 5, num_classes)?;
-            let frequencies = read_frequencies(cursor)?;
+            let frequencies = read_frequencies(cursor, limits)?;
             Calcer::Bm25(Bm25::new(
                 active,
                 num_classes,
@@ -588,10 +601,13 @@ fn read_u64_values(
     Ok(values)
 }
 
-fn read_frequencies(cursor: &mut Cursor<'_>) -> Result<Vec<Vec<(u32, u32)>>, Error> {
+fn read_frequencies(
+    cursor: &mut Cursor<'_>,
+    limits: &LoadOptions,
+) -> Result<Vec<Vec<(u32, u32)>>, Error> {
     let class_count = cursor.u32()?;
     let class_count = usize::try_from(class_count).map_err(|_error| FormatError::LimitExceeded)?;
-    if class_count == 0 || class_count > MAX_CALCER_OUTPUTS {
+    if class_count == 0 || class_count > limits.max_calcer_outputs() {
         return Err(FormatError::LimitExceeded.into());
     }
     let mut tables = Vec::with_capacity(class_count);
@@ -608,7 +624,7 @@ fn read_frequencies(cursor: &mut Cursor<'_>) -> Result<Vec<Vec<(u32, u32)>>, Err
         }
         total_buckets =
             total_buckets.checked_add(bucket_count).ok_or(FormatError::LimitExceeded)?;
-        if total_buckets > MAX_CALCER_OUTPUTS {
+        if total_buckets > limits.max_calcer_outputs() {
             return Err(FormatError::LimitExceeded.into());
         }
         let mut frequencies = Vec::with_capacity(bucket_count);
@@ -661,9 +677,14 @@ fn read_u64(bytes: &[u8]) -> Result<u64, FormatError> {
 mod tests {
     #![expect(clippy::expect_used, reason = "in tests a panic is a failed test")]
 
-    use super::{Cursor, PART_ID, TokenLevel, read, read_tokenizer, validate_dictionary_options};
+    use super::{Cursor, PART_ID, TokenLevel, read_tokenizer, validate_dictionary_options};
     use crate::error::{Error, FormatError, UnsupportedError};
+    use crate::limits::LoadOptions;
     use crate::text::{Guid, MAX_WORD_GRAM_ORDER};
+
+    fn read(bytes: &[u8]) -> Result<(crate::text::TextModel, usize), Error> {
+        super::read(bytes, &LoadOptions::default())
+    }
 
     /// One `TokenizerV1` component: magic, zero guid, options, no token types.
     #[derive(Clone, Copy)]

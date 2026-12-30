@@ -4,7 +4,7 @@
 //! exactly like CatBoost. It borrows the model and the row and allocates
 //! nothing.
 
-use crate::batch::BATCH_MIN_ROWS;
+use crate::batch::{BATCH_MIN_ROWS, QuantizedCall, QuantizedScratch};
 use crate::ctr::CtrScratch;
 use crate::error::{Error, FormatError, ShapeError};
 use crate::feature_kernel::{FeatureInputs, FeatureScratch};
@@ -14,6 +14,15 @@ use crate::model::{Model, Split, TreeLayout, VectorVerdict, Verdict};
 use crate::row::{FeatureRow, FloatRow, Row};
 use crate::text::TextOutputs;
 use crate::types::{FeatureKind, float_goes_right};
+
+/// Reusable single-row buffers, including the dynamic quantized-kernel scratch.
+#[derive(Debug, Default)]
+pub(crate) struct RowScratch {
+    quantized: Option<QuantizedScratch>,
+    text: Option<TextOutputs>,
+    ctr: Option<CtrScratch>,
+    feature: Option<FeatureScratch>,
+}
 
 impl Model {
     /// Score one float feature vector.
@@ -119,25 +128,16 @@ impl Model {
     /// model, and [`ShapeError::FeatureType`] when a value is not the kind the
     /// model expects at that position.
     pub fn predict_features(&self, features: &Features) -> Result<f64, Error> {
+        self.predict_features_with(features, &mut RowScratch::default())
+    }
+
+    pub(crate) fn predict_features_with(
+        &self,
+        features: &Features,
+        scratch: &mut RowScratch,
+    ) -> Result<f64, Error> {
         self.require_scalar()?;
-        let row = self.feature_row(features)?;
-        if let Some(raw) = self.fast_raw_features(&row)? {
-            return Ok(self.scale_and_bias().apply(raw));
-        }
-        if let Some(kernel) = &self.quantized_row {
-            let raw = kernel.sum(self, &row)?;
-            return Ok(self.scale_and_bias().apply(raw));
-        }
-        let mut text_scratch = None;
-        let estimated = self.text_outputs_slice(&row, &mut text_scratch)?;
-        let mut ctr_scratch = None;
-        let ctr = self.prepare_ctr(&row, &mut ctr_scratch)?;
-        let inputs = FeatureInputs { estimated, ctr };
-        if let Some(raw) = self.fast_raw_kernel(&row, inputs)? {
-            return Ok(self.scale_and_bias().apply(raw));
-        }
-        let context = SplitContext { row: &row, estimated, ctr };
-        let raw = self.sum_trees(&context)?;
+        let raw = self.raw_features_for(features, scratch)?;
         Ok(self.scale_and_bias().apply(raw))
     }
 
@@ -148,28 +148,18 @@ impl Model {
     ///
     /// The same shape errors as [`Model::predict_features`].
     pub fn verdict_features(&self, features: &Features) -> Result<Verdict, Error> {
+        self.verdict_features_with(features, &mut RowScratch::default())
+    }
+
+    pub(crate) fn verdict_features_with(
+        &self,
+        features: &Features,
+        scratch: &mut RowScratch,
+    ) -> Result<Verdict, Error> {
         self.require_scalar()?;
-        let row = self.feature_row(features)?;
-        if let Some(raw) = self.fast_raw_features(&row)? {
-            let approx = self.scale_and_bias().apply(raw);
-            return Ok(Verdict::new(approx, self.loss().probability(approx)));
-        }
-        if let Some(kernel) = &self.quantized_row {
-            let raw = kernel.sum(self, &row)?;
-            let approx = self.scale_and_bias().apply(raw);
-            return Ok(Verdict::new(approx, self.loss().probability(approx)));
-        }
-        let mut text_scratch = None;
-        let estimated = self.text_outputs_slice(&row, &mut text_scratch)?;
-        let mut ctr_scratch = None;
-        let ctr = self.prepare_ctr(&row, &mut ctr_scratch)?;
-        let inputs = FeatureInputs { estimated, ctr };
-        if let Some(raw) = self.fast_raw_kernel(&row, inputs)? {
-            let approx = self.scale_and_bias().apply(raw);
-            return Ok(Verdict::new(approx, self.loss().probability(approx)));
-        }
-        let context = SplitContext { row: &row, estimated, ctr };
-        self.verdict_for(&context)
+        let raw = self.raw_features_for(features, scratch)?;
+        let approx = self.scale_and_bias().apply(raw);
+        Ok(Verdict::new(approx, self.loss().probability(approx)))
     }
 
     /// Score many mixed rows with one output allocation.
@@ -187,19 +177,9 @@ impl Model {
             return Ok(scores);
         }
         let mut scores = Vec::with_capacity(rows.len());
-        let mut text_scratch = None;
-        let mut ctr_scratch = None;
+        let mut scratch = RowScratch::default();
         for values in rows {
-            let row = self.feature_row(values)?;
-            if let Some(kernel) = &self.quantized_row {
-                let raw = kernel.sum(self, &row)?;
-                scores.push(self.scale_and_bias().apply(raw));
-                continue;
-            }
-            let estimated = self.text_outputs_slice(&row, &mut text_scratch)?;
-            let ctr = self.prepare_ctr(&row, &mut ctr_scratch)?;
-            let context = SplitContext { row: &row, estimated, ctr };
-            let raw = self.sum_trees(&context)?;
+            let raw = self.raw_features_for(values, &mut scratch)?;
             scores.push(self.scale_and_bias().apply(raw));
         }
         Ok(scores)
@@ -261,28 +241,17 @@ impl Model {
     ///
     /// The same shape errors as [`Model::predict_features`].
     pub fn predict_vector_features(&self, features: &Features) -> Result<Vec<f64>, Error> {
+        self.predict_vector_features_with(features, &mut RowScratch::default())
+    }
+
+    pub(crate) fn predict_vector_features_with(
+        &self,
+        features: &Features,
+        scratch: &mut RowScratch,
+    ) -> Result<Vec<f64>, Error> {
         let row = self.feature_row(features)?;
         let mut raw = vec![0.0_f64; self.dimension()];
-        if self.fast_vector_features(&row, &mut raw)? {
-            self.scale_and_bias().apply_into(&mut raw)?;
-            return Ok(raw);
-        }
-        if let Some(kernel) = &self.quantized_row {
-            kernel.score(self, &row, &mut raw)?;
-            self.scale_and_bias().apply_into(&mut raw)?;
-            return Ok(raw);
-        }
-        let mut text_scratch = None;
-        let estimated = self.text_outputs_slice(&row, &mut text_scratch)?;
-        let mut ctr_scratch = None;
-        let ctr = self.prepare_ctr(&row, &mut ctr_scratch)?;
-        let inputs = FeatureInputs { estimated, ctr };
-        if self.fast_vector_kernel(&row, inputs, &mut raw)? {
-            self.scale_and_bias().apply_into(&mut raw)?;
-            return Ok(raw);
-        }
-        let context = SplitContext { row: &row, estimated, ctr };
-        self.sum_trees_vector(&context, &mut raw)?;
+        self.raw_vector_features(&row, &mut raw, scratch)?;
         self.scale_and_bias().apply_into(&mut raw)?;
         Ok(raw)
     }
@@ -295,7 +264,15 @@ impl Model {
     /// The same shape errors as [`Model::predict_features`], plus
     /// [`FormatError::NonFiniteValue`] when softmax has no defined result.
     pub fn verdict_vector_features(&self, features: &Features) -> Result<VectorVerdict, Error> {
-        let raw = self.predict_vector_features(features)?;
+        self.verdict_vector_features_with(features, &mut RowScratch::default())
+    }
+
+    pub(crate) fn verdict_vector_features_with(
+        &self,
+        features: &Features,
+        scratch: &mut RowScratch,
+    ) -> Result<VectorVerdict, Error> {
+        let raw = self.predict_vector_features_with(features, scratch)?;
         let probability = self.loss().vector_probability(&raw)?;
         Ok(VectorVerdict::new(raw, probability))
     }
@@ -334,8 +311,9 @@ impl Model {
             return Ok(flat.chunks(self.dimension()).map(<[f64]>::to_vec).collect());
         }
         let mut scores = Vec::with_capacity(rows.len());
+        let mut scratch = RowScratch::default();
         for values in rows {
-            scores.push(self.predict_vector_features(values)?);
+            scores.push(self.predict_vector_features_with(values, &mut scratch)?);
         }
         Ok(scores)
     }
@@ -414,32 +392,74 @@ impl Model {
         Ok(true)
     }
 
+    fn raw_features_for(
+        &self,
+        features: &Features,
+        scratch: &mut RowScratch,
+    ) -> Result<f64, Error> {
+        let row = self.feature_row(features)?;
+        self.raw_features(&row, scratch)
+    }
+
+    fn raw_features(&self, row: &impl Row, scratch: &mut RowScratch) -> Result<f64, Error> {
+        if let Some(raw) = self.fast_raw_features(row)? {
+            return Ok(raw);
+        }
+        if let Some(kernel) = &self.quantized_row {
+            let quantized = scratch.quantized.get_or_insert_with(QuantizedScratch::default);
+            return kernel.sum_with(self, row, quantized);
+        }
+        let estimated = self.text_outputs_slice(row, &mut scratch.text)?;
+        let ctr = self.prepare_ctr(row, &mut scratch.ctr)?;
+        let inputs = FeatureInputs { estimated, ctr };
+        if self.feature_kernel.is_some() {
+            let feature = scratch.feature.get_or_insert_with(FeatureScratch::default);
+            if let Some(raw) = self.fast_raw_kernel(row, inputs, feature)? {
+                return Ok(raw);
+            }
+        }
+        let context = SplitContext { row, estimated, ctr };
+        self.sum_trees(&context)
+    }
+
+    fn raw_vector_features(
+        &self,
+        row: &impl Row,
+        output: &mut [f64],
+        scratch: &mut RowScratch,
+    ) -> Result<(), Error> {
+        if self.fast_vector_features(row, output)? {
+            return Ok(());
+        }
+        if let Some(kernel) = &self.quantized_row {
+            let quantized = scratch.quantized.get_or_insert_with(QuantizedScratch::default);
+            let call = QuantizedCall::new(self, row, output, quantized);
+            return kernel.score_with(call);
+        }
+        let estimated = self.text_outputs_slice(row, &mut scratch.text)?;
+        let ctr = self.prepare_ctr(row, &mut scratch.ctr)?;
+        let inputs = FeatureInputs { estimated, ctr };
+        if let Some(kernel) = &self.feature_kernel {
+            let feature = scratch.feature.get_or_insert_with(FeatureScratch::default);
+            kernel.prepare(row, inputs, feature)?;
+            kernel.sum_vector(feature, self.leaves(), output)?;
+            return Ok(());
+        }
+        let context = SplitContext { row, estimated, ctr };
+        self.sum_trees_vector(&context, output)
+    }
+
     fn fast_raw_kernel(
         &self,
         row: &impl Row,
         inputs: FeatureInputs<'_>,
+        scratch: &mut FeatureScratch,
     ) -> Result<Option<f64>, Error> {
         let Some(kernel) = &self.feature_kernel else {
             return Ok(None);
         };
-        let mut scratch = FeatureScratch::default();
-        kernel.prepare(row, inputs, &mut scratch)?;
-        Ok(Some(kernel.sum(&scratch, self.leaves())?))
-    }
-
-    fn fast_vector_kernel(
-        &self,
-        row: &impl Row,
-        inputs: FeatureInputs<'_>,
-        output: &mut [f64],
-    ) -> Result<bool, Error> {
-        let Some(kernel) = &self.feature_kernel else {
-            return Ok(false);
-        };
-        let mut scratch = FeatureScratch::default();
-        kernel.prepare(row, inputs, &mut scratch)?;
-        kernel.sum_vector(&scratch, self.leaves(), output)?;
-        Ok(true)
+        kernel.prepare(row, inputs, scratch)?;
+        Ok(Some(kernel.sum(scratch, self.leaves())?))
     }
 
     /// Fill `output` with the tree sum of a float row, using the pre-binarized
@@ -942,8 +962,16 @@ mod tests {
     #[test]
     fn a_text_model_rejects_the_float_api() {
         let tree = ObliviousTree::new(vec![], vec![1.0]).expect("tree is valid");
-        let text = TextModel::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), &[])
-            .expect("empty text model is valid");
+        let text = TextModel::new(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            &[],
+            &crate::limits::LoadOptions::default(),
+        )
+        .expect("empty text model is valid");
         let model = Model::new(ModelParts {
             trees: vec![tree],
             features: FeatureMap::new(vec![(FeatureKind::Text, None)]),

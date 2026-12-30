@@ -501,19 +501,26 @@ mod tests {
             "text-bow",
         ] {
             let directory = PathBuf::from(FIXTURE_DIR).join(case);
-            let mut model =
-                Model::from_path(directory.join("model.cbm")).expect("corpus model loads");
+            let model = Model::from_path(directory.join("model.cbm")).expect("corpus model loads");
             assert!(model.feature_kernel.is_some(), "{case} should build the feature kernel");
+            let mut feature_model = model.clone();
+            feature_model.quantized_row = None;
             let rows = load_rows(&directory, &model);
             let fast = rows
                 .iter()
-                .map(|row| model.predict_features(row).expect("fast score").to_bits())
+                .map(|row| feature_model.predict_features(row).expect("fast score").to_bits())
                 .collect::<Vec<_>>();
-            model.feature_kernel = None;
-            model.ctr_kernel = None;
+            let quantized: Vec<_> = rows
+                .iter()
+                .map(|row| model.predict_features(row).expect("model score").to_bits())
+                .collect();
+            assert_eq!(fast, quantized, "{case} quantized and feature kernels diverged");
+            let mut generic = feature_model;
+            generic.feature_kernel = None;
+            generic.ctr_kernel = None;
             for (row, expected) in rows.iter().zip(fast) {
                 assert_eq!(
-                    model.predict_features(row).expect("generic score").to_bits(),
+                    generic.predict_features(row).expect("generic score").to_bits(),
                     expected,
                     "{case} diverged from the independent generic CTR path"
                 );
@@ -544,8 +551,10 @@ mod tests {
         })
         .expect("the model is valid");
         assert!(model.feature_kernel.is_some(), "a mixed vector model builds the kernel");
+        let mut feature_model = model;
+        feature_model.quantized_row = None;
         let row = Features::new().float(1.0).cat("a");
-        let fast = model.verdict_vector_features(&row).expect("the row is valid");
+        let fast = feature_model.verdict_vector_features(&row).expect("the row is valid");
         assert_eq!(fast.raw(), &[20.5, 21.5, 25.0], "leaf order and scale/bias are pinned");
         let probability = fast.probability().expect("one-vs-all has a probability");
         for (raw, value) in fast.raw().iter().zip(probability) {
@@ -555,8 +564,9 @@ mod tests {
                 "one-vs-all probability differs"
             );
         }
-        let mut generic = model;
+        let mut generic = feature_model;
         generic.feature_kernel = None;
+        generic.ctr_kernel = None;
         let expected = generic.verdict_vector_features(&row).expect("the generic row is valid");
         assert_eq!(
             fast.raw().iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
@@ -592,7 +602,8 @@ mod tests {
         for _ in 0..16 {
             row = row.cat("x");
         }
-        let at_limit = build(16);
+        let mut at_limit = build(16);
+        at_limit.quantized_row = None;
         assert!(at_limit.feature_kernel.is_some(), "sixteen categories fit the stack");
         assert_eq!(
             at_limit.predict_features(&row).expect("the row is valid").to_bits(),
@@ -603,7 +614,8 @@ mod tests {
         for _ in 0..17 {
             wide_row = wide_row.cat("x");
         }
-        let over = build(17);
+        let mut over = build(17);
+        over.quantized_row = None;
         assert!(over.feature_kernel.is_none(), "seventeen categories fall back");
         assert_eq!(
             over.predict_features(&wide_row).expect("the row is valid").to_bits(),
@@ -631,8 +643,9 @@ mod tests {
                 .expect("tree is valid"),
             );
         }
-        let model = mixed_model(trees, kinds);
+        let mut model = mixed_model(trees, kinds);
         assert!(model.feature_kernel.is_none());
+        model.quantized_row = None;
         let mut row = Features::new().cat("x");
         for _index in 1..=33_usize {
             row = row.float(1.0);
@@ -657,8 +670,9 @@ mod tests {
                 .expect("tree is valid"),
             );
         }
-        let model = mixed_model(trees, kinds);
+        let mut model = mixed_model(trees, kinds);
         assert!(model.feature_kernel.is_none());
+        model.quantized_row = None;
         let row = Features::new().float(1.0).cat("x");
         let score = model.predict_features(&row).expect("fallback scores");
         assert!(score.is_finite());

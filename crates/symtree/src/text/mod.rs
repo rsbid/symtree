@@ -14,10 +14,7 @@
 use std::borrow::Cow;
 
 use crate::error::{Error, FormatError, UnsupportedError};
-use crate::limits::{
-    MAX_CALCER_OUTPUTS, MAX_DICTIONARY_BUCKETS, MAX_TEXT_CALCERS, MAX_TEXT_FEATURES,
-    MAX_TOKEN_COUNT,
-};
+use crate::limits::{LoadOptions, MAX_TOKEN_COUNT};
 use crate::row::Row;
 use crate::types::{FeatureIndex, narrow_to_f32};
 
@@ -233,11 +230,11 @@ struct BucketTable {
 }
 
 impl BucketTable {
-    fn new(buckets: Vec<(u64, u32)>, seed: u64) -> Result<Self, Error> {
+    fn new(buckets: Vec<(u64, u32)>, seed: u64, max_buckets: usize) -> Result<Self, Error> {
         if buckets.is_empty() || !buckets.len().is_power_of_two() {
             return Err(FormatError::UnexpectedType.into());
         }
-        if buckets.len() > MAX_DICTIONARY_BUCKETS {
+        if buckets.len() > max_buckets {
             return Err(FormatError::LimitExceeded.into());
         }
         let buckets =
@@ -271,6 +268,14 @@ impl BucketTable {
 pub(crate) struct DictionaryPolicies {
     pub(crate) end_of_sentence: u32,
     pub(crate) insert_end_of_sentence: bool,
+    pub(crate) max_buckets: usize,
+}
+
+/// The options of one `Letter` dictionary.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LetterPolicy {
+    pub(crate) insert_end_of_word: bool,
+    pub(crate) max_buckets: usize,
 }
 
 /// The two hash tables of a `Word` dictionary with gram order `N >= 2`.
@@ -494,7 +499,7 @@ impl Dictionary {
     ) -> Result<Self, Error> {
         Ok(Self {
             kind: DictionaryKind::Unigram(Unigram {
-                table: BucketTable::new(buckets, seed)?,
+                table: BucketTable::new(buckets, seed, policies.max_buckets)?,
                 end_of_sentence: policies.end_of_sentence,
                 insert_end_of_sentence: policies.insert_end_of_sentence,
             }),
@@ -512,8 +517,8 @@ impl Dictionary {
         }
         Ok(Self {
             kind: DictionaryKind::Multigram(Multigram {
-                tokens: BucketTable::new(tables.tokens, tables.token_seed)?,
-                grams: BucketTable::new(tables.grams, tables.gram_seed)?,
+                tokens: BucketTable::new(tables.tokens, tables.token_seed, policies.max_buckets)?,
+                grams: BucketTable::new(tables.grams, tables.gram_seed, policies.max_buckets)?,
                 gram_order,
                 skip_step,
                 insert_end_of_sentence: policies.insert_end_of_sentence,
@@ -525,16 +530,16 @@ impl Dictionary {
         buckets: Vec<(u64, u32)>,
         seed: u64,
         gram_order: usize,
-        insert_end_of_word: bool,
+        policy: LetterPolicy,
     ) -> Result<Self, Error> {
         if gram_order == 0 {
             return Err(FormatError::UnexpectedType.into());
         }
         Ok(Self {
             kind: DictionaryKind::Letter(Letter {
-                table: BucketTable::new(buckets, seed)?,
+                table: BucketTable::new(buckets, seed, policy.max_buckets)?,
                 gram_order,
-                insert_end_of_word,
+                insert_end_of_word: policy.insert_end_of_word,
             }),
         })
     }
@@ -1053,15 +1058,17 @@ struct GraphBuilder<'calcers> {
     offsets: Vec<usize>,
     features: Vec<usize>,
     total_outputs: usize,
+    max_outputs: usize,
 }
 
 impl<'calcers> GraphBuilder<'calcers> {
-    fn new(calcers: &'calcers [Calcer]) -> Self {
+    fn new(calcers: &'calcers [Calcer], max_outputs: usize) -> Self {
         Self {
             calcers,
             offsets: vec![usize::MAX; calcers.len()],
             features: vec![usize::MAX; calcers.len()],
             total_outputs: 0,
+            max_outputs,
         }
     }
 
@@ -1072,7 +1079,7 @@ impl<'calcers> GraphBuilder<'calcers> {
             .total_outputs
             .checked_add(calcer.feature_count())
             .ok_or(FormatError::LimitExceeded)?;
-        if self.total_outputs > MAX_CALCER_OUTPUTS {
+        if self.total_outputs > self.max_outputs {
             return Err(FormatError::LimitExceeded.into());
         }
         let slot = self.offsets.get_mut(calcer_id).ok_or(FormatError::MissingField)?;
@@ -1124,14 +1131,17 @@ impl TextModel {
         calcer_guids: Vec<Guid>,
         per_feature_digitizers: Vec<Vec<usize>>,
         per_tokenized_feature_calcers: &[Vec<usize>],
+        options: &LoadOptions,
     ) -> Result<Self, Error> {
         if tokenizers.len() != dictionaries.len() || calcers.len() != calcer_guids.len() {
             return Err(FormatError::MissingField.into());
         }
-        if per_feature_digitizers.len() > MAX_TEXT_FEATURES || calcers.len() > MAX_TEXT_CALCERS {
+        if per_feature_digitizers.len() > options.max_text_features()
+            || calcers.len() > options.max_text_calcers()
+        {
             return Err(FormatError::LimitExceeded.into());
         }
-        let mut builder = GraphBuilder::new(&calcers);
+        let mut builder = GraphBuilder::new(&calcers, options.max_calcer_outputs());
         let mut features = Vec::with_capacity(per_feature_digitizers.len());
         let mut tokenized_index = 0_usize;
         for (feature_index, digitizer_ids) in per_feature_digitizers.into_iter().enumerate() {
@@ -1310,13 +1320,13 @@ mod tests {
 
     use super::{
         Bm25, Calcer, DelimiterMode, Dictionary, DictionaryPolicies, DictionaryScratch,
-        EmptyTokens, Guid, Lowercasing, MAX_WORD_GRAM_ORDER, MultigramTables, NaiveBayes,
-        NumberPolicy, TextBag, TextModel, TextOutputs, Tokenizer, TokenizerOptions, gram_hash,
-        murmur_hash64, simple_lowercase,
+        EmptyTokens, Guid, LetterPolicy, Lowercasing, MAX_WORD_GRAM_ORDER, MultigramTables,
+        NaiveBayes, NumberPolicy, TextBag, TextModel, TextOutputs, Tokenizer, TokenizerOptions,
+        gram_hash, murmur_hash64, simple_lowercase,
     };
     use crate::error::{Error, FormatError, UnsupportedError};
     use crate::features::Features;
-    use crate::limits::MAX_TOKEN_COUNT;
+    use crate::limits::{LoadOptions, MAX_TOKEN_COUNT};
     use crate::row::FeatureRow;
     use crate::types::narrow_to_f32;
 
@@ -1333,7 +1343,11 @@ mod tests {
     }
 
     fn policies(end_of_sentence: u32, insert_end_of_sentence: bool) -> DictionaryPolicies {
-        DictionaryPolicies { end_of_sentence, insert_end_of_sentence }
+        DictionaryPolicies {
+            end_of_sentence,
+            insert_end_of_sentence,
+            max_buckets: crate::limits::MAX_DICTIONARY_BUCKETS,
+        }
     }
 
     /// Insert one hashed entry with CatBoost's linear probing.
@@ -1389,8 +1403,13 @@ mod tests {
         gram_order: usize,
         insert_end_of_word: bool,
     ) -> Dictionary {
-        Dictionary::new_letter(word_table(entries, seed), seed, gram_order, insert_end_of_word)
-            .expect("letter dictionary is valid")
+        Dictionary::new_letter(
+            word_table(entries, seed),
+            seed,
+            gram_order,
+            LetterPolicy { insert_end_of_word, max_buckets: crate::limits::MAX_DICTIONARY_BUCKETS },
+        )
+        .expect("letter dictionary is valid")
     }
 
     fn ids(dictionary: &Dictionary, tokens: &[&str]) -> Vec<u32> {
@@ -1630,7 +1649,15 @@ mod tests {
     #[test]
     fn a_letter_dictionary_rejects_gram_order_zero() {
         assert!(matches!(
-            Dictionary::new_letter(vec![(u64::MAX, 0)], 0, 0, false),
+            Dictionary::new_letter(
+                vec![(u64::MAX, 0)],
+                0,
+                0,
+                LetterPolicy {
+                    insert_end_of_word: false,
+                    max_buckets: crate::limits::MAX_DICTIONARY_BUCKETS,
+                },
+            ),
             Err(Error::Format(FormatError::UnexpectedType))
         ));
     }
@@ -1730,6 +1757,7 @@ mod tests {
                 vec![guid],
                 vec![vec![0]],
                 &[vec![0]],
+                &LoadOptions::default(),
             )
             .expect("the text model is valid");
             model.attach_flats(&[0]).expect("the text feature is attached");
@@ -1771,8 +1799,16 @@ mod tests {
 
     #[test]
     fn an_empty_collection_has_no_outputs() {
-        let model = TextModel::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), &[])
-            .expect("empty model is valid");
+        let model = TextModel::new(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            &[],
+            &LoadOptions::default(),
+        )
+        .expect("empty model is valid");
         assert_eq!(model.total_outputs(), 0);
     }
 

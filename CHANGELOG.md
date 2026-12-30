@@ -7,6 +7,44 @@ All notable changes to this project are documented here. The format follows
 Predictions are part of the public contract: a change that moves the number produced for an
 existing model is a minor release before 1.0, with a `BREAKING CHANGE:` note.
 
+## [Unreleased]
+
+Large-model loading limits and wider quantized single-row scoring. Valid-model
+predictions are unchanged and the golden corpus was not regenerated.
+
+### Added
+
+- `LoadOptions` with builder methods for the protective loader limits, and
+  `Model::from_path_with_options`, `Model::from_bytes_with_options` and
+  `Model::from_json_with_options` to load with explicit limits. Existing
+  entry points use the documented defaults. CTR tables and CTR features have
+  separate limits through `with_max_ctr_tables` and `with_max_ctr_features`.
+- The whole-file `with_max_file_bytes` cap applies identically to path and byte
+  loads; its default is the FlatBuffers maximum and `None` removes it explicitly.
+- `Scorer` and `Model::scorer()` for reusable single-row scoring; the scratch grows
+  beyond the inline capacity and is reused across calls without changing predictions.
+  The benchmark harness measures single rows through this handle.
+- The `cat-combo-ctr-depth10` golden case pins a 50-tree depth-10 model with six
+  categorical features and four-feature CTR projections.
+
+### Changed
+
+- Mixed models without text whose stack feature kernel does not fit use the
+  quantized single-row kernel at any tree count, including more than 512 columns
+  and 128 CTR slots through a stack-to-heap scratch. Small models keep the stack
+  feature kernel, and the model no longer stores both kernels. Declared but unused
+  features do not disable the quantized row.
+- The `.cbm` `FlatBuffers` core limit is now the FlatBuffers maximum
+  (2 147 483 647 bytes) instead of a fixed 256 MiB cap.
+- The default whole-file cap is the FlatBuffers maximum instead of the old fixed
+  256 MiB limit. A path load reads at most the cap plus one byte, so an oversized
+  file is rejected before it is buffered.
+- `from_path` and `from_bytes` now run the same load checks and options; a file
+  accepted from memory is accepted from disk under the same options.
+- The CTR reader validates table and index counts against the tail and the
+  configured limits before reserving memory.
+- The performance gate includes checked-in cases added after the baseline.
+
 ## [0.5.1] - 2026-12-30
 
 Performance release for `symtree` and `symtree-cli`. Public APIs, accepted model formats,

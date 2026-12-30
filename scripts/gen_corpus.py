@@ -214,6 +214,8 @@ class Case:
     cat_positions: tuple[int, ...] = ()
     one_hot_max_size: int | None = None
     max_ctr_complexity: int | None = None
+    require_ctr_complexity: int = 0
+    cat_parity: bool = False
     simple_ctr: tuple[str, ...] = ()
     text_positions: tuple[int, ...] = ()
     text_processing: dict | None = None
@@ -412,6 +414,23 @@ CASES = (
         max_ctr_complexity=3,
         probe_limit=16,
         seed=17,
+    ),
+    Case(
+        "cat-combo-ctr-depth10",
+        "Logloss",
+        depth=10,
+        iterations=50,
+        features=0,
+        train_rows=6_000,
+        rows=48,
+        cat_cardinality=(4, 4, 4, 4, 4, 4),
+        cat_positions=(0, 1, 2, 3, 4, 5),
+        one_hot_max_size=2,
+        max_ctr_complexity=4,
+        require_ctr_complexity=4,
+        cat_parity=True,
+        probe_limit=16,
+        seed=43,
     ),
     Case(
         "cat-ctr-buckets",
@@ -766,6 +785,13 @@ def build_data(case: Case) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarr
         signal += (cat_codes == 0) * (0.8 * (index + 1))
     if len(codes) >= 2:
         signal += ((codes[0] == 0) & (codes[1] == 1)) * 1.5
+    if case.cat_parity:
+        # Parity over four categoricals has no lower-order signal, forcing
+        # CatBoost to use the four-feature CTR projections it distinguishes.
+        parity = np.zeros(total, dtype=np.int64)
+        for cat_codes in codes[:4]:
+            parity ^= (cat_codes < 2).astype(np.int64)
+        signal += np.where(parity == 1, 5.0, -5.0)
     lowercasing = bool(case.text_processing) and any(
         tokenizer.get("lowercasing") == "1"
         for tokenizer in case.text_processing.get("tokenizers", [])
@@ -1062,6 +1088,17 @@ def generate(case: Case, corpus: Path) -> None:
         model_json = case_dir / "model.json"
         model.save_model(str(model_json), format="json")
         document = json.loads(model_json.read_text(encoding="utf-8"))
+    if case.require_ctr_complexity:
+        complexities = [
+            len(ctr.get("elements", ()))
+            for ctr in document.get("features_info", {}).get("ctrs", ())
+        ]
+        actual = max(complexities, default=0)
+        if actual < case.require_ctr_complexity:
+            raise ValueError(
+                f"{case.name}: expected a {case.require_ctr_complexity}-feature CTR "
+                f"projection, found complexity {actual}"
+            )
 
     rows = build_rows(case, document, held_features, model.get_borders())
     matrix = np.asarray(rows, dtype=object)

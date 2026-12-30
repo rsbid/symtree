@@ -119,9 +119,9 @@ file, like the golden runs. The generated corpus itself stays out of Git.
 
 ## Current results
 
-[Raw TSV](results/2026-12-30-i5-7600-2p5ghz.tsv) · [Run metadata](results/2026-12-30-i5-7600-2p5ghz.toml)
+[Raw TSV](results/2026-12-30-i5-7600-2p5ghz-3.tsv) · [Run metadata](results/2026-12-30-i5-7600-2p5ghz-3.toml)
 
-The optimized 0.5.0 working tree was measured on the same 35 models and five
+The 0.5.1 working tree was measured on the same 35 models and five
 batch sizes as the baseline, on one logical i5-7600 CPU at 2.5 GHz with turbo
 disabled. All 400 measurements validated against `expected.tsv`.
 
