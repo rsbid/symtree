@@ -7,15 +7,27 @@ All notable changes to this project are documented here. The format follows
 Predictions are part of the public contract: a change that moves the number produced for an
 existing model is a minor release before 1.0, with a `BREAKING CHANGE:` note.
 
-## [Unreleased]
+## [0.5.1] - 2026-12-30
+
+Performance release for `symtree` and `symtree-cli`. Public APIs, accepted model formats,
+the golden corpus, dependencies and the Rust 1.85 minimum are unchanged. Raw predictions
+matched `v0.5.0` bit for bit on the golden corpus and all 35 production models.
 
 ### Performance
 
+- Add specialized single-row kernels for categorical and text features, and a compact
+  byte-binned batch kernel for float models.
 - Quantize more float and mixed models for allocation-free scalar scoring. Compiled split
   records use four bytes.
 - Batch scoring reuses the original leaf arrays and shares byte bins across float, CTR and
   one-hot splits. The compact float batch kernel specializes the leaf gather for two and three
   outputs.
+
+### Changed
+
+- The CBM and JSON readers keep one contiguous leaf array instead of copying each tree's
+  leaves during model assembly.
+- Publish refreshed benchmark tables, including the 35-model production comparison.
 
 ## [0.5.0] - 2026-12-29
 
