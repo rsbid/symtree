@@ -13,6 +13,8 @@ use crate::error::{Error, FormatError, UnsupportedError};
 use crate::feature_kernel::FeatureKernel;
 use crate::float_kernel::FloatKernel;
 use crate::json;
+#[cfg(test)]
+use crate::limits::MAX_ROW_TABLE_BYTES;
 use crate::limits::{LoadOptions, MAX_APPROX_DIMENSION, MAX_DEPTH};
 use crate::loss::Loss;
 use crate::text::TextModel;
@@ -231,6 +233,7 @@ impl Model {
             ctr_tables: parts.ctr_tables,
             estimated: parts.estimated,
             text: parts.text,
+            row_table_bytes: MAX_ROW_TABLE_BYTES,
         })
     }
 
@@ -301,7 +304,7 @@ impl Model {
             quantized_row: None,
         };
         if build_quantized_row {
-            model.quantized_row = QuantizedRow::new(&model).map(Box::new);
+            model.quantized_row = QuantizedRow::new(&model, parts.row_table_bytes).map(Box::new);
         }
         if model.quantized_row.is_some() {
             model.ctr_kernel = None;
@@ -384,6 +387,8 @@ pub(crate) struct ModelFlatParts {
     pub(crate) ctr_tables: Vec<CtrTable>,
     pub(crate) estimated: Vec<usize>,
     pub(crate) text: Option<TextModel>,
+    /// The load option of the same name.
+    pub(crate) row_table_bytes: usize,
 }
 
 /// The validated pieces a reader assembles into a [`Model`].

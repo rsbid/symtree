@@ -74,6 +74,9 @@ pub(crate) const MAX_CALCER_OUTPUTS: usize = 10_000_000;
 /// Maximum number of buckets in one text dictionary by default.
 pub(crate) const MAX_DICTIONARY_BUCKETS: usize = 10_000_000;
 
+/// Most memory the tables that speed up single-row scoring take in one model by default.
+pub(crate) const MAX_ROW_TABLE_BYTES: usize = 64 * 1024 * 1024;
+
 /// Maximum token count `f64` represents exactly; text calcers reject larger counts.
 pub(crate) const MAX_TOKEN_COUNT: u64 = 1_u64 << 53;
 
@@ -104,6 +107,7 @@ pub struct LoadOptions {
     text_calcers: usize,
     calcer_outputs: usize,
     dictionary_buckets: usize,
+    row_table_bytes: usize,
 }
 
 impl Default for LoadOptions {
@@ -135,6 +139,7 @@ impl LoadOptions {
             text_calcers: MAX_TEXT_CALCERS,
             calcer_outputs: MAX_CALCER_OUTPUTS,
             dictionary_buckets: MAX_DICTIONARY_BUCKETS,
+            row_table_bytes: MAX_ROW_TABLE_BYTES,
         }
     }
 
@@ -382,6 +387,26 @@ impl LoadOptions {
         self.dictionary_buckets = limit;
         self
     }
+
+    /// Byte budget for precomputed CTR codes and leaf-index bits, excluding metadata.
+    ///
+    /// A large model with categorical or text features keeps the work of a row
+    /// that does not depend on the row: it is done once, when the model loads.
+    #[must_use]
+    pub const fn max_row_table_bytes(&self) -> usize {
+        self.row_table_bytes
+    }
+
+    /// Set the byte budget for precomputed CTR codes and leaf-index bits, excluding metadata.
+    ///
+    /// Unlike the other limits this one never rejects a model: tables that do
+    /// not fit are not built, and the row is scored without them. Zero builds
+    /// none. Predictions do not depend on it.
+    #[must_use]
+    pub const fn with_max_row_table_bytes(mut self, limit: usize) -> Self {
+        self.row_table_bytes = limit;
+        self
+    }
 }
 
 #[cfg(test)]
@@ -390,8 +415,8 @@ mod tests {
         FLATBUFFERS_MAX_BUFFER_SIZE, LoadOptions, MAX_APPROX_DIMENSION, MAX_BORDERS,
         MAX_CALCER_OUTPUTS, MAX_CATEGORICAL_VALUES, MAX_CTR_BUCKETS, MAX_CTR_FEATURES,
         MAX_CTR_TABLES, MAX_DEPTH, MAX_DICTIONARY_BUCKETS, MAX_FEATURES, MAX_FILE_BYTES,
-        MAX_JSON_BYTES, MAX_JSON_DEPTH, MAX_JSON_NODES, MAX_TEXT_CALCERS, MAX_TEXT_FEATURES,
-        MAX_TOKEN_COUNT, MAX_TREES,
+        MAX_JSON_BYTES, MAX_JSON_DEPTH, MAX_JSON_NODES, MAX_ROW_TABLE_BYTES, MAX_TEXT_CALCERS,
+        MAX_TEXT_FEATURES, MAX_TOKEN_COUNT, MAX_TREES,
     };
 
     #[test]
@@ -415,6 +440,7 @@ mod tests {
             (MAX_TEXT_CALCERS, 10_000),
             (MAX_CALCER_OUTPUTS, 10_000_000),
             (MAX_DICTIONARY_BUCKETS, 10_000_000),
+            (MAX_ROW_TABLE_BYTES, 64 * 1024 * 1024),
         ];
         for (actual, expected) in limits {
             assert_eq!(actual, expected);
@@ -444,6 +470,7 @@ mod tests {
             (options.max_text_calcers(), MAX_TEXT_CALCERS),
             (options.max_calcer_outputs(), MAX_CALCER_OUTPUTS),
             (options.max_dictionary_buckets(), MAX_DICTIONARY_BUCKETS),
+            (options.max_row_table_bytes(), MAX_ROW_TABLE_BYTES),
         ];
         for (actual, expected) in limits {
             assert_eq!(actual, expected);
@@ -484,7 +511,8 @@ mod tests {
             .with_max_text_features(8)
             .with_max_text_calcers(1)
             .with_max_calcer_outputs(13)
-            .with_max_dictionary_buckets(17);
+            .with_max_dictionary_buckets(17)
+            .with_max_row_table_bytes(19);
         let lowered = [
             (options.max_trees(), 7),
             (options.max_borders(), 3),
@@ -499,6 +527,7 @@ mod tests {
             (options.max_text_calcers(), 1),
             (options.max_calcer_outputs(), 13),
             (options.max_dictionary_buckets(), 17),
+            (options.max_row_table_bytes(), 19),
         ];
         for (actual, expected) in lowered {
             assert_eq!(actual, expected);

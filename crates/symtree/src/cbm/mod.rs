@@ -77,6 +77,7 @@ pub(crate) fn read(bytes: &[u8], options: &LoadOptions) -> Result<Model, Error> 
         ctr_tables: layout.ctr_tables,
         estimated: layout.estimated,
         text: layout.text,
+        row_table_bytes: options.max_row_table_bytes(),
     })
 }
 

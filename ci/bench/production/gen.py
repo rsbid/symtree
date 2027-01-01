@@ -6,9 +6,9 @@ larger models separately, under an ignored output directory, so the production
 benchmark covers the tree-count range seen in deployed CatBoost models without
 bloating the repository or the normal CI runtime.
 
-The matrix has seven model types at 1,000, 2,000, 3,000, 5,000 and 10,000
-trees: four float depths, two mixed float/category/CTR depths and one
-multiclass depth. Every case stores `model.cbm`, `rows.tsv`, `expected.tsv`
+The matrix has eight model types at 1,000, 2,000, 3,000, 5,000 and 10,000
+trees: four float depths, two mixed float/category/CTR depths, a wide mixed
+model with few splits per feature and one multiclass depth. Every case stores `model.cbm`, `rows.tsv`, `expected.tsv`
 (raw CatBoost predictions on those rows) and `manifest.toml`. The generator is
 deterministic for a fixed `--threads` value and fixed library versions.
 """
@@ -95,6 +95,15 @@ MODEL_TYPES = (
         150,
         CAT_CARDINALITIES,
         seed=163,
+    ),
+    ModelType(
+        "mixed-wide-d6",
+        "mixed",
+        6,
+        "Logloss",
+        1_000,
+        CAT_CARDINALITIES,
+        seed=181,
     ),
     ModelType("multiclass-d6", "multiclass", 6, "MultiClass", 128, classes=3, seed=173),
 )

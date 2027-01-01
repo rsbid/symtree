@@ -151,6 +151,11 @@ mod scorer;
     clippy::redundant_pub_crate,
     reason = "the module is crate-private; `pub` would trip `unreachable_pub`"
 )]
+mod strips;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "the module is crate-private; `pub` would trip `unreachable_pub`"
+)]
 mod text;
 #[expect(
     clippy::redundant_pub_crate,

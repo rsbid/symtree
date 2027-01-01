@@ -19,7 +19,8 @@ cd "$(dirname "$0")/.."
 
 production_controls() {
     local case
-    local -a cases=(prod-float-d10-1000 prod-float-d8-2000 prod-mixed-d8-1000)
+    local -a cases=(prod-float-d10-1000 prod-float-d8-2000 prod-mixed-d8-1000
+        prod-mixed-wide-d6-1000)
     for case in "${cases[@]}"; do
         if [[ ! -f "target/production-corpus/$case/manifest.toml" ]]; then
             return 0
@@ -60,7 +61,7 @@ performance_gate() {
             "$corpus" "$work/production" 32 2048
         python3 ci/bench/regression.py "$work/production" "${limits[@]}" || status=1
     else
-        echo "Production performance skipped: generate the three controls or set PERF_CORPUS."
+        echo "Production performance skipped: generate the four controls or set PERF_CORPUS."
     fi
     return "$status"
 }

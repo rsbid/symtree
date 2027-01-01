@@ -4,7 +4,7 @@
 //! exactly like CatBoost. It borrows the model and the row and allocates
 //! nothing.
 
-use crate::batch::{BATCH_MIN_ROWS, QuantizedCall, QuantizedScratch};
+use crate::batch::{BATCH_MIN_ROWS, QuantizedCall, QuantizedInput, QuantizedScratch};
 use crate::ctr::CtrScratch;
 use crate::error::{Error, FormatError, ShapeError};
 use crate::feature_kernel::{FeatureInputs, FeatureScratch};
@@ -405,11 +405,11 @@ impl Model {
         if let Some(raw) = self.fast_raw_features(row)? {
             return Ok(raw);
         }
+        let estimated = self.text_outputs_slice(row, &mut scratch.text)?;
         if let Some(kernel) = &self.quantized_row {
             let quantized = scratch.quantized.get_or_insert_with(QuantizedScratch::default);
-            return kernel.sum_with(self, row, quantized);
+            return kernel.sum_with(QuantizedInput::new(self, row, estimated), quantized);
         }
-        let estimated = self.text_outputs_slice(row, &mut scratch.text)?;
         let ctr = self.prepare_ctr(row, &mut scratch.ctr)?;
         let inputs = FeatureInputs { estimated, ctr };
         if self.feature_kernel.is_some() {
@@ -431,12 +431,13 @@ impl Model {
         if self.fast_vector_features(row, output)? {
             return Ok(());
         }
+        let estimated = self.text_outputs_slice(row, &mut scratch.text)?;
         if let Some(kernel) = &self.quantized_row {
             let quantized = scratch.quantized.get_or_insert_with(QuantizedScratch::default);
-            let call = QuantizedCall::new(self, row, output, quantized);
+            let input = QuantizedInput::new(self, row, estimated);
+            let call = QuantizedCall::new(input, output, quantized);
             return kernel.score_with(call);
         }
-        let estimated = self.text_outputs_slice(row, &mut scratch.text)?;
         let ctr = self.prepare_ctr(row, &mut scratch.ctr)?;
         let inputs = FeatureInputs { estimated, ctr };
         if let Some(kernel) = &self.feature_kernel {

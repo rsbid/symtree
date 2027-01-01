@@ -525,6 +525,11 @@ pub(crate) struct CtrTable {
 }
 
 impl CtrTable {
+    /// The number of buckets the hashes lead to.
+    pub(crate) fn buckets(&self) -> usize {
+        self.values.buckets()
+    }
+
     /// Validate and build a table.
     ///
     /// # Errors
