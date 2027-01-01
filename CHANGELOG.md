@@ -7,6 +7,27 @@ All notable changes to this project are documented here. The format follows
 Predictions are part of the public contract: a change that moves the number produced for an
 existing model is a minor release before 1.0, with a `BREAKING CHANGE:` note.
 
+## [0.8.0] - 2027-01-01
+
+This release of `symtree` and `symtree-cli` speeds up single-row scoring for large text and
+categorical models. Predictions and the models accepted by the `.cbm` and JSON readers are
+unchanged. The library still has zero dependencies and requires Rust 1.85 or later.
+
+### Added
+
+- `LoadOptions::with_max_row_table_bytes` sets the memory budget for precomputed CTR codes
+  and leaf-index bits. `LoadOptions::max_row_table_bytes` returns the budget. The default is
+  64 MiB per model, excluding metadata. Set it to zero to disable both tables.
+- The `text-mixed-wide` golden case covers text, one-hot and CTR splits in the same model.
+  Existing golden cases were left unchanged.
+
+### Performance
+
+- Large text models can use the quantized single-row path. The loader can precompute CTR
+  codes and, for scalar models, the bits each feature contributes to the leaf index.
+- For wide rows, the scorer walks the splits when reading the precomputed bits would cost
+  more. A new production benchmark covers models with 1,000 float and 16 categorical features.
+
 ## [0.7.1] - 2026-12-30
 
 Faster CTR lookups on large tables and refreshed benchmark tables. Predictions are unchanged
