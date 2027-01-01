@@ -1,0 +1,30 @@
+symtree_version = "0.8.0"
+commit = "fad2b0371c7f56f5a379fd3664050132a50846a1"
+catboost_version = "1.2.10"
+started = 2027-01-01T23:54:23+03:00
+finished = 2027-01-02T00:14:52+03:00
+cpu = "Intel Core i5-7600"
+logical_cpu = 2
+governor = "performance"
+turbo = false
+frequency_cap_khz = 2500000
+frequency_samples = 1225
+frequency_min_khz = 2499956
+frequency_max_khz = 2500041
+reps = 5
+warmup_percent = 10
+symtree_binary_sha256 = "d90a05796c593e8247bd1565749204506245d1957310a2c56525fa80f78601d8"
+capi_binary_sha256 = "2094607faef7469d4f6dca0283f84b28224f89632525b5f36371633800937861"
+libcatboostmodel_sha256 = "de32f8e147ee8f969599a00b7145e8561b943e916b0132b811037f8f71952a0e"
+
+[golden]
+participants = ["symtree", "catboost-cpp"]
+cases = 34
+rows = 100000
+tsv_sha256 = "75da9b7b22f38f9faa013d9b9584d28a7a1059d427e09f399535dc77b2a8b9f0"
+
+[production]
+participants = ["symtree", "catboost-cpp", "catboost-cpp-hashed"]
+cases = 35
+batch_sizes = [8, 32, 128, 1024, 20000]
+tsv_sha256 = "e424049fef874ea4fdfcc9986ef14f2bbe93f74718c31662d810bd322926b903"
