@@ -199,7 +199,7 @@ benchmark results are unchanged.
 ## Production-scale matrix
 
 The checked-in corpus tops out at 1,000 trees and mostly uses models under 100
-trees. [`production/`](production/) adds a separate, on-demand matrix of 35
+trees. [`production/`](production/) adds a separate, on-demand matrix of 40
 models from 1,000 to 10,000 trees across float depths 4, 6, 8 and 10, mixed
 float/category/CTR depths 6 and 8, and multiclass depth 6, with 100–256 float
 features and 16 categorical features on mixed cases. It also measures batches
@@ -271,12 +271,13 @@ numbers meant to be published.
 `bash ci/local-gates.sh` runs the performance gate by default. It compares
 local edits against `HEAD` (or `HEAD^` with a clean checkout) and saves the TSVs
 under `target/performance.*`. Set `PERF_BASE=<rev>` to choose another baseline.
-The checked-in cases always run. The same three production controls as in CI
+The checked-in cases always run. The same four production controls as in CI
 run when they already exist in `target/production-corpus`:
 
 ```bash
 python3 ci/bench/production/gen.py \
-    --case prod-float-d10-1000 --case prod-float-d8-2000 --case prod-mixed-d8-1000
+    --case prod-float-d10-1000 --case prod-float-d8-2000 --case prod-mixed-d8-1000 \
+    --case prod-mixed-wide-d6-1000
 bash ci/local-gates.sh
 ```
 

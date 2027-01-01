@@ -8,8 +8,8 @@ putting generated models or extra CI runtime into the repository.
 
 ## Matrix
 
-Seven model types are trained at 1,000, 2,000, 3,000, 5,000 and 10,000 trees
-(35 models in total):
+Eight model types are trained at 1,000, 2,000, 3,000, 5,000 and 10,000 trees
+(40 models in total):
 
 | type | depth | float features | cat features | loss | classes |
 |---|---:|---:|---:|---|---:|
@@ -19,6 +19,7 @@ Seven model types are trained at 1,000, 2,000, 3,000, 5,000 and 10,000 trees
 | `float-d10` | 10 | 100 | 0 | Logloss | 2 |
 | `mixed-d6` | 6 | 150 | 16 | Logloss | 2 |
 | `mixed-d8` | 8 | 150 | 16 | Logloss | 2 |
+| `mixed-wide-d6` | 6 | 1,000 | 16 | Logloss | 2 |
 | `multiclass-d6` | 6 | 128 | 0 | MultiClass | 3 |
 
 All models use 2,048 deterministic training rows, `border_count = 128`, a fixed
@@ -26,6 +27,9 @@ seed per type and 2% missing float values (`nan_mode = Min`). Mixed models use
 cardinalities from 8 to 256, `one_hot_max_size = 4` and
 `max_ctr_complexity = 1`. Each case has 2,048 held-out source rows, enough
 feature variation to avoid measuring only one hot row repeated.
+
+The wide model has few splits per feature. It guards the single-row path, which
+must not read a table for every feature when walking the splits costs less.
 
 `gen.py` writes `model.cbm`, `rows.tsv`, `expected.tsv` and `manifest.toml` to
 `target/production-corpus` by default. The directory is ignored by Git. Model

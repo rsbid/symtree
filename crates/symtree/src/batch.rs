@@ -623,6 +623,19 @@ impl RowStrips {
         }
     }
 
+    /// Whether the strips cost this row less than a walk over the splits.
+    fn pays(&self, codes: &[u8], splits: usize) -> bool {
+        // A chunk counts in one byte, which the compiler turns into wide additions.
+        let active = codes
+            .chunks(usize::from(u8::MAX))
+            .map(|chunk| chunk.iter().map(|code| u8::from(*code != 0)).sum::<u8>())
+            .fold(0_usize, |total, count| total + usize::from(count));
+        match self {
+            Self::Byte(strips) => strips.pays(active, splits),
+            Self::Word(strips) => strips.pays(active, splits),
+        }
+    }
+
     /// Sum the trees in model order.
     fn sum(&self, codes: &[u8], starts: &mut [u32], leaves: Leaves<'_>) -> Result<f64, Error> {
         let mut raw = 0.0_f64;
@@ -994,13 +1007,18 @@ impl QuantizedRow {
         let leaves = model.leaves();
         if output.len() == 1_usize {
             let sum = output.first_mut().ok_or(FormatError::TreeShape)?;
-            if let Some(strips) = &self.strips {
+            if let Some(strips) = self.strips_for(cells, quantized.splits.len()) {
                 *sum += strips.sum(cells, starts.slice(cells.len())?, leaves)?;
                 return Ok(());
             }
             return self.sum_scalar(cells, leaves, sum);
         }
         self.sum_vector(cells, leaves, output)
+    }
+
+    /// The strips, when they cost the row less than a walk over its `splits`.
+    fn strips_for(&self, cells: &[u8], splits: usize) -> Option<&RowStrips> {
+        self.strips.as_ref().filter(|strips| strips.pays(cells, splits))
     }
 
     fn sum_vector(
@@ -2156,6 +2174,53 @@ mod tests {
             row
         };
         let rows = [build_row("a"), build_row("b"), build_row("unseen"), build_row("a")];
+        assert_quantized_matches_generic(&model, &rows);
+    }
+
+    /// Stumps over `columns` float columns, one split each, and a one-hot split.
+    fn wide_model(columns: usize) -> Model {
+        let mut kinds = vec![(FeatureKind::Float(NanMode::Min), None); columns];
+        kinds.push((FeatureKind::Category, None));
+        let mut trees: Vec<_> = (0..columns)
+            .map(|column| {
+                let low = f64::from(u32::try_from(column).expect("the column fits"));
+                let split = Split::float(feature(column), border(0.0), NanMode::Min);
+                ObliviousTree::new(vec![split], vec![low / 7.0, -low / 3.0]).expect("a stump")
+            })
+            .collect();
+        let split = Split::one_hot(feature(columns), category_hash("b"));
+        trees.push(ObliviousTree::new(vec![split], vec![0.5, 1.5]).expect("a stump"));
+        Model::new(ModelParts {
+            trees,
+            features: FeatureMap::new(kinds),
+            scale_and_bias: ScaleAndBias::new(1.0, 0.0).expect("scale is finite"),
+            loss: Loss::Rmse,
+            ctr_features: Vec::new(),
+            ctr_tables: Vec::new(),
+            estimated: Vec::new(),
+            text: None,
+        })
+        .expect("model is valid")
+    }
+
+    #[test]
+    fn a_wide_model_reads_the_strips_only_for_a_row_with_few_active_columns() {
+        const COLUMNS: usize = 2_800;
+        // 2801 splits in 44 groups: a strip costs two splits, so 31 columns pay.
+        const PAYING: usize = 31;
+        let model = wide_model(COLUMNS);
+        let kernel = model.quantized_row.as_ref().expect("the quantized plan is loaded");
+        assert!(kernel.strips.is_some(), "the strips fit their limit");
+        let pays = |active: usize| {
+            let codes: Vec<_> = (0..=COLUMNS).map(|column| u8::from(column < active)).collect();
+            kernel.strips_for(&codes, COLUMNS + 1).is_some()
+        };
+        assert!(pays(0) && pays(PAYING) && !pays(PAYING + 1) && !pays(COLUMNS));
+        let row = |active: usize| {
+            let floats = (0..COLUMNS).map(|column| f64::from(u8::from(column < active)));
+            floats.fold(Features::new(), Features::float).cat("unseen")
+        };
+        let rows = [0, 1, PAYING, PAYING + 1, COLUMNS / 2, COLUMNS].map(row);
         assert_quantized_matches_generic(&model, &rows);
     }
 

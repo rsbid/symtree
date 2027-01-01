@@ -4,6 +4,8 @@
 //! reads one column. So for each column and each of its codes the bits of all
 //! trees are known when the model loads: a strip with one lane per tree. A row
 //! then costs one `OR` of strips per column instead of one branch per split.
+//! A wide model has few splits per column, so a row that reads many columns is
+//! cheaper to walk: [`Strips::pays`] decides for each row.
 
 use crate::error::FormatError;
 
@@ -89,6 +91,16 @@ impl<L: Lane> Strips<L> {
     /// The memory of the strips.
     pub(crate) fn bytes(&self) -> usize {
         size_of_val(self.lanes.as_slice())
+    }
+
+    /// Whether the strips of `active` columns cost less than a walk over `splits`.
+    ///
+    /// Every group of trees reads one strip per active column. Measured on
+    /// x86-64, a strip takes as long as about two splits with lanes of one
+    /// byte, and as about three with lanes of two.
+    pub(crate) const fn pays(&self, active: usize, splits: usize) -> bool {
+        let reads = active.saturating_mul(self.groups);
+        reads.saturating_mul(1 + size_of::<L>()) <= splits
     }
 
     /// Call `visit` with the leaf index of each tree, in the order of the trees.
@@ -200,6 +212,21 @@ mod tests {
             assert_matches_the_walk::<u8>(trees, 8);
             assert_matches_the_walk::<u16>(trees, 12);
         }
+    }
+
+    #[test]
+    fn the_strips_pay_while_their_reads_are_fewer_than_the_splits() {
+        let trees = 2 * LANES;
+        let splits = splits(trees, 4);
+        let bytes = Strips::<u8>::new(trees, &[CODES; COLUMNS], &splits, usize::MAX)
+            .expect("the strips are built");
+        let words = Strips::<u16>::new(trees, &[CODES; COLUMNS], &splits, usize::MAX)
+            .expect("the strips are built");
+        // Two groups: a column costs four splits with byte lanes and six with word lanes.
+        assert!(bytes.pays(3, 12) && !bytes.pays(3, 11));
+        assert!(words.pays(3, 18) && !words.pays(3, 17));
+        assert!(bytes.pays(0, 0), "a row without active columns reads nothing");
+        assert!(!bytes.pays(usize::MAX, usize::MAX - 1), "the product does not wrap");
     }
 
     #[test]

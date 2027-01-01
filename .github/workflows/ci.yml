@@ -64,7 +64,8 @@ jobs:
           python -m pip install catboost==1.2.10 numpy==2.5.5
           python ci/bench/production/gen.py \
             --output "$RUNNER_TEMP/perf-corpus" --threads 2 \
-            --case prod-float-d10-1000 --case prod-float-d8-2000 --case prod-mixed-d8-1000
+            --case prod-float-d10-1000 --case prod-float-d8-2000 --case prod-mixed-d8-1000 \
+            --case prod-mixed-wide-d6-1000
 
       - name: Measure alternating baseline and candidate pairs
         run: |
