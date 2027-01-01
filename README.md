@@ -102,9 +102,9 @@ plan and scratch buffers are built once, and a steady float or categorical call 
 into the caller's vector without allocating (a text model still allocates its tokenizer buffers per
 row). The convenience `*_many` methods use the same plan from 64 rows on.
 
-Small mixed models keep the stack feature kernel. Mixed models without text whose feature kernel
-does not fit its stack scratch use the quantized single-row kernel at any tree count; a wider plan
-grows a heap scratch once and reuses it. For single-row scoring in a service, keep one
+Small mixed models keep the stack feature kernel. When that kernel runs out of space, models
+with categorical or text features use the quantized single-row kernel if each column's codes
+fit in one byte. Otherwise they use the generic kernel. For single-row scoring in a service, keep one
 `Model::scorer()` handle and call `predict_features` or `verdict_features` (and the vector
 variants) on it; after the buffers reach their size, repeated calls allocate no scratch.
 Predictions stay bit-identical to the one-call methods.
@@ -126,9 +126,9 @@ let model = Model::from_path_with_options("large.cbm", &options)?;
 apply the same checks, including `with_max_file_bytes(Some(n))`. CTR tables and CTR features have
 separate limits: `with_max_ctr_tables` and `with_max_ctr_features`.
 
-A large model with categorical or text features also builds tables that make a single row faster.
-They take at most 64 MiB; `with_max_row_table_bytes(n)` changes that, and zero builds none.
-Predictions do not depend on them.
+The quantized kernel can precompute CTR codes and, for scalar models, leaf-index bits at load
+time. `LoadOptions::with_max_row_table_bytes(n)` sets the budget for these data arrays (64 MiB
+by default, excluding metadata). Zero disables both optimizations without changing predictions.
 
 A model with categorical features takes a `Features` row, built in the model's flat feature order:
 

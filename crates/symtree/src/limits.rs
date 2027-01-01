@@ -388,7 +388,7 @@ impl LoadOptions {
         self
     }
 
-    /// Most memory, in bytes, of the tables that speed up single-row scoring.
+    /// Byte budget for precomputed CTR codes and leaf-index bits, excluding metadata.
     ///
     /// A large model with categorical or text features keeps the work of a row
     /// that does not depend on the row: it is done once, when the model loads.
@@ -397,7 +397,7 @@ impl LoadOptions {
         self.row_table_bytes
     }
 
-    /// Set the most memory of the tables that speed up single-row scoring.
+    /// Set the byte budget for precomputed CTR codes and leaf-index bits, excluding metadata.
     ///
     /// Unlike the other limits this one never rejects a model: tables that do
     /// not fit are not built, and the row is scored without them. Zero builds

@@ -83,12 +83,16 @@ plan and the scratch buffers are reused, and a steady float or categorical call 
 single-row methods. The convenience `predict_many` / `predict_many_features`
 methods use the same plan from 64 rows.
 
-Small mixed models keep the stack feature kernel. Mixed models without text whose feature kernel
-does not fit its stack scratch use the quantized single-row kernel at any tree count; a wider plan
-grows a heap scratch once and reuses it. For single-row scoring in a service, keep one
+Small mixed models keep the stack feature kernel. When that kernel runs out of space, models
+with categorical or text features use the quantized single-row kernel if each column's codes
+fit in one byte. Otherwise they use the generic kernel. For single-row scoring in a service, keep one
 `Model::scorer()` handle and call `predict_features` or `verdict_features` (and the vector
 variants) on it; after the buffers reach their size, repeated calls allocate no scratch.
 Predictions stay bit-identical to the one-call methods.
+
+The quantized kernel can precompute CTR codes and, for scalar models, leaf-index bits at load
+time. `LoadOptions::with_max_row_table_bytes(n)` sets the budget for these data arrays (64 MiB
+by default, excluding metadata). Zero disables both optimizations without changing predictions.
 
 Loading applies protective limits to counts, JSON budgets and allocation sizes. The defaults keep
 the documented limits. The default whole-file cap is the FlatBuffers maximum (2 147 483 647 bytes),
