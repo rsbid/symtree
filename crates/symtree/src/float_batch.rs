@@ -28,6 +28,13 @@ const BLOCK_ROWS: usize = 512_usize;
 /// the same bound also covers the index and output scratch per row.
 const BINS_BUDGET: usize = 256 * 1024;
 
+/// Rows binarized together.
+const BIN_ROWS: usize = 64;
+
+/// Most borders a value is compared with one by one; past it a binary search
+/// takes fewer steps than the vectorized count.
+const COUNTED_BORDERS: usize = 64;
+
 /// Largest tree the byte-index kernel handles.
 pub(crate) const MAX_DEPTH: usize = 8_usize;
 
@@ -199,17 +206,9 @@ impl<'model> FloatBatch<'model> {
         let total = slots.len().checked_mul(stride).ok_or(FormatError::LimitExceeded)?;
         bins.clear();
         bins.resize(total, 0);
-        for (slot_index, slot) in slots.iter().enumerate() {
-            let start = slot_index.checked_mul(stride).ok_or(FormatError::LimitExceeded)?;
-            let end = start.checked_add(stride).ok_or(FormatError::LimitExceeded)?;
-            let column = bins.get_mut(start..end).ok_or(FormatError::TreeShape)?;
-            for (cell, values) in column.iter_mut().zip(rows.iter()) {
-                let feature = slot.flat.get();
-                let value = values
-                    .get(feature)
-                    .copied()
-                    .ok_or(ShapeError::FeatureType { index: feature })?;
-                *cell = binarize_value(value, slot)?;
+        for (slot, column) in slots.iter().zip(bins.chunks_exact_mut(stride.max(1))) {
+            for (cells, group) in column.chunks_mut(BIN_ROWS).zip(rows.chunks(BIN_ROWS)) {
+                binarize_group(slot, group, cells)?;
             }
         }
         Ok(())
@@ -433,19 +432,54 @@ fn add_vector_leaves(
     Ok(())
 }
 
-/// The count of sorted borders strictly below `value`; NaN follows its mode.
-fn binarize_value(value: f64, slot: &FloatSlot) -> Result<u8, Error> {
-    let below = if value.is_nan() {
-        match slot.nan_mode {
-            NanMode::Min => 0_usize,
-            NanMode::Max => slot.borders.len(),
-            NanMode::Forbidden => return Err(ShapeError::NanForbidden.into()),
+/// Binarizes one feature for up to [`BIN_ROWS`] rows.
+fn binarize_group(slot: &FloatSlot, rows: &[&[f64]], cells: &mut [u8]) -> Result<(), Error> {
+    let feature = slot.flat.get();
+    let mut values = [0.0_f32; BIN_ROWS];
+    for (target, row) in values.iter_mut().zip(rows) {
+        let value = *row.get(feature).ok_or(ShapeError::FeatureType { index: feature })?;
+        *target = comparable(value, slot.nan_mode)?;
+    }
+    if slot.borders.len() <= COUNTED_BORDERS {
+        let bins = count_below(&values, &slot.borders);
+        for (cell, bin) in cells.iter_mut().zip(bins) {
+            *cell = bin;
         }
-    } else {
-        let narrowed = narrow_to_f32(value);
-        slot.borders.partition_point(|border| *border < narrowed)
-    };
-    u8::try_from(below).map_err(|_error| FormatError::LimitExceeded.into())
+        return Ok(());
+    }
+    for (cell, value) in cells.iter_mut().zip(values) {
+        let below = slot.borders.partition_point(|border| *border < value);
+        *cell = u8::try_from(below).map_err(|_error| FormatError::LimitExceeded)?;
+    }
+    Ok(())
+}
+
+/// The value a border is compared with. A `NaN` is above no border as it is,
+/// and an infinity is above every border, because borders are finite.
+fn comparable(value: f64, nan_mode: NanMode) -> Result<f32, Error> {
+    let narrowed = narrow_to_f32(value);
+    if !narrowed.is_nan() {
+        return Ok(narrowed);
+    }
+    match nan_mode {
+        NanMode::Min => Ok(narrowed),
+        NanMode::Max => Ok(f32::INFINITY),
+        NanMode::Forbidden => Err(ShapeError::NanForbidden.into()),
+    }
+}
+
+/// The count of borders strictly below each value.
+///
+/// Every value is compared with every border, but the values are the inner
+/// loop, so the compiler compares several of them in one instruction.
+fn count_below(values: &[f32; BIN_ROWS], borders: &[f32]) -> [u8; BIN_ROWS] {
+    let mut counts = [0_u32; BIN_ROWS];
+    for border in borders {
+        for (count, value) in counts.iter_mut().zip(values) {
+            *count += u32::from(*border < *value);
+        }
+    }
+    counts.map(|count| count.to_le_bytes()[0])
 }
 
 fn apply_scale_and_bias(model: &Model, target: &mut [f64], dimension: usize) -> Result<(), Error> {
@@ -486,7 +520,7 @@ mod tests {
         reason = "test literals are exact and a panic is a failed test"
     )]
 
-    use super::{FloatBatch, MAX_DEPTH, block_ranges, block_rows};
+    use super::{BIN_ROWS, COUNTED_BORDERS, FloatBatch, MAX_DEPTH, block_ranges, block_rows};
     use crate::loss::Loss;
     use crate::model::{FeatureMap, Model, ModelParts, ObliviousTree, ScaleAndBias, Split};
     use crate::types::{Border, FeatureIndex, FeatureKind, NanMode};
@@ -563,6 +597,43 @@ mod tests {
                 [1.0, 1.0, 2.0, nan_leaf].map(f64::to_bits),
                 "compact predictions with {mode:?}"
             );
+        }
+    }
+
+    /// One stump per border, with leaves that tell the borders apart.
+    fn stumps(borders: usize, mode: NanMode) -> Model {
+        let values = (0..borders).map(|index| f64::from(u32::try_from(index).expect("small")));
+        let trees = values
+            .clone()
+            .map(|value| vec![Split::float(feature(0), border(value), mode)])
+            .collect();
+        model_with(trees, values.map(|value| vec![0.0, 0.1 * (value + 1.0)]).collect(), 1)
+    }
+
+    /// Every value must get its single-row bits, whatever the size of the batch.
+    fn check_sizes(model: &Model, values: &[[f64; 1]], label: &str) {
+        for rows in [1, BIN_ROWS - 1, BIN_ROWS, BIN_ROWS + 1, values.len()] {
+            let block: Vec<&[f64]> = values.iter().take(rows).map(<[f64; 1]>::as_slice).collect();
+            let mut batch = FloatBatch::new(model).expect("the plan builds").expect("float model");
+            let mut scores = vec![0.0; block.len()];
+            batch.score(&block, &mut scores, 1).expect("rows are valid");
+            for (row, score) in block.iter().zip(&scores) {
+                let single = model.predict(row).expect("row is valid");
+                assert_eq!(score.to_bits(), single.to_bits(), "{label}, {rows} rows, {row:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn counted_and_searched_bins_match_the_single_row_path() {
+        let special = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300, -1e300, -0.0, 1e-50];
+        let on_and_between = (0..600_u32).map(|half| f64::from(half) / 2.0);
+        let values: Vec<[f64; 1]> =
+            special.into_iter().chain(on_and_between).map(|value| [value]).collect();
+        for borders in [1, 2, COUNTED_BORDERS - 1, COUNTED_BORDERS, COUNTED_BORDERS + 1, 255] {
+            for mode in [NanMode::Min, NanMode::Max] {
+                check_sizes(&stumps(borders, mode), &values, &format!("{borders}, {mode:?}"));
+            }
         }
     }
 
