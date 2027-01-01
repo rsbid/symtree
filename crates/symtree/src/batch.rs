@@ -711,21 +711,41 @@ impl Default for QuantizedScratch {
     }
 }
 
-pub(crate) struct QuantizedCall<'call, R> {
+/// What one row is scored from: the model, the row and its text outputs.
+pub(crate) struct QuantizedInput<'call, R> {
     model: &'call Model,
     row: &'call R,
+    /// The text calcer outputs of the row; empty for a model without text.
+    estimated: &'call [f32],
+}
+
+impl<'call, R> QuantizedInput<'call, R> {
+    pub(crate) const fn new(model: &'call Model, row: &'call R, estimated: &'call [f32]) -> Self {
+        Self { model, row, estimated }
+    }
+}
+
+impl<R> Clone for QuantizedInput<'_, R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<R> Copy for QuantizedInput<'_, R> {}
+
+pub(crate) struct QuantizedCall<'call, R> {
+    input: QuantizedInput<'call, R>,
     output: &'call mut [f64],
     scratch: &'call mut QuantizedScratch,
 }
 
 impl<'call, R> QuantizedCall<'call, R> {
     pub(crate) const fn new(
-        model: &'call Model,
-        row: &'call R,
+        input: QuantizedInput<'call, R>,
         output: &'call mut [f64],
         scratch: &'call mut QuantizedScratch,
     ) -> Self {
-        Self { model, row, output, scratch }
+        Self { input, output, scratch }
     }
 }
 
@@ -735,38 +755,29 @@ pub(crate) struct QuantizedRow(Plan);
 
 impl QuantizedRow {
     pub(crate) fn new(model: &Model) -> Option<Self> {
-        if !model.features().has_categories() || model.features().has_text() {
+        if !model.features().has_categories() && !model.features().has_text() {
             return None;
         }
         let keys = collect_keys(model).ok()?;
-        if keys.estimated {
-            return None;
-        }
         // An unavailable fast plan must not change which models the reader accepts.
         let plan = Plan::build_from_keys(model, keys).ok()?;
-        let quantized = plan.columns.quantized()?;
         // Every cached projection and table is referenced by at least one used CTR.
-        quantized
-            .bins
-            .iter()
-            .all(|bin| !matches!(bin.source, BinSource::Estimated(_)))
-            .then_some(Self(plan))
+        plan.columns.quantized().is_some().then_some(Self(plan))
     }
 
     pub(crate) fn sum_with(
         &self,
-        model: &Model,
-        row: &impl Row,
+        input: QuantizedInput<'_, impl Row>,
         scratch: &mut QuantizedScratch,
     ) -> Result<f64, Error> {
         let mut raw = 0.0_f64;
-        let call = QuantizedCall::new(model, row, std::slice::from_mut(&mut raw), scratch);
-        self.score_with(call)?;
+        self.score_with(QuantizedCall::new(input, std::slice::from_mut(&mut raw), scratch))?;
         Ok(raw)
     }
 
     pub(crate) fn score_with<R: Row>(&self, call: QuantizedCall<'_, R>) -> Result<(), Error> {
-        let QuantizedCall { model, row, output, scratch } = call;
+        let QuantizedCall { input, output, scratch } = call;
+        let QuantizedInput { model, row, estimated } = input;
         let plan = &self.0;
         let quantized = plan.columns.quantized().ok_or(FormatError::TreeShape)?;
         let QuantizedScratch { projection_hashes, buckets, ctr_values, bins } = scratch;
@@ -800,7 +811,10 @@ impl QuantizedRow {
                     let value = *ctr_slice.get(slot).ok_or(FormatError::TreeShape)?;
                     bin.numeric_code(value)
                 }
-                BinSource::Estimated(_) => return Err(FormatError::TreeShape.into()),
+                BinSource::Estimated(slot) => {
+                    let value = *estimated.get(slot).ok_or(FormatError::TreeShape)?;
+                    bin.numeric_code(value)
+                }
             };
             *cell = u8::try_from(value).map_err(|_error| FormatError::LimitExceeded)?;
         }
@@ -910,7 +924,7 @@ impl Plan {
     }
 
     fn build_from_keys(model: &Model, sets: KeySets) -> Result<Self, Error> {
-        let KeySets { float, cat, ctr, .. } = sets;
+        let KeySets { float, cat, ctr } = sets;
         let groups = group_ctr(model.ctr_features(), &ctr)?;
         let mut plan = Self {
             float_keys: float,
@@ -974,14 +988,12 @@ struct KeySets {
     float: Vec<FloatKey>,
     cat: Vec<usize>,
     ctr: Vec<usize>,
-    estimated: bool,
 }
 
 fn collect_keys(model: &Model) -> Result<KeySets, Error> {
     let mut float_keys = Vec::new();
     let mut cat_keys = Vec::new();
     let mut used_features = Vec::new();
-    let mut estimated = false;
     for tree in model.tree_slices() {
         for split in tree.splits() {
             match *split {
@@ -993,7 +1005,7 @@ fn collect_keys(model: &Model) -> Result<KeySets, Error> {
                     used_features
                         .push(usize::try_from(feature).map_err(|_error| FormatError::TreeShape)?);
                 }
-                Split::Estimated { .. } => estimated = true,
+                Split::Estimated { .. } => {}
             }
         }
     }
@@ -1003,7 +1015,7 @@ fn collect_keys(model: &Model) -> Result<KeySets, Error> {
     cat_keys.dedup();
     used_features.sort_unstable();
     used_features.dedup();
-    Ok(KeySets { float: float_keys, cat: cat_keys, ctr: used_features, estimated })
+    Ok(KeySets { float: float_keys, cat: cat_keys, ctr: used_features })
 }
 
 fn fill_borders(model: &Model, keys: &[FloatKey], slots: &mut [FloatSlot]) -> Result<(), Error> {
@@ -1347,7 +1359,10 @@ mod tests {
         reason = "test literals are inferred from the API and a panic is a failed test"
     )]
 
-    use super::{BLOCK_MAX, CompactState, QuantizedScratch, ScratchBuffer, block_rows, blocks};
+    use super::{
+        BLOCK_MAX, BinSource, CompactState, QuantizedInput, QuantizedScratch, ScratchBuffer,
+        block_rows, blocks,
+    };
     use crate::ctr::{CtrFeature, CtrTable, CtrType, CtrValues, Projection};
     use crate::features::Features;
     use crate::hash::{category_hash, combine, sign_extend};
@@ -1655,9 +1670,10 @@ mod tests {
         let kernel = model.quantized_row.as_ref().expect("the quantized plan is loaded");
         let row = Features::new().cat("a");
         let row = FeatureRow::new(&row);
+        let input = QuantizedInput::new(&model, &row, &[]);
         let mut scratch = QuantizedScratch::default();
-        let first = kernel.sum_with(&model, &row, &mut scratch).expect("first score");
-        let second = kernel.sum_with(&model, &row, &mut scratch).expect("second score");
+        let first = kernel.sum_with(input, &mut scratch).expect("first score");
+        let second = kernel.sum_with(input, &mut scratch).expect("second score");
         assert_eq!(first.to_bits(), second.to_bits());
         let (bin_ptr, bin_capacity) = match &scratch.bins {
             ScratchBuffer::Heap(values) => (values.as_ptr(), values.capacity()),
@@ -1667,7 +1683,7 @@ mod tests {
             ScratchBuffer::Heap(values) => (values.as_ptr(), values.capacity()),
             ScratchBuffer::Stack(_) => panic!("the CTR scratch must live on the heap"),
         };
-        let warm = kernel.sum_with(&model, &row, &mut scratch).expect("warm score");
+        let warm = kernel.sum_with(input, &mut scratch).expect("warm score");
         assert_eq!(warm.to_bits(), first.to_bits());
         match &scratch.bins {
             ScratchBuffer::Heap(values) => {
@@ -1711,8 +1727,9 @@ mod tests {
         let row = Features::new().cat("a");
         let kernel = model.quantized_row.as_ref().expect("the quantized plan is loaded");
         let row = FeatureRow::new(&row);
+        let input = QuantizedInput::new(&model, &row, &[]);
         let mut scratch = QuantizedScratch::default();
-        let _score = kernel.sum_with(&model, &row, &mut scratch).expect("small row scores");
+        let _score = kernel.sum_with(input, &mut scratch).expect("small row scores");
         assert!(matches!(&scratch.bins, ScratchBuffer::Stack(_)), "small bins stay inline");
         assert!(matches!(&scratch.ctr_values, ScratchBuffer::Stack(_)), "small CTRs stay inline");
     }
@@ -1795,6 +1812,37 @@ mod tests {
             text: None,
         })
         .expect("model is valid")
+    }
+
+    fn corpus_rows(model: &Model, rows: &str) -> Vec<Features> {
+        let kinds = model.features().kinds();
+        rows.lines()
+            .map(|line| {
+                kinds.iter().zip(line.split('\t')).fold(Features::new(), |row, (kind, field)| {
+                    match kind {
+                        FeatureKind::Float(_) => row.float(field.parse().expect("a float field")),
+                        FeatureKind::Category => row.cat(field),
+                        FeatureKind::Text => row.text(field),
+                    }
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_wide_text_corpus_model_uses_the_quantized_row() {
+        let case = concat!(env!("CARGO_MANIFEST_DIR"), "/../../corpus/v1/text-mixed-wide");
+        let model = Model::from_path(format!("{case}/model.cbm")).expect("corpus model loads");
+        assert!(model.feature_kernel.is_none(), "the case must exceed the compact kernel");
+        let kernel = model.quantized_row.as_ref().expect("the quantized plan is loaded");
+        let quantized = kernel.0.columns.quantized().expect("the columns are quantized");
+        let splits_on =
+            |source: fn(&BinSource) -> bool| quantized.bins.iter().any(|bin| source(&bin.source));
+        assert!(splits_on(|source| matches!(source, BinSource::Estimated(_))), "a text output");
+        assert!(splits_on(|source| matches!(source, BinSource::OneHot(_))), "a category value");
+        assert!(splits_on(|source| matches!(source, BinSource::Ctr(_))), "a category statistic");
+        let rows = std::fs::read_to_string(format!("{case}/rows.tsv")).expect("corpus rows load");
+        assert_quantized_matches_generic(&model, &corpus_rows(&model, &rows));
     }
 
     #[test]
