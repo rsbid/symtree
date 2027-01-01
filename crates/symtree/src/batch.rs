@@ -2039,6 +2039,60 @@ mod tests {
     }
 
     #[test]
+    fn multiclass_text_scores_match_the_generic_kernel_bit_for_bit() {
+        let case = concat!(env!("CARGO_MANIFEST_DIR"), "/../../corpus/v1/text-mixed-wide");
+        let source = Model::from_path(format!("{case}/model.cbm")).expect("corpus model loads");
+        let rows = std::fs::read_to_string(format!("{case}/rows.tsv")).expect("corpus rows");
+        // Keep real text calcers and splits, but give each leaf three distinct outputs.
+        let splits = source
+            .tree_slices()
+            .iter()
+            .flat_map(crate::model::TreeLayout::splits)
+            .filter(|split| matches!(split, Split::Estimated { .. }))
+            .copied()
+            .collect::<Vec<_>>();
+        assert!(splits.len() > 1, "exercise multiple text splits");
+        let trees = splits
+            .into_iter()
+            .cycle()
+            .take(crate::feature_kernel::STACK_PREDICATES + 1)
+            .map(|split| {
+                ObliviousTree::with_dimension(vec![split], vec![0.0, 1.0, -2.0, 3.0, -4.0, 5.0], 3)
+                    .expect("valid three-class stump")
+            })
+            .collect();
+        let model = Model::new(ModelParts {
+            trees,
+            features: source.features().clone(),
+            scale_and_bias: ScaleAndBias::with_bias(1.5, vec![0.0, 0.25, -0.75])
+                .expect("finite scale and biases"),
+            loss: Loss::MultiClass,
+            ctr_features: Vec::new(),
+            ctr_tables: Vec::new(),
+            estimated: source.estimated,
+            text: source.text,
+        })
+        .expect("valid multiclass text model");
+        let kernel = model.quantized_row.as_ref().expect("quantized vector plan");
+        assert!(kernel.strips.is_none());
+        let mut generic = model.clone();
+        generic.quantized_row = None;
+        let mut scorer = model.scorer().expect("reusable scorer");
+        let bits = |scores: Vec<f64>| scores.into_iter().map(f64::to_bits).collect::<Vec<_>>();
+        let mut distinct = std::collections::BTreeSet::new();
+        for row in corpus_rows(&model, &rows) {
+            let expected = bits(generic.predict_vector_features(&row).expect("generic scores"));
+            assert_eq!(bits(model.predict_vector_features(&row).expect("vector scores")), expected);
+            assert_eq!(
+                bits(scorer.predict_vector_features(&row).expect("reused scores")),
+                expected
+            );
+            let _new_score = distinct.insert(expected);
+        }
+        assert!(distinct.len() > 1, "the text splits must change the scores");
+    }
+
+    #[test]
     fn the_strip_of_a_split_holds_the_codes_the_split_matches() {
         const LAST: u8 = 5;
         for threshold in 0..=LAST {
