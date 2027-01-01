@@ -20,6 +20,7 @@ use crate::error::{Error, FormatError, ShapeError};
 use crate::features::Features;
 use crate::float_batch::FloatBatch;
 use crate::float_kernel::{FloatKernel, STACK_BINS};
+use crate::leaf_sum::add_leaves;
 use crate::model::{Leaves, Model, Split};
 use crate::row::{FeatureRow, FloatRow, Row};
 use crate::strips::{StripSplit, Strips};
@@ -394,7 +395,7 @@ fn accumulate_trees<I: LeafIndex>(
         columns.tree(plan, tree)?;
         if I::NARROW && block.dimension == 1 {
             if let Some(window) = leaves.window::<256>(tree) {
-                gather_window(window, columns.indexes, &mut *block.output)?;
+                add_leaves(window, columns.indexes, &mut *block.output)?;
                 continue;
             }
         }
@@ -1521,7 +1522,7 @@ fn binarize(value: f64, slot: &FloatSlot) -> Result<u32, Error> {
     u32::try_from(below).map_err(|_error| FormatError::LimitExceeded.into())
 }
 
-trait LeafIndex: Copy + Default {
+trait LeafIndex: Copy + Default + Into<usize> {
     const ZERO: Self;
     const NARROW: bool;
     fn with_bit(self, bit: bool, position: usize) -> Self;
@@ -1612,17 +1613,6 @@ fn add_split<I: LeafIndex, const ONE_HOT: bool>(
     }
 }
 
-fn gather_window<I: LeafIndex>(
-    window: &[f64; 256],
-    indexes: &[I],
-    output: &mut [f64],
-) -> Result<(), Error> {
-    for (sum, index) in output.iter_mut().zip(indexes) {
-        *sum += *window.get(index.position()).ok_or(FormatError::TreeShape)?;
-    }
-    Ok(())
-}
-
 fn gather<I: LeafIndex>(
     leaf_values: &[f64],
     indexes: &[I],
@@ -1630,11 +1620,7 @@ fn gather<I: LeafIndex>(
     dimension: usize,
 ) -> Result<(), Error> {
     if dimension == 1 {
-        for (sum, index) in output.iter_mut().zip(indexes) {
-            let leaf = index.position();
-            *sum += *leaf_values.get(leaf).ok_or(FormatError::TreeShape)?;
-        }
-        return Ok(());
+        return Ok(add_leaves(leaf_values, indexes, output)?);
     }
     for (row, index) in indexes.iter().enumerate() {
         let leaf = index.position();

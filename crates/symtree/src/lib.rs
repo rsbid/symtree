@@ -125,6 +125,11 @@ mod json;
     clippy::redundant_pub_crate,
     reason = "the module is crate-private; `pub` would trip `unreachable_pub`"
 )]
+mod leaf_sum;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "the module is crate-private; `pub` would trip `unreachable_pub`"
+)]
 mod limits;
 #[expect(
     clippy::redundant_pub_crate,

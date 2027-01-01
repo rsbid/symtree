@@ -14,6 +14,7 @@
 //! leaves in the same order as the single-row kernel.
 
 use crate::error::{Error, FormatError, ShapeError};
+use crate::leaf_sum::{add_leaf_vectors, add_leaves};
 use crate::model::{Leaves, Model, Split};
 use crate::types::{FeatureIndex, NanMode, narrow_to_f32};
 
@@ -236,11 +237,11 @@ impl<'model> FloatBatch<'model> {
             // A byte index always fits this window, and the tree's depth
             // guarantees that the index still selects one of its own leaves.
             if let Some(window) = leaves.window::<256>(tree) {
-                add_scalar_window(window, indexes, output)?;
+                add_leaves(window, indexes, output)?;
                 continue;
             }
             let values = leaves.tree(tree).ok_or(FormatError::TreeShape)?;
-            add_scalar_leaves(values, indexes.as_slice(), output)?;
+            add_leaves(values, indexes, output)?;
         }
         Ok(())
     }
@@ -267,8 +268,8 @@ impl<'model> FloatBatch<'model> {
             }
             let leaf_values = leaves.tree(tree).ok_or(FormatError::TreeShape)?;
             match dimension {
-                2 => add_vector_leaves_fixed::<2>(leaf_values, indexes, output)?,
-                3 => add_vector_leaves_fixed::<3>(leaf_values, indexes, output)?,
+                2 => add_leaf_vectors::<2, u8>(leaf_values, indexes, output)?,
+                3 => add_leaf_vectors::<3, u8>(leaf_values, indexes, output)?,
                 _ => add_vector_leaves(leaf_values, indexes, output, dimension)?,
             }
         }
@@ -400,37 +401,6 @@ fn build_indexes(
     Ok(())
 }
 
-/// Adds one scalar tree's leaves to every row of the block.
-#[inline]
-fn add_scalar_window(window: &[f64; 256], indexes: &[u8], output: &mut [f64]) -> Result<(), Error> {
-    let mut sum_chunks = output.chunks_exact_mut(4);
-    let mut byte_chunks = indexes.chunks_exact(4);
-    for (group, bytes) in (&mut sum_chunks).zip(&mut byte_chunks) {
-        let [first, second, third, fourth] = group else {
-            return Err(FormatError::TreeShape.into());
-        };
-        let [a, b, c, d] = bytes else {
-            return Err(FormatError::TreeShape.into());
-        };
-        *first += *window.get(usize::from(*a)).ok_or(FormatError::TreeShape)?;
-        *second += *window.get(usize::from(*b)).ok_or(FormatError::TreeShape)?;
-        *third += *window.get(usize::from(*c)).ok_or(FormatError::TreeShape)?;
-        *fourth += *window.get(usize::from(*d)).ok_or(FormatError::TreeShape)?;
-    }
-    for (sum, &index) in sum_chunks.into_remainder().iter_mut().zip(byte_chunks.remainder()) {
-        *sum += *window.get(usize::from(index)).ok_or(FormatError::TreeShape)?;
-    }
-    Ok(())
-}
-
-fn add_scalar_leaves(table: &[f64], indexes: &[u8], output: &mut [f64]) -> Result<(), Error> {
-    for (sum, index) in output.iter_mut().zip(indexes.iter()) {
-        let leaf = usize::from(*index);
-        *sum += *table.get(leaf).ok_or(FormatError::TreeShape)?;
-    }
-    Ok(())
-}
-
 fn try_add_vector_window<const N: usize, const LEN: usize>(
     leaves: Leaves<'_>,
     tree: usize,
@@ -440,7 +410,7 @@ fn try_add_vector_window<const N: usize, const LEN: usize>(
     let Some(window) = leaves.window::<LEN>(tree) else {
         return Ok(false);
     };
-    add_vector_leaves_fixed::<N>(window, indexes, output)?;
+    add_leaf_vectors::<N, u8>(window, indexes, output)?;
     Ok(true)
 }
 
@@ -458,23 +428,6 @@ fn add_vector_leaves(
         let values = leaf_values.get(base..end).ok_or(FormatError::TreeShape)?;
         for (sum, value) in row.iter_mut().zip(values.iter()) {
             *sum += *value;
-        }
-    }
-    Ok(())
-}
-
-fn add_vector_leaves_fixed<const N: usize>(
-    leaf_values: &[f64],
-    indexes: &[u8],
-    output: &mut [f64],
-) -> Result<(), Error> {
-    for (row, &index) in output.chunks_exact_mut(N).zip(indexes) {
-        let base = usize::from(index) * N;
-        let values = leaf_values.get(base..base + N).ok_or(FormatError::TreeShape)?;
-        let values: &[f64; N] = values.try_into().map_err(|_error| FormatError::TreeShape)?;
-        let sums: &mut [f64; N] = row.try_into().map_err(|_error| FormatError::TreeShape)?;
-        for (sum, &value) in sums.iter_mut().zip(values) {
-            *sum += value;
         }
     }
     Ok(())
