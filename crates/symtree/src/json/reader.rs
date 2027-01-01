@@ -52,6 +52,7 @@ pub(crate) fn read(text: &str, options: &LoadOptions) -> Result<Model, Error> {
         ctr_tables: layout.ctr_tables,
         estimated: Vec::new(),
         text: None,
+        row_table_bytes: options.max_row_table_bytes(),
     })
 }
 

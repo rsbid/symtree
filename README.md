@@ -126,6 +126,10 @@ let model = Model::from_path_with_options("large.cbm", &options)?;
 apply the same checks, including `with_max_file_bytes(Some(n))`. CTR tables and CTR features have
 separate limits: `with_max_ctr_tables` and `with_max_ctr_features`.
 
+A large model with categorical or text features also builds tables that make a single row faster.
+They take at most 64 MiB; `with_max_row_table_bytes(n)` changes that, and zero builds none.
+Predictions do not depend on them.
+
 A model with categorical features takes a `Features` row, built in the model's flat feature order:
 
 ```rust

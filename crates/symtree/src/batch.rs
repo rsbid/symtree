@@ -15,13 +15,14 @@
 //! narrowing and strict comparison, and each row is still summed over the trees
 //! in model order. Only the loop order and the redundant work are different.
 
-use crate::ctr::{UsedCtr, group_ctr};
+use crate::ctr::{CtrFeature, CtrTable, UsedCtr, group_ctr};
 use crate::error::{Error, FormatError, ShapeError};
 use crate::features::Features;
 use crate::float_batch::FloatBatch;
 use crate::float_kernel::{FloatKernel, STACK_BINS};
 use crate::model::{Leaves, Model, Split};
 use crate::row::{FeatureRow, FloatRow, Row};
+use crate::strips::{StripSplit, Strips};
 use crate::types::{FeatureIndex, NanMode, narrow_to_f32};
 
 /// Smallest batch that pays for building the split plan.
@@ -329,7 +330,7 @@ impl<'model> Batch<'model> {
     /// Build the split plan on first use.
     fn ensure_plan(&mut self) -> Result<&Plan, Error> {
         if let Some(kernel) = &self.model.quantized_row {
-            return Ok(&kernel.0);
+            return Ok(&kernel.plan);
         }
         if self.plan.is_none() {
             self.plan = Some(Plan::build(self.model)?);
@@ -407,7 +408,7 @@ fn active_plan<'plan>(
     model: &'plan Model,
     batch: Option<&'plan Plan>,
 ) -> Result<&'plan Plan, FormatError> {
-    model.quantized_row.as_ref().map(|kernel| &kernel.0).or(batch).ok_or(FormatError::TreeShape)
+    model.quantized_row.as_ref().map(|kernel| &kernel.plan).or(batch).ok_or(FormatError::TreeShape)
 }
 
 fn resize_vectors(model: &Model, rows: usize, scores: &mut Vec<f64>) -> Result<(), Error> {
@@ -505,6 +506,140 @@ struct Quantized {
     splits: Vec<BinSplit>,
 }
 
+/// The column codes of every bucket of one CTR table, computed at load: a row
+/// then reads bytes that lie together in place of a division and a search for
+/// each CTR of the table.
+#[derive(Debug, Clone)]
+struct TableCodes {
+    /// The column of each CTR of the table.
+    columns: Vec<u32>,
+    /// `columns.len()` codes per bucket, the last row for a hash not in the table.
+    codes: Vec<u8>,
+    buckets: usize,
+}
+
+/// One CTR of a table: the column it fills and what its code is computed from.
+struct CtrColumn<'model> {
+    column: u32,
+    feature: &'model CtrFeature,
+    bin: &'model Bin,
+}
+
+impl TableCodes {
+    /// The codes of every table of the plan, or nothing when they take more than `budget` bytes.
+    fn for_plan(
+        model: &Model,
+        plan: &Plan,
+        quantized: &Quantized,
+        budget: usize,
+    ) -> Option<Vec<Self>> {
+        let mut columns: Vec<Vec<_>> = plan.tables.iter().map(|_table| Vec::new()).collect();
+        for (column, bin) in quantized.bins.iter().enumerate() {
+            let BinSource::Ctr(slot) = bin.source else { continue };
+            let used = plan.used_ctr.get(slot)?;
+            let feature = model.ctr_feature(used.feature).ok()?;
+            let column = u32::try_from(column).ok()?;
+            columns.get_mut(used.table)?.push(CtrColumn { column, feature, bin });
+        }
+        let mut left = budget;
+        let mut tables = Vec::with_capacity(plan.tables.len());
+        for ((table, _projection), used) in plan.tables.iter().zip(&columns) {
+            let table = Self::new(model.ctr_table(*table).ok()?, used, left)?;
+            left = left.saturating_sub(table.codes.len());
+            tables.push(table);
+        }
+        Some(tables)
+    }
+
+    fn new(table: &CtrTable, used: &[CtrColumn<'_>], budget: usize) -> Option<Self> {
+        let buckets = table.buckets();
+        let total = buckets.checked_add(1)?.checked_mul(used.len())?;
+        if total > budget {
+            return None;
+        }
+        let mut codes = Vec::new();
+        codes.try_reserve_exact(total).ok()?;
+        for bucket in (0..buckets).map(Some).chain([None]) {
+            for ctr in used {
+                let code = ctr.bin.numeric_code(table.value(ctr.feature, bucket));
+                codes.push(u8::try_from(code).ok()?);
+            }
+        }
+        Some(Self { columns: used.iter().map(|ctr| ctr.column).collect(), codes, buckets })
+    }
+
+    fn write(&self, bucket: Option<usize>, cells: &mut [u8]) -> Result<(), FormatError> {
+        let width = self.columns.len();
+        let start = bucket.unwrap_or(self.buckets) * width;
+        let codes = self.codes.get(start..start + width).ok_or(FormatError::TreeShape)?;
+        for (column, code) in self.columns.iter().zip(codes) {
+            let column = usize::try_from(*column).map_err(|_error| FormatError::TreeShape)?;
+            *cells.get_mut(column).ok_or(FormatError::TreeShape)? = *code;
+        }
+        Ok(())
+    }
+}
+
+/// The strips of a model, by the width of its deepest leaf index.
+#[derive(Debug, Clone)]
+enum RowStrips {
+    Byte(Strips<u8>),
+    Word(Strips<u16>),
+}
+
+impl RowStrips {
+    fn new(plan: &Plan, quantized: &Quantized, budget: usize) -> Option<Self> {
+        let codes = quantized
+            .bins
+            .iter()
+            .map(|bin| match bin.source {
+                BinSource::Float(slot) => Some(plan.float_slots.get(slot)?.borders.len()),
+                BinSource::OneHot(_) | BinSource::Ctr(_) | BinSource::Estimated(_) => {
+                    Some(bin.keys.len())
+                }
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let mut splits = Vec::with_capacity(quantized.splits.len());
+        let mut depth = 0_usize;
+        for (tree, range) in plan.tree_offsets.windows(2).enumerate() {
+            let [start, end] = range else { return None };
+            let tree_splits = quantized.splits.get(*start..*end)?;
+            depth = depth.max(tree_splits.len());
+            for (position, split) in tree_splits.iter().enumerate() {
+                splits.push(split.strip(tree, position, &codes)?);
+            }
+        }
+        let trees = plan.tree_offsets.len().checked_sub(1)?;
+        if depth <= 8 {
+            return Strips::new(trees, &codes, &splits, budget).map(Self::Byte);
+        }
+        Strips::new(trees, &codes, &splits, budget).map(Self::Word)
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Byte(strips) => strips.bytes(),
+            Self::Word(strips) => strips.bytes(),
+        }
+    }
+
+    /// Sum the trees in model order.
+    fn sum(&self, codes: &[u8], starts: &mut [u32], leaves: Leaves<'_>) -> Result<f64, Error> {
+        let mut raw = 0.0_f64;
+        let mut tree = 0_usize;
+        let add = |index: usize| {
+            raw += leaves.value(tree, index).ok_or(FormatError::TreeShape)?;
+            tree += 1;
+            Ok(())
+        };
+        match self {
+            Self::Byte(strips) => strips.for_each_leaf(codes, starts, add)?,
+            Self::Word(strips) => strips.for_each_leaf(codes, starts, add)?,
+        }
+        Ok(raw)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Bin {
     source: BinSource,
@@ -524,6 +659,18 @@ const _: () = assert!(size_of::<BinSplit>() == 8, "a compiled byte-bin split mus
 impl BinSplit {
     const fn matches(self, bin: u8) -> bool {
         if self.one_hot { bin == self.threshold } else { bin > self.threshold }
+    }
+
+    /// The split as the strips need it; `codes` holds the largest code of every column.
+    fn strip(self, tree: usize, position: usize, codes: &[usize]) -> Option<StripSplit> {
+        let column = usize::try_from(self.column).ok()?;
+        let threshold = usize::from(self.threshold);
+        let (first, last) = if self.one_hot {
+            (threshold, threshold)
+        } else {
+            (threshold.checked_add(1)?, *codes.get(column)?)
+        };
+        Some(StripSplit { tree, position, column, first, last })
     }
 }
 
@@ -698,6 +845,7 @@ pub(crate) struct QuantizedScratch {
     buckets: ScratchBuffer<usize, QUANTIZED_STACK_CTRS>,
     ctr_values: ScratchBuffer<f32, QUANTIZED_STACK_CTRS>,
     bins: ScratchBuffer<u8, QUANTIZED_STACK_COLUMNS>,
+    starts: ScratchBuffer<u32, QUANTIZED_STACK_COLUMNS>,
 }
 
 impl Default for QuantizedScratch {
@@ -707,6 +855,7 @@ impl Default for QuantizedScratch {
             buckets: ScratchBuffer::new(),
             ctr_values: ScratchBuffer::new(),
             bins: ScratchBuffer::new(),
+            starts: ScratchBuffer::new(),
         }
     }
 }
@@ -751,18 +900,30 @@ impl<'call, R> QuantizedCall<'call, R> {
 
 /// Single-row counterpart of the columnar kernel for typed models.
 #[derive(Debug, Clone)]
-pub(crate) struct QuantizedRow(Plan);
+pub(crate) struct QuantizedRow {
+    plan: Plan,
+    /// Absent for a model whose strips are too large; its splits are walked.
+    strips: Option<RowStrips>,
+    /// Absent for a model whose tables are too large; each CTR is computed.
+    codes: Option<Vec<TableCodes>>,
+}
 
 impl QuantizedRow {
-    pub(crate) fn new(model: &Model) -> Option<Self> {
+    /// `budget` is the most bytes the strips and the codes take together.
+    pub(crate) fn new(model: &Model, budget: usize) -> Option<Self> {
         if !model.features().has_categories() && !model.features().has_text() {
             return None;
         }
         let keys = collect_keys(model).ok()?;
         // An unavailable fast plan must not change which models the reader accepts.
         let plan = Plan::build_from_keys(model, keys).ok()?;
-        // Every cached projection and table is referenced by at least one used CTR.
-        plan.columns.quantized().is_some().then_some(Self(plan))
+        let quantized = plan.columns.quantized()?;
+        // The strips sum one value per tree; a vector model walks its splits.
+        let scalar = model.dimension() == 1_usize;
+        let strips = scalar.then(|| RowStrips::new(&plan, quantized, budget)).flatten();
+        let left = budget.saturating_sub(strips.as_ref().map_or(0, RowStrips::bytes));
+        let codes = TableCodes::for_plan(model, &plan, quantized, left);
+        Some(Self { plan, strips, codes })
     }
 
     pub(crate) fn sum_with(
@@ -778,23 +939,34 @@ impl QuantizedRow {
     pub(crate) fn score_with<R: Row>(&self, call: QuantizedCall<'_, R>) -> Result<(), Error> {
         let QuantizedCall { input, output, scratch } = call;
         let QuantizedInput { model, row, estimated } = input;
-        let plan = &self.0;
+        let plan = &self.plan;
         let quantized = plan.columns.quantized().ok_or(FormatError::TreeShape)?;
-        let QuantizedScratch { projection_hashes, buckets, ctr_values, bins } = scratch;
+        let QuantizedScratch { projection_hashes, buckets, ctr_values, bins, starts } = scratch;
         let hashes = projection_hashes.slice(plan.projections.len())?;
         let bucket_slots = buckets.slice(plan.tables.len())?;
         let ctr_slice = ctr_values.slice(plan.used_ctr.len())?;
-        fill_ctrs(
-            model,
-            plan,
-            row,
-            CtrBuffers {
-                hashes: &mut *hashes,
-                buckets: &mut *bucket_slots,
-                values: &mut *ctr_slice,
-            },
-        )?;
         let cells = bins.slice(quantized.bins.len())?;
+        if let Some(codes) = &self.codes {
+            for (feature, hash) in plan.projections.iter().zip(hashes.iter_mut()) {
+                *hash = model.ctr_feature(*feature)?.projection.hash(row)?;
+            }
+            // Every cached projection and table is referenced by at least one used CTR.
+            for ((table, projection), table_codes) in plan.tables.iter().zip(codes) {
+                let hash = *hashes.get(*projection).ok_or(FormatError::TreeShape)?;
+                table_codes.write(model.ctr_table(*table)?.lookup(hash), &mut *cells)?;
+            }
+        } else {
+            fill_ctrs(
+                model,
+                plan,
+                row,
+                CtrBuffers {
+                    hashes: &mut *hashes,
+                    buckets: &mut *bucket_slots,
+                    values: &mut *ctr_slice,
+                },
+            )?;
+        }
         for (bin, cell) in quantized.bins.iter().zip(cells.iter_mut()) {
             let value = match bin.source {
                 BinSource::Float(slot) => {
@@ -807,6 +979,7 @@ impl QuantizedRow {
                     let hash = row.category(feature)?;
                     bin.category_code(hash)
                 }
+                BinSource::Ctr(_) if self.codes.is_some() => continue,
                 BinSource::Ctr(slot) => {
                     let value = *ctr_slice.get(slot).ok_or(FormatError::TreeShape)?;
                     bin.numeric_code(value)
@@ -821,8 +994,23 @@ impl QuantizedRow {
         let leaves = model.leaves();
         if output.len() == 1_usize {
             let sum = output.first_mut().ok_or(FormatError::TreeShape)?;
+            if let Some(strips) = &self.strips {
+                *sum += strips.sum(cells, starts.slice(cells.len())?, leaves)?;
+                return Ok(());
+            }
             return self.sum_scalar(cells, leaves, sum);
         }
+        self.sum_vector(cells, leaves, output)
+    }
+
+    fn sum_vector(
+        &self,
+        cells: &[u8],
+        leaves: Leaves<'_>,
+        output: &mut [f64],
+    ) -> Result<(), Error> {
+        let plan = &self.plan;
+        let quantized = plan.columns.quantized().ok_or(FormatError::TreeShape)?;
         for (tree, range) in plan.tree_offsets.windows(2).enumerate() {
             let [split_start, split_end] = range else { return Err(FormatError::TreeShape.into()) };
             let splits =
@@ -846,7 +1034,7 @@ impl QuantizedRow {
     }
 
     fn sum_scalar(&self, bins: &[u8], leaves: Leaves<'_>, output: &mut f64) -> Result<(), Error> {
-        let plan = &self.0;
+        let plan = &self.plan;
         let quantized = plan.columns.quantized().ok_or(FormatError::TreeShape)?;
         let count = plan.tree_offsets.len().saturating_sub(1);
         let chunks = count / 4;
@@ -1360,12 +1548,13 @@ mod tests {
     )]
 
     use super::{
-        BLOCK_MAX, BinSource, CompactState, QuantizedInput, QuantizedScratch, ScratchBuffer,
-        block_rows, blocks,
+        BLOCK_MAX, BinSource, BinSplit, CompactState, QuantizedInput, QuantizedScratch, RowStrips,
+        ScratchBuffer, block_rows, blocks,
     };
     use crate::ctr::{CtrFeature, CtrTable, CtrType, CtrValues, Projection};
     use crate::features::Features;
     use crate::hash::{category_hash, combine, sign_extend};
+    use crate::limits::LoadOptions;
     use crate::loss::Loss;
     use crate::model::{FeatureMap, Model, ModelParts, ObliviousTree, ScaleAndBias, Split};
     use crate::row::FeatureRow;
@@ -1761,7 +1950,7 @@ mod tests {
         assert_quantized_matches_generic(&model, std::slice::from_ref(&row));
     }
 
-    fn target_mixed_model() -> Model {
+    fn target_mixed_model(dimension: usize) -> Model {
         let kinds = vec![(FeatureKind::Category, None); 6];
         let table = CtrTable::new(
             vec![(0_u64, 0_u32)],
@@ -1792,20 +1981,24 @@ mod tests {
         let mut splits: Vec<_> =
             (0..6_usize).map(|index| Split::one_hot(feature(index), category_hash("a"))).collect();
         splits.extend((0..4_u32).map(|index| Split::ctr(index, border(0.5))));
-        let leaves: Vec<_> = (0..1024_usize)
+        let leaves: Vec<_> = (0..1024 * dimension)
             .map(|index| {
                 let value = f64::from(u16::try_from(index).expect("leaf index fits u16"));
                 value * 0.001
             })
             .collect();
         let trees = (0..50)
-            .map(|_| ObliviousTree::new(splits.clone(), leaves.clone()).expect("tree is valid"))
+            .map(|_| {
+                ObliviousTree::with_dimension(splits.clone(), leaves.clone(), dimension)
+                    .expect("tree is valid")
+            })
             .collect();
         Model::new(ModelParts {
             trees,
             features: FeatureMap::new(kinds),
-            scale_and_bias: ScaleAndBias::new(1.0, 0.0).expect("scale is finite"),
-            loss: Loss::Rmse,
+            scale_and_bias: ScaleAndBias::with_bias(1.0, vec![0.0; dimension])
+                .expect("scale is finite"),
+            loss: if dimension == 1 { Loss::Rmse } else { Loss::MultiClass },
             ctr_features,
             ctr_tables: vec![table; 4],
             estimated: Vec::new(),
@@ -1835,7 +2028,7 @@ mod tests {
         let model = Model::from_path(format!("{case}/model.cbm")).expect("corpus model loads");
         assert!(model.feature_kernel.is_none(), "the case must exceed the compact kernel");
         let kernel = model.quantized_row.as_ref().expect("the quantized plan is loaded");
-        let quantized = kernel.0.columns.quantized().expect("the columns are quantized");
+        let quantized = kernel.plan.columns.quantized().expect("the columns are quantized");
         let splits_on =
             |source: fn(&BinSource) -> bool| quantized.bins.iter().any(|bin| source(&bin.source));
         assert!(splits_on(|source| matches!(source, BinSource::Estimated(_))), "a text output");
@@ -1846,8 +2039,57 @@ mod tests {
     }
 
     #[test]
+    fn the_strip_of_a_split_holds_the_codes_the_split_matches() {
+        const LAST: u8 = 5;
+        for threshold in 0..=LAST {
+            for one_hot in [false, true] {
+                let split = BinSplit { column: 0, threshold, one_hot };
+                let strip = split.strip(3, 2, &[usize::from(LAST)]).expect("the column is known");
+                assert_eq!((strip.tree, strip.position, strip.column), (3, 2, 0));
+                let held: Vec<_> = (0..=LAST)
+                    .filter(|code| (strip.first..=strip.last).contains(&usize::from(*code)))
+                    .collect();
+                let matched: Vec<_> = (0..=LAST).filter(|code| split.matches(*code)).collect();
+                assert_eq!(held, matched, "threshold {threshold}, one-hot {one_hot}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_row_tables_change_no_bit_and_keep_to_their_budget() {
+        for case in ["text-mixed-wide", "cat-combo-ctr-depth10"] {
+            let case = format!("{}/../../corpus/v1/{case}", env!("CARGO_MANIFEST_DIR"));
+            let file = format!("{case}/model.cbm");
+            let rows = std::fs::read_to_string(format!("{case}/rows.tsv")).expect("corpus rows");
+            let model = Model::from_path(&file).expect("corpus model loads");
+            let kernel = model.quantized_row.as_ref().expect("the quantized plan is loaded");
+            assert!(kernel.strips.is_some(), "{case} must use the strips");
+            assert!(
+                kernel.codes.as_ref().is_some_and(|codes| !codes.is_empty()),
+                "{case} must use the codes of its tables"
+            );
+            let rows = corpus_rows(&model, &rows);
+            assert_quantized_matches_generic(&model, &rows);
+
+            let strips = kernel.strips.as_ref().map_or(0, RowStrips::bytes);
+            let codes = kernel.codes.iter().flatten().map(|table| table.codes.len()).sum::<usize>();
+            let full = strips + codes;
+            for (budget, built) in
+                [(full, (true, true)), (full - 1, (true, false)), (0, (false, false))]
+            {
+                let options = LoadOptions::default().with_max_row_table_bytes(budget);
+                let limited =
+                    Model::from_path_with_options(&file, &options).expect("the model loads");
+                let plan = limited.quantized_row.as_ref().expect("the quantized plan is loaded");
+                assert_eq!((plan.strips.is_some(), plan.codes.is_some()), built, "{budget} bytes");
+                assert_quantized_matches_generic(&limited, &rows);
+            }
+        }
+    }
+
+    #[test]
     fn a_fifty_tree_depth_ten_ctr_model_uses_the_quantized_row() {
-        let model = target_mixed_model();
+        let model = target_mixed_model(1);
         assert_eq!(model.trees(), 50, "the target model has fifty trees");
         assert_eq!(model.max_depth(), 10, "the target model is depth ten");
         assert!(model.quantized_row.is_some(), "the target model uses the quantized row");
@@ -1861,6 +2103,25 @@ mod tests {
         };
         let rows = [build_row("a"), build_row("b"), build_row("unseen"), build_row("a")];
         assert_quantized_matches_generic(&model, &rows);
+    }
+
+    #[test]
+    fn a_multiclass_ctr_model_reads_the_table_codes_and_builds_no_strips() {
+        let model = target_mixed_model(3);
+        let kernel = model.quantized_row.as_ref().expect("the quantized plan is loaded");
+        assert!(kernel.strips.is_none(), "a vector model does not read strips");
+        assert!(kernel.codes.as_ref().is_some_and(|codes| codes.len() == 4), "one per table");
+        let mut generic = model.clone();
+        generic.quantized_row = None;
+        for values in [["a"; 6], ["b"; 6], ["a", "b", "a", "a", "unseen", "a"]] {
+            let row = values.into_iter().fold(Features::new(), Features::cat);
+            let bits = |scores: Vec<f64>| scores.into_iter().map(f64::to_bits).collect::<Vec<_>>();
+            assert_eq!(
+                bits(model.predict_vector_features(&row).expect("quantized scores")),
+                bits(generic.predict_vector_features(&row).expect("generic scores")),
+                "the table codes preserve the vector bits of {values:?}"
+            );
+        }
     }
 
     #[test]
