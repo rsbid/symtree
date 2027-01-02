@@ -8,8 +8,8 @@ putting generated models or extra CI runtime into the repository.
 
 ## Matrix
 
-Eight model types are trained at 1,000, 2,000, 3,000, 5,000 and 10,000 trees
-(40 models in total):
+Nine model types are trained at 1,000, 2,000, 3,000, 5,000 and 10,000 trees
+(45 models in total):
 
 | type | depth | float features | cat features | loss | classes |
 |---|---:|---:|---:|---|---:|
@@ -20,6 +20,7 @@ Eight model types are trained at 1,000, 2,000, 3,000, 5,000 and 10,000 trees
 | `mixed-d6` | 6 | 150 | 16 | Logloss | 2 |
 | `mixed-d8` | 8 | 150 | 16 | Logloss | 2 |
 | `mixed-wide-d6` | 6 | 1,000 | 16 | Logloss | 2 |
+| `mixed-wide-d8` | 8 | 1,000 | 16 | Logloss | 2 |
 | `multiclass-d6` | 6 | 128 | 0 | MultiClass | 3 |
 
 All models use 2,048 deterministic training rows, `border_count = 128`, a fixed
@@ -28,8 +29,9 @@ cardinalities from 8 to 256, `one_hot_max_size = 4` and
 `max_ctr_complexity = 1`. Each case has 2,048 held-out source rows, enough
 feature variation to avoid measuring only one hot row repeated.
 
-The wide model has few splits per feature. It guards the single-row path, which
-must not read a table for every feature when walking the splits costs less.
+The wide models have few splits per feature. They guard the single-row path,
+which must not read a table for every feature when walking the splits costs
+less. The depth-6 and depth-8 wide models exercise the fixed-depth scalar walks.
 
 `gen.py` writes `model.cbm`, `rows.tsv`, `expected.tsv` and `manifest.toml` to
 `target/production-corpus` by default. The directory is ignored by Git. Model
@@ -128,11 +130,11 @@ file, like the golden runs. The generated corpus itself stays out of Git.
 
 ## Current results
 
-[Raw TSV](results/2026-12-30-i5-7600-2p5ghz-3.tsv) · [Run metadata](results/2026-12-30-i5-7600-2p5ghz-3.toml)
+[Raw TSV](results/2027-01-02-i5-7600-2p5ghz-2.tsv) · [Run metadata](results/2027-01-02-i5-7600-2p5ghz-2.toml)
 
-The 0.5.1 working tree was measured on the same 35 models and five
-batch sizes as the baseline, on one logical i5-7600 CPU at 2.5 GHz with turbo
-disabled. All 400 measurements validated against `expected.tsv`.
+The 0.8.0 working tree was measured on all 45 models and five batch sizes on
+one logical i5-7600 CPU at 2.5 GHz with turbo disabled. All 550 measurements
+validated against `expected.tsv`.
 
 See the [current 10,000-tree comparison](../../../README.md#large-models) in the
 project README. The TSV contains every model and batch size.

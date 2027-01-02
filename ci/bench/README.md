@@ -199,12 +199,13 @@ benchmark results are unchanged.
 ## Production-scale matrix
 
 The checked-in corpus tops out at 1,000 trees and mostly uses models under 100
-trees. [`production/`](production/) adds a separate, on-demand matrix of 40
+trees. [`production/`](production/) adds a separate, on-demand matrix of 45
 models from 1,000 to 10,000 trees across float depths 4, 6, 8 and 10, mixed
-float/category/CTR depths 6 and 8, and multiclass depth 6, with 100–256 float
-features and 16 categorical features on mixed cases. It also measures batches
-of 8, 32, 128, 1,024 and 20,000 rows by default and compares the C API with pre-hashed
-categories against symtree's prepared `Features`. Generated models stay under
+float/category/CTR depths 6 and 8, wide mixed depths 6 and 8 with 1,000 float
+features, and multiclass depth 6, with 100–1,000 float features and 16
+categorical features on mixed cases. It also measures batches of 8, 32, 128, 1,024 and 20,000
+rows by default and compares the C API with pre-hashed categories against
+symtree's prepared `Features`. Generated models stay under
 `target/production-corpus`; only a published TSV and its metadata are meant to
 be committed. See [`production/README.md`](production/README.md).
 
@@ -221,11 +222,14 @@ pair of files:
   toolchain versions, participants and the checksum check used to confirm that
   every implementation scored the same rows.
 
-The run behind the current README is `2026-12-30-i5-7600-2p5ghz-5.*`: one pinned
+The run behind the current README is `2027-01-02-i5-7600-2p5ghz-2.*`: one pinned
 logical CPU, `performance` governor with a 2.5 GHz cap and turbo disabled, a 30-second
-warmup and 313 frequency samples, seven participants across 33 cases. It uses the uniform
-checksum boundary, two-pass warmup and raw-repetition columns emitted by the harness.
-Older runs remain in `results/` under their original names.
+warmup and 94 frequency samples, two participants across 34 cases. The production
+results in `production/results/2027-01-02-i5-7600-2p5ghz-2.*` cover all 45 models and
+550 measurements across five batch sizes; the large-model table in the README uses the
+20,000-row measurements. Both runs use the uniform checksum boundary, two-pass warmup
+and raw-repetition columns emitted by the harness. Older runs remain in `results/`
+under their original names.
 
 Published results are reference measurements. The regression gate uses fresh
 baseline and candidate measurements on the same runner. Run every external
@@ -254,7 +258,7 @@ The GitHub Actions `performance` job compares the tested tree with the PR base
 or the commit before the push (`HEAD^` on manual runs). It builds both with the
 same toolchain, pins inference to one logical CPU and runs four A/B pairs,
 reversing the order every pair. It covers all checked-in golden cases, including
-cases added after the baseline, at 20,000 rows and three generated production
+cases added after the baseline, at 20,000 rows and five generated production
 models at 32 and 2,048 rows. Each measurement uses five timed repetitions after
 two warmup passes per mode. Tiny batches below 32 rows are too short for a
 stable cross-process A/B gate and stay in the reference matrix instead.
@@ -271,13 +275,13 @@ numbers meant to be published.
 `bash ci/local-gates.sh` runs the performance gate by default. It compares
 local edits against `HEAD` (or `HEAD^` with a clean checkout) and saves the TSVs
 under `target/performance.*`. Set `PERF_BASE=<rev>` to choose another baseline.
-The checked-in cases always run. The same four production controls as in CI
+The checked-in cases always run. The same five production controls as in CI
 run when they already exist in `target/production-corpus`:
 
 ```bash
 python3 ci/bench/production/gen.py \
     --case prod-float-d10-1000 --case prod-float-d8-2000 --case prod-mixed-d8-1000 \
-    --case prod-mixed-wide-d6-1000
+    --case prod-mixed-wide-d6-1000 --case prod-mixed-wide-d8-1000
 bash ci/local-gates.sh
 ```
 
