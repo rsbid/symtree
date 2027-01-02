@@ -49,9 +49,12 @@ const FEW_LARGE_ROWS: usize = 3;
 /// Most bytes of leaves of a model with categories that keeps [`FEW_ROWS`].
 const FEW_ROWS_LEAF_BYTES: usize = 4 * 1024 * 1024;
 
-/// The same for a small model with categories: a block has little to pay for,
-/// and only a row alone is faster without it.
-const FEW_SMALL_ROWS: usize = 2;
+/// The same for a small model with categories: a block has little to pay for.
+const FEW_SMALL_ROWS: usize = 5;
+
+/// The same for a small model with texts. Most of its work is the tokenizer's,
+/// which both ways do alike.
+const FEW_TEXT_ROWS: usize = 4;
 
 /// The same for a model whose single row is scored by levels, which takes less
 /// time than a walk over the trees.
@@ -105,7 +108,6 @@ impl Model {
     }
 
     /// Fewer mixed rows than this take less time one by one than as a block.
-    /// A short text is mostly tokenizer work, which both ways do alike.
     fn few_feature_rows(&self) -> usize {
         if self.dimension() != 1_usize {
             return 0;
@@ -120,8 +122,11 @@ impl Model {
             let large = self.leaf_bytes() > FEW_ROWS_LEAF_BYTES;
             return if large { FEW_LARGE_ROWS } else { FEW_ROWS };
         }
-        let small = self.feature_kernel.is_some() && !self.features().has_text();
-        if small { FEW_SMALL_ROWS } else { 0 }
+        match (self.feature_kernel.is_some(), self.features().has_text()) {
+            (true, false) => FEW_SMALL_ROWS,
+            (true, true) => FEW_TEXT_ROWS,
+            (false, _) => 0,
+        }
     }
 
     /// Whether a float-only model may take the compact float batch kernel.
@@ -1874,8 +1879,8 @@ mod tests {
 
     use super::{
         BLOCK_MAX, BinSource, BinSplit, CompactState, FEW_LARGE_ROWS, FEW_ROWS, FEW_ROWS_BY_LEVELS,
-        FEW_SMALL_ROWS, QuantizedInput, QuantizedScratch, RowStrips, ScalarWalk, ScratchBuffer,
-        block_rows, blocks, numeric_leaf_index, uniform_depth,
+        FEW_SMALL_ROWS, FEW_TEXT_ROWS, QuantizedInput, QuantizedScratch, RowStrips, ScalarWalk,
+        ScratchBuffer, block_rows, blocks, numeric_leaf_index, uniform_depth,
     };
     use std::path::Path;
 
@@ -1994,7 +1999,7 @@ mod tests {
             ("cat-onehot", FEW_SMALL_ROWS),
             ("cat-combo-ctr-depth10", FEW_ROWS),
             ("text-mixed-wide", FEW_ROWS),
-            ("text-bow", 0),
+            ("text-bow", FEW_TEXT_ROWS),
         ] {
             let model = Model::from_path(corpus.join(case).join("model.cbm")).expect("it loads");
             assert_eq!(model.few_feature_rows(), few, "{case}");
