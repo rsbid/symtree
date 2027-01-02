@@ -14,11 +14,12 @@
 //! leaves in the same order as the single-row kernel.
 
 use crate::error::{Error, FormatError, ShapeError};
-use crate::float_bins::{FloatCells, GROUP_ROWS};
+use crate::float_bins::{FloatCells, GROUP_ROWS, PART_ROWS};
 use crate::leaf_sum::{
     TRIPLE_WINDOW, add_leaf_triples, add_leaf_vectors, add_leaves, add_rest_triples,
+    adds_without_calls,
 };
-use crate::model::{Leaves, Model, Split};
+use crate::model::{Model, Split};
 use crate::types::{FeatureIndex, NanMode};
 
 /// Largest rows per block. The bin matrix of a block is `slots * rows` bytes,
@@ -213,14 +214,24 @@ impl<'model> FloatBatch<'model> {
     /// Binarizes every used feature for every row of the block into its column.
     ///
     /// The rows are read in groups, so a row is still in cache when its next
-    /// feature is read.
+    /// feature is read. A few rows are one group, and the steps around it took
+    /// longer than a small model's own.
     fn fill_bins(&mut self, rows: &[&[f64]]) -> Result<(), Error> {
         let stride = rows.len();
         let Self { slots, bins, .. } = self;
         let total = slots.len().checked_mul(stride).ok_or(FormatError::LimitExceeded)?;
         bins.clear();
         bins.resize(total, 0);
-        let mut buffer = [0.0_f64; GROUP_ROWS];
+        if stride < PART_ROWS {
+            for (index, slot) in slots.iter().enumerate() {
+                let start = index * stride;
+                let cells = bins.get_mut(start..start + stride).ok_or(FormatError::TreeShape)?;
+                FloatCells { nan_mode: slot.nan_mode, borders: &slot.borders, cells }
+                    .search(rows, |row| slot.value(row))?;
+            }
+            return Ok(());
+        }
+        let mut buffer = None;
         for (number, group) in rows.chunks(GROUP_ROWS).enumerate() {
             let first = number * GROUP_ROWS;
             for (slot, column) in slots.iter().zip(bins.chunks_exact_mut(stride.max(1))) {
@@ -246,12 +257,20 @@ impl<'model> FloatBatch<'model> {
         if dimension == 1_usize {
             return self.accumulate_scalar(output, stride);
         }
-        if PADS_TRIPLES && dimension == 3_usize {
+        if PADS_TRIPLES && dimension == 3_usize && !adds_without_calls(stride) {
             return self.accumulate_triples(output, stride);
         }
-        self.accumulate_vector(output, dimension, stride)
+        match dimension {
+            2 => self.accumulate_fixed::<2, 512>(output, stride),
+            3 => self.accumulate_fixed::<3, 768>(output, stride),
+            4 => self.accumulate_fixed::<4, 1024>(output, stride),
+            _ => self.accumulate_vector(output, dimension, stride),
+        }
     }
 
+    /// Out of line, as those below: inside [`Self::score`] the loop over the
+    /// rows has too few registers and reads an address from the stack.
+    #[inline(never)]
     fn accumulate_scalar(&mut self, output: &mut [f64], stride: usize) -> Result<(), Error> {
         let Self { model, tree_offsets, splits, bins, indexes, .. } = self;
         let leaves = model.leaves();
@@ -271,6 +290,7 @@ impl<'model> FloatBatch<'model> {
     }
 
     /// Sum a model with three outputs in vectors of four, the last one unused.
+    #[inline(never)]
     fn accumulate_triples(&mut self, output: &mut [f64], stride: usize) -> Result<(), Error> {
         let Self { model, tree_offsets, splits, bins, indexes, triples, .. } = self;
         triples.clear();
@@ -294,6 +314,29 @@ impl<'model> FloatBatch<'model> {
         Ok(())
     }
 
+    /// Sum a model with `N` outputs, where `LEN` leaf values are 256 leaves.
+    #[inline(never)]
+    fn accumulate_fixed<const N: usize, const LEN: usize>(
+        &mut self,
+        output: &mut [f64],
+        stride: usize,
+    ) -> Result<(), Error> {
+        let Self { model, tree_offsets, splits, bins, indexes, .. } = self;
+        let leaves = model.leaves();
+        for tree in 0..model.trees() {
+            let tree_splits = tree_splits(tree, tree_offsets, splits)?;
+            build_indexes(tree_splits, bins.as_slice(), indexes.as_mut_slice(), stride)?;
+            if let Some(window) = leaves.window::<LEN>(tree) {
+                add_leaf_vectors::<N, _, u8>(window, indexes, output)?;
+                continue;
+            }
+            let values = leaves.tree(tree).ok_or(FormatError::TreeShape)?;
+            add_leaf_vectors::<N, _, u8>(values, indexes, output)?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
     fn accumulate_vector(
         &mut self,
         output: &mut [f64],
@@ -305,21 +348,8 @@ impl<'model> FloatBatch<'model> {
         for tree in 0..model.trees() {
             let tree_splits = tree_splits(tree, tree_offsets, splits)?;
             build_indexes(tree_splits, bins.as_slice(), indexes.as_mut_slice(), stride)?;
-            let handled = match dimension {
-                2 => try_add_vector_window::<2, 512>(leaves, tree, indexes, output)?,
-                3 => try_add_vector_window::<3, 768>(leaves, tree, indexes, output)?,
-                4 => try_add_vector_window::<4, 1024>(leaves, tree, indexes, output)?,
-                _ => false,
-            };
-            if handled {
-                continue;
-            }
-            let leaf_values = leaves.tree(tree).ok_or(FormatError::TreeShape)?;
-            match dimension {
-                2 => add_leaf_vectors::<2, _, u8>(leaf_values, indexes, output)?,
-                3 => add_leaf_vectors::<3, _, u8>(leaf_values, indexes, output)?,
-                _ => add_vector_leaves(leaf_values, indexes, output, dimension)?,
-            }
+            let values = leaves.tree(tree).ok_or(FormatError::TreeShape)?;
+            add_vector_leaves(values, indexes, output, dimension)?;
         }
         Ok(())
     }
@@ -447,19 +477,6 @@ fn build_indexes(
         }
     }
     Ok(())
-}
-
-fn try_add_vector_window<const N: usize, const LEN: usize>(
-    leaves: Leaves<'_>,
-    tree: usize,
-    indexes: &[u8],
-    output: &mut [f64],
-) -> Result<bool, Error> {
-    let Some(window) = leaves.window::<LEN>(tree) else {
-        return Ok(false);
-    };
-    add_leaf_vectors::<N, _, u8>(window, indexes, output)?;
-    Ok(true)
 }
 
 /// Adds one vector tree's leaf block to every row of the block.

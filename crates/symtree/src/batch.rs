@@ -473,6 +473,8 @@ impl BatchRow for Features {
     }
 }
 
+/// Out of line, so the loop over the rows has the registers to itself.
+#[inline(never)]
 fn accumulate_trees<I: LeafIndex>(
     model: &Model,
     plan: &Plan,
@@ -1530,7 +1532,7 @@ fn write_float_columns<T: BatchRow>(
 ) -> Result<(), Error> {
     let Some(quantized) = plan.columns.quantized() else { return Ok(()) };
     let columns = bits.chunks_exact_mut(position.stride);
-    let mut buffer = [0.0_f64; GROUP_ROWS];
+    let mut buffer = None;
     for (bin, column) in quantized.bins.iter().take(quantized.floats).zip(columns) {
         let BinSource::Float(slot) = bin.source else { return Err(FormatError::TreeShape.into()) };
         let slot = plan.float_slots.get(slot).ok_or(FormatError::TreeShape)?;

@@ -12,7 +12,7 @@ use crate::types::{NanMode, narrow_to_f32};
 pub(crate) const GROUP_ROWS: usize = 64;
 
 /// Rows compared with a border together when there is no whole group.
-const PART_ROWS: usize = 16;
+pub(crate) const PART_ROWS: usize = 16;
 
 /// Most borders a value is compared with one by one; past it a binary search
 /// takes fewer steps than the vectorized count.
@@ -28,24 +28,46 @@ pub(crate) struct FloatCells<'cells> {
 impl FloatCells<'_> {
     /// Write the count of borders strictly below the value of each row.
     ///
-    /// The values of many rows are read to `buffer` and counted together: a
-    /// whole group at once, a shorter one in parts of [`PART_ROWS`]. The rows
-    /// after the last part are searched one by one, and so is a feature with
-    /// many borders. Fewer rows than a part are searched without the buffer: a
-    /// wide model would pay for it once per feature.
+    /// Fewer rows than a part are searched one by one without the buffer: a
+    /// wide model would pay for it once per feature, and a small one for the
+    /// zeros it starts with. So are the rows of a feature with many borders.
+    #[inline]
     pub(crate) fn write<T>(
         self,
         rows: &[T],
-        buffer: &mut [f64; GROUP_ROWS],
+        buffer: &mut Option<[f64; GROUP_ROWS]>,
+        read: impl Fn(&T) -> Result<f64, ShapeError>,
+    ) -> Result<(), Error> {
+        if rows.len() >= PART_ROWS && self.borders.len() <= COUNTED_BORDERS {
+            return self.write_counts(rows, buffer, read);
+        }
+        self.search(rows, read)
+    }
+
+    /// [`Self::write`] for fewer rows than [`PART_ROWS`].
+    #[inline]
+    pub(crate) fn search<T>(
+        self,
+        rows: &[T],
+        read: impl Fn(&T) -> Result<f64, ShapeError>,
+    ) -> Result<(), Error> {
+        for (cell, row) in self.cells.iter_mut().zip(rows) {
+            *cell = search(read(row)?, self.nan_mode, self.borders)?;
+        }
+        Ok(())
+    }
+
+    /// Read the values of many rows to `buffer` and count them together: a
+    /// whole group at once, a shorter one in parts of [`PART_ROWS`]. The rows
+    /// after the last part are searched one by one.
+    fn write_counts<T>(
+        self,
+        rows: &[T],
+        buffer: &mut Option<[f64; GROUP_ROWS]>,
         read: impl Fn(&T) -> Result<f64, ShapeError>,
     ) -> Result<(), Error> {
         let Self { nan_mode, borders, cells } = self;
-        if rows.len() < PART_ROWS || borders.len() > COUNTED_BORDERS {
-            for (cell, row) in cells.iter_mut().zip(rows) {
-                *cell = search(read(row)?, nan_mode, borders)?;
-            }
-            return Ok(());
-        }
+        let buffer = buffer.get_or_insert([0.0_f64; GROUP_ROWS]);
         // The places after the last row keep what they held, and are not read.
         for (value, row) in buffer.iter_mut().zip(rows) {
             *value = read(row)?;

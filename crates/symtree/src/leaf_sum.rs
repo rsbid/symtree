@@ -3,32 +3,43 @@
 //! Every row reads the leaf its index selects. A loop over the rows is easy to
 //! vectorize, and with AVX-512 enabled the compiler reads the leaves with a
 //! gather instruction. Measured on an Ice Lake server, that loop took about
-//! five times as long as one with separate loads. So the rows are added in
-//! groups of a fixed size by a function that stays out of line: its loop is
-//! unrolled before the vectorizer runs, and no loop over the rows is left to
-//! turn into a gather. The rows after the last group are added by smaller calls
-//! of the same kind.
+//! five times as long as one with separate loads. So with AVX-512 the rows are
+//! added in groups of a fixed size by a function that stays out of line: its
+//! loop is unrolled before the vectorizer runs, and no loop over the rows is
+//! left to turn into a gather. The rows after the last group are added by
+//! smaller calls of the same kind. Without AVX-512 one output needs no groups;
+//! several outputs are added by groups too, which took less time from
+//! [`FEW`] rows on.
 
 use crate::error::FormatError;
 
 /// Rows of one group.
 const GROUP: usize = 8;
 
-/// Fewer rows than this are added without a call where the compiler has no
-/// gather to turn the loop into.
+/// Fewer rows than this are added to several outputs without a call.
 const FEW: usize = 16;
+
+/// Whether the compiler turns a plain loop over the rows into gathers, which
+/// take longer than the loads they replace.
+const GATHERS: bool = cfg!(target_feature = "avx512f");
+
+/// Whether `rows` are few enough to add several outputs without a call.
+#[inline]
+pub(crate) const fn adds_without_calls(rows: usize) -> bool {
+    rows < FEW && !GATHERS
+}
 
 /// Add the leaf each index selects to the sum of its row.
 ///
 /// With `leaves` of a fixed size that every index fits, the compiler drops the
 /// check of the index.
+#[inline]
 pub(crate) fn add_leaves<T: AsRef<[f64]> + ?Sized, I: Copy + Into<usize>>(
     leaves: &T,
     indexes: &[I],
     sums: &mut [f64],
 ) -> Result<(), FormatError> {
-    if sums.len() < FEW && !cfg!(target_feature = "avx512f") {
-        // A few rows take less time than the calls, and there is no gather.
+    if !GATHERS {
         let mut sum_groups = sums.chunks_exact_mut(4);
         let mut index_groups = indexes.chunks_exact(4);
         for (sum_group, index_group) in (&mut sum_groups).zip(&mut index_groups) {
@@ -36,6 +47,15 @@ pub(crate) fn add_leaves<T: AsRef<[f64]> + ?Sized, I: Copy + Into<usize>>(
         }
         return add_rows(leaves, index_groups.remainder(), sum_groups.into_remainder());
     }
+    add_leaves_by_groups(leaves, indexes, sums)
+}
+
+/// [`add_leaves`] with no loop over the rows that a gather could replace.
+fn add_leaves_by_groups<T: AsRef<[f64]> + ?Sized, I: Copy + Into<usize>>(
+    leaves: &T,
+    indexes: &[I],
+    sums: &mut [f64],
+) -> Result<(), FormatError> {
     let (rest, sum_rest) = add_groups::<GROUP, _, _>(leaves, indexes, sums)?;
     let (rest, sum_rest) = add_groups::<4, _, _>(leaves, rest, sum_rest)?;
     add_groups::<1, _, _>(leaves, rest, sum_rest).map(|_rest| ())
@@ -82,11 +102,18 @@ fn add_group<const ROWS: usize, T: AsRef<[f64]> + ?Sized, I: Copy + Into<usize>>
 
 /// Add the `N` leaves each index selects to the `N` sums of its row. As in
 /// [`add_leaves`], `leaves` of a fixed size need no check of the index.
+#[inline]
 pub(crate) fn add_leaf_vectors<const N: usize, T: AsRef<[f64]> + ?Sized, I: Copy + Into<usize>>(
     leaves: &T,
     indexes: &[I],
     sums: &mut [f64],
 ) -> Result<(), FormatError> {
+    if adds_without_calls(indexes.len()) {
+        for (row, index) in sums.chunks_exact_mut(N).zip(indexes) {
+            add_vector::<N>(leaves.as_ref(), (*index).into(), row)?;
+        }
+        return Ok(());
+    }
     let mut sum_groups = sums.chunks_exact_mut(GROUP * N);
     let mut index_groups = indexes.chunks_exact(GROUP);
     for (sum_group, index_group) in (&mut sum_groups).zip(&mut index_groups) {
@@ -192,7 +219,8 @@ mod tests {
     )]
 
     use super::{
-        GROUP, TRIPLE_WINDOW, add_leaf_triples, add_leaf_vectors, add_leaves, add_rest_triples,
+        GROUP, TRIPLE_WINDOW, add_leaf_triples, add_leaf_vectors, add_leaves, add_leaves_by_groups,
+        add_rest_triples,
     };
     use crate::error::FormatError;
 
@@ -224,8 +252,11 @@ mod tests {
                 .zip(&rows_indexes)
                 .map(|(sum, index)| sum + table.get(usize::from(*index)).expect("a leaf"))
                 .collect();
+            let mut grouped = sums.clone();
             add_leaves(table.as_slice(), &rows_indexes, &mut sums).expect("indexes are in range");
             assert_eq!(bits(&sums), bits(&expected), "{rows} rows");
+            add_leaves_by_groups(table.as_slice(), &rows_indexes, &mut grouped).expect("in range");
+            assert_eq!(bits(&grouped), bits(&expected), "{rows} rows by groups");
         }
     }
 
@@ -279,6 +310,8 @@ mod tests {
             let mut sums = vec![0.0; GROUP + 2];
             let scalar = add_leaves(table.as_slice(), &rows_indexes, &mut sums);
             assert!(matches!(scalar, Err(FormatError::TreeShape)), "row {position}");
+            let grouped = add_leaves_by_groups(table.as_slice(), &rows_indexes, &mut sums);
+            assert!(matches!(grouped, Err(FormatError::TreeShape)), "grouped row {position}");
             let mut pairs = vec![0.0; 2 * (GROUP + 2)];
             let vector = add_leaf_vectors::<1, _, u8>(table.as_slice(), &rows_indexes, &mut pairs);
             assert!(matches!(vector, Err(FormatError::TreeShape)), "vector row {position}");
