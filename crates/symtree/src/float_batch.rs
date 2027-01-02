@@ -602,18 +602,34 @@ mod tests {
     fn the_compact_kernel_keeps_the_f32_boundary_and_nan_modes() {
         let next = f32::from_bits(0.5_f32.to_bits() + 1);
         let midpoint = f64::from(next).midpoint(0.5);
-        let values = [0.5_f64, midpoint, f64::from(next), f64::NAN];
+        let values = [0.5_f64, midpoint, f64::from(next), f64::NAN].map(|value| [value]);
         for (mode, nan_leaf) in [(NanMode::Min, 1.0_f64), (NanMode::Max, 2.0)] {
             let split = Split::float(feature(0), border(0.5), mode);
             let model = model_with(vec![vec![split]], vec![vec![1.0, 2.0]], 1);
-            let rows = values.map(|value| [value]);
-            let refs: Vec<&[f64]> = rows.iter().map(<[f64; 1]>::as_slice).collect();
-            let scores = score(&model, &refs);
-            assert_eq!(
-                scores.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
-                [1.0, 1.0, 2.0, nan_leaf].map(f64::to_bits),
-                "compact predictions with {mode:?}"
-            );
+            let leaves = [1.0, 1.0, 2.0, nan_leaf].map(f64::to_bits);
+            // Searched rows, a counted part, a counted group, and both with a
+            // rest; the shift puts each value at every place, the rest too.
+            for (rows, shift) in [4, 16, 19, GROUP_ROWS, GROUP_ROWS + 1]
+                .into_iter()
+                .flat_map(|rows| (0..4).map(move |shift| (rows, shift)))
+            {
+                let block: Vec<&[f64]> = values
+                    .iter()
+                    .cycle()
+                    .skip(shift)
+                    .take(rows)
+                    .map(<[f64; 1]>::as_slice)
+                    .collect();
+                let mut batch =
+                    FloatBatch::new(&model).expect("the plan builds").expect("float model");
+                let mut scores = vec![0.0; rows];
+                batch.score(&block, &mut scores, 1).expect("rows are valid");
+                assert_eq!(
+                    scores.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
+                    leaves.iter().copied().cycle().skip(shift).take(rows).collect::<Vec<_>>(),
+                    "{rows} rows from {shift} with {mode:?}"
+                );
+            }
         }
     }
 
