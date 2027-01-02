@@ -68,9 +68,10 @@ fn add_group<T: AsRef<[f64]> + ?Sized, I: Copy + Into<usize>>(
     Ok(())
 }
 
-/// Add the `N` leaves each index selects to the `N` sums of its row.
-pub(crate) fn add_leaf_vectors<const N: usize, I: Copy + Into<usize>>(
-    leaves: &[f64],
+/// Add the `N` leaves each index selects to the `N` sums of its row. As in
+/// [`add_leaves`], `leaves` of a fixed size need no check of the index.
+pub(crate) fn add_leaf_vectors<const N: usize, T: AsRef<[f64]> + ?Sized, I: Copy + Into<usize>>(
+    leaves: &T,
     indexes: &[I],
     sums: &mut [f64],
 ) -> Result<(), FormatError> {
@@ -78,24 +79,79 @@ pub(crate) fn add_leaf_vectors<const N: usize, I: Copy + Into<usize>>(
     let mut index_groups = indexes.chunks_exact(GROUP);
     for (sum_group, index_group) in (&mut sum_groups).zip(&mut index_groups) {
         let index_group = index_group.try_into().map_err(|_error| FormatError::TreeShape)?;
-        add_vector_group::<N, I>(leaves, index_group, sum_group)?;
+        add_vector_group::<N, T, I>(leaves, index_group, sum_group)?;
     }
     let rows = sum_groups.into_remainder().chunks_exact_mut(N);
     for (row, index) in rows.zip(index_groups.remainder()) {
-        add_vector::<N>(leaves, (*index).into(), row)?;
+        add_vector::<N>(leaves.as_ref(), (*index).into(), row)?;
     }
     Ok(())
 }
 
 #[inline(never)]
-fn add_vector_group<const N: usize, I: Copy + Into<usize>>(
-    leaves: &[f64],
+fn add_vector_group<const N: usize, T: AsRef<[f64]> + ?Sized, I: Copy + Into<usize>>(
+    leaves: &T,
     indexes: &[I; GROUP],
     sums: &mut [f64],
 ) -> Result<(), FormatError> {
     for (row, index) in indexes.iter().enumerate() {
         let row = sums.get_mut(row * N..row * N + N).ok_or(FormatError::TreeShape)?;
-        add_vector::<N>(leaves, (*index).into(), row)?;
+        add_vector::<N>(leaves.as_ref(), (*index).into(), row)?;
+    }
+    Ok(())
+}
+
+/// The leaves of a tree with three outputs that a byte selects, and one value
+/// more: the last leaf is read as four values too.
+pub(crate) const TRIPLE_WINDOW: usize = 256 * 3 + 1;
+
+/// Add the three leaves each index selects, and the value after them, to the
+/// four sums of its row. The fourth sum means nothing.
+pub(crate) fn add_leaf_triples(
+    leaves: &[f64; TRIPLE_WINDOW],
+    indexes: &[u8],
+    sums: &mut [[f64; 4]],
+) -> Result<(), FormatError> {
+    let mut sum_groups = sums.chunks_exact_mut(GROUP);
+    let mut index_groups = indexes.chunks_exact(GROUP);
+    for (sum_group, index_group) in (&mut sum_groups).zip(&mut index_groups) {
+        let sum_group = sum_group.try_into().map_err(|_error| FormatError::TreeShape)?;
+        let index_group: &[u8; GROUP] =
+            index_group.try_into().map_err(|_error| FormatError::TreeShape)?;
+        add_triple_group(leaves, *index_group, sum_group)?;
+    }
+    add_rest_triples(leaves, index_groups.remainder(), sum_groups.into_remainder())
+}
+
+#[inline(never)]
+fn add_triple_group(
+    leaves: &[f64; TRIPLE_WINDOW],
+    indexes: [u8; GROUP],
+    sums: &mut [[f64; 4]; GROUP],
+) -> Result<(), FormatError> {
+    for (row, index) in sums.iter_mut().zip(indexes) {
+        let start = usize::from(index) * 3;
+        let values = leaves.get(start..start + 4).ok_or(FormatError::TreeShape)?;
+        let values: &[f64; 4] = values.try_into().map_err(|_error| FormatError::TreeShape)?;
+        for (sum, value) in row.iter_mut().zip(values) {
+            *sum += *value;
+        }
+    }
+    Ok(())
+}
+
+/// [`add_leaf_triples`] for leaves with no value after the last one.
+pub(crate) fn add_rest_triples(
+    leaves: &[f64],
+    indexes: &[u8],
+    sums: &mut [[f64; 4]],
+) -> Result<(), FormatError> {
+    for (row, index) in sums.iter_mut().zip(indexes) {
+        let start = usize::from(*index) * 3;
+        let values = leaves.get(start..start + 3).ok_or(FormatError::TreeShape)?;
+        for (sum, value) in row.iter_mut().zip(values) {
+            *sum += *value;
+        }
     }
     Ok(())
 }
@@ -123,7 +179,9 @@ mod tests {
         reason = "test literals are exact and a panic is a failed test"
     )]
 
-    use super::{GROUP, add_leaf_vectors, add_leaves};
+    use super::{
+        GROUP, TRIPLE_WINDOW, add_leaf_triples, add_leaf_vectors, add_leaves, add_rest_triples,
+    };
     use crate::error::FormatError;
 
     /// Leaf `k` is `0.1 * k`, so a wrong leaf or a wrong order changes bits.
@@ -170,8 +228,33 @@ mod tests {
             });
             let expected: Vec<f64> =
                 sums.iter().zip(picked).map(|(sum, leaf)| sum + leaf).collect();
-            add_leaf_vectors::<3, u8>(&table, &rows_indexes, &mut sums).expect("in range");
+            add_leaf_vectors::<3, _, u8>(table.as_slice(), &rows_indexes, &mut sums)
+                .expect("in range");
             assert_eq!(bits(&sums), bits(&expected), "{rows} rows");
+        }
+    }
+
+    #[test]
+    fn three_sums_kept_as_four_are_the_sums_of_three() {
+        let table = leaves(u32::try_from(TRIPLE_WINDOW).expect("a small table"));
+        let window = table.as_slice().try_into().expect("a whole window");
+        for rows in 0..=GROUP * 3 {
+            let mut rows_indexes = indexes(rows, u8::MAX);
+            if let Some(last) = rows_indexes.last_mut() {
+                *last = u8::MAX;
+            }
+            let mut expected = vec![0.0; 3 * rows];
+            add_leaf_vectors::<3, _, u8>(table.as_slice(), &rows_indexes, &mut expected)
+                .expect("in range");
+            let (mut padded, mut rest) = (vec![[0.0; 4]; rows], vec![[0.0; 4]; rows]);
+            add_leaf_triples(window, &rows_indexes, &mut padded).expect("in range");
+            let exact = table.split_last().expect("a table").1;
+            add_rest_triples(exact, &rows_indexes, &mut rest).expect("in range");
+            for sums in [padded, rest] {
+                let triples: Vec<f64> =
+                    sums.iter().flat_map(|row| row.iter().take(3).copied()).collect();
+                assert_eq!(bits(&triples), bits(&expected), "{rows} rows");
+            }
         }
     }
 
@@ -185,7 +268,7 @@ mod tests {
             let scalar = add_leaves(table.as_slice(), &rows_indexes, &mut sums);
             assert!(matches!(scalar, Err(FormatError::TreeShape)), "row {position}");
             let mut pairs = vec![0.0; 2 * (GROUP + 2)];
-            let vector = add_leaf_vectors::<1, u8>(&table, &rows_indexes, &mut pairs);
+            let vector = add_leaf_vectors::<1, _, u8>(table.as_slice(), &rows_indexes, &mut pairs);
             assert!(matches!(vector, Err(FormatError::TreeShape)), "vector row {position}");
         }
     }

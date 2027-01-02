@@ -14,7 +14,9 @@
 //! leaves in the same order as the single-row kernel.
 
 use crate::error::{Error, FormatError, ShapeError};
-use crate::leaf_sum::{add_leaf_vectors, add_leaves};
+use crate::leaf_sum::{
+    TRIPLE_WINDOW, add_leaf_triples, add_leaf_vectors, add_leaves, add_rest_triples,
+};
 use crate::model::{Leaves, Model, Split};
 use crate::types::{FeatureIndex, NanMode, narrow_to_f32};
 
@@ -34,6 +36,11 @@ const BIN_ROWS: usize = 64;
 /// Most borders a value is compared with one by one; past it a binary search
 /// takes fewer steps than the vectorized count.
 const COUNTED_BORDERS: usize = 64;
+
+/// Whether three outputs are summed as four. With registers of 256 bits that is
+/// one addition for a row; with 128 bits it is two, and one of three values
+/// costs less.
+const PADS_TRIPLES: bool = cfg!(target_feature = "avx");
 
 /// Largest tree the byte-index kernel handles.
 pub(crate) const MAX_DEPTH: usize = 8_usize;
@@ -91,6 +98,8 @@ pub(crate) struct FloatBatch<'model> {
     bins: Vec<u8>,
     /// One leaf index per row of the current block.
     indexes: Vec<u8>,
+    /// The sums of a model with three outputs, see [`PADS_TRIPLES`].
+    triples: Vec<[f64; 4]>,
 }
 
 impl<'model> FloatBatch<'model> {
@@ -124,6 +133,7 @@ impl<'model> FloatBatch<'model> {
             forbidden,
             bins: Vec::new(),
             indexes: Vec::new(),
+            triples: Vec::new(),
         }))
     }
 
@@ -224,6 +234,9 @@ impl<'model> FloatBatch<'model> {
         if dimension == 1_usize {
             return self.accumulate_scalar(output, stride);
         }
+        if PADS_TRIPLES && dimension == 3_usize {
+            return self.accumulate_triples(output, stride);
+        }
         self.accumulate_vector(output, dimension, stride)
     }
 
@@ -241,6 +254,30 @@ impl<'model> FloatBatch<'model> {
             }
             let values = leaves.tree(tree).ok_or(FormatError::TreeShape)?;
             add_leaves(values, indexes, output)?;
+        }
+        Ok(())
+    }
+
+    /// Sum a model with three outputs in vectors of four, the last one unused.
+    fn accumulate_triples(&mut self, output: &mut [f64], stride: usize) -> Result<(), Error> {
+        let Self { model, tree_offsets, splits, bins, indexes, triples, .. } = self;
+        triples.clear();
+        triples.resize(stride, [0.0_f64; 4]);
+        let leaves = model.leaves();
+        for tree in 0..model.trees() {
+            let tree_splits = tree_splits(tree, tree_offsets, splits)?;
+            build_indexes(tree_splits, bins.as_slice(), indexes.as_mut_slice(), stride)?;
+            if let Some(window) = leaves.window::<TRIPLE_WINDOW>(tree) {
+                add_leaf_triples(window, indexes, triples)?;
+                continue;
+            }
+            let values = leaves.tree(tree).ok_or(FormatError::TreeShape)?;
+            add_rest_triples(values, indexes, triples)?;
+        }
+        for (row, sums) in output.chunks_exact_mut(3).zip(triples) {
+            for (value, sum) in row.iter_mut().zip(sums) {
+                *value = *sum;
+            }
         }
         Ok(())
     }
@@ -267,8 +304,8 @@ impl<'model> FloatBatch<'model> {
             }
             let leaf_values = leaves.tree(tree).ok_or(FormatError::TreeShape)?;
             match dimension {
-                2 => add_leaf_vectors::<2, u8>(leaf_values, indexes, output)?,
-                3 => add_leaf_vectors::<3, u8>(leaf_values, indexes, output)?,
+                2 => add_leaf_vectors::<2, _, u8>(leaf_values, indexes, output)?,
+                3 => add_leaf_vectors::<3, _, u8>(leaf_values, indexes, output)?,
                 _ => add_vector_leaves(leaf_values, indexes, output, dimension)?,
             }
         }
@@ -409,7 +446,7 @@ fn try_add_vector_window<const N: usize, const LEN: usize>(
     let Some(window) = leaves.window::<LEN>(tree) else {
         return Ok(false);
     };
-    add_leaf_vectors::<N, u8>(window, indexes, output)?;
+    add_leaf_vectors::<N, _, u8>(window, indexes, output)?;
     Ok(true)
 }
 
@@ -635,6 +672,51 @@ mod tests {
                 check_sizes(&stumps(borders, mode), &values, &format!("{borders}, {mode:?}"));
             }
         }
+    }
+
+    #[test]
+    fn two_to_five_outputs_match_the_single_row_path() {
+        for outputs in 2..=5_u32 {
+            let model = vector_model((0..300).map(|tree| vector_tree(tree, outputs)), outputs);
+            let rows: Vec<[f64; 3]> =
+                (0..130_u32).map(|row| [row % 9, row % 5, row % 3].map(f64::from)).collect();
+            let refs: Vec<&[f64]> = rows.iter().map(<[f64; 3]>::as_slice).collect();
+            let mut batch = FloatBatch::new(&model).expect("the plan builds").expect("float model");
+            let width = usize::try_from(outputs).expect("small");
+            let mut scores = vec![0.0; rows.len() * width];
+            batch.score(&refs, &mut scores, width).expect("rows are valid");
+            for (row, sums) in rows.iter().zip(scores.chunks_exact(width)) {
+                let single = model.predict_vector(row).expect("row is valid");
+                let bits = |values: &[f64]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(sums), bits(single.as_slice()), "{outputs} outputs, {row:?}");
+            }
+        }
+    }
+
+    /// A tree of depth 0 to 3, every leaf value of its own.
+    fn vector_tree(tree: u32, outputs: u32) -> ObliviousTree {
+        let depth = usize::try_from(tree % 4).expect("small");
+        let splits = (0..depth)
+            .map(|level| Split::float(feature(level), border(f64::from(tree % 7)), NanMode::Min))
+            .collect();
+        let leaves = (0..outputs << depth).map(|leaf| f64::from(tree + leaf) / 7.0).collect();
+        let width = usize::try_from(outputs).expect("small");
+        ObliviousTree::with_dimension(splits, leaves, width).expect("test tree is valid")
+    }
+
+    fn vector_model(trees: impl Iterator<Item = ObliviousTree>, outputs: u32) -> Model {
+        let classes = usize::try_from(outputs).expect("small");
+        Model::new(ModelParts {
+            trees: trees.collect(),
+            features: FeatureMap::new(vec![(FeatureKind::Float(NanMode::Min), None); 3]),
+            scale_and_bias: ScaleAndBias::with_bias(1.0, vec![0.25; classes]).expect("finite"),
+            loss: Loss::MultiClass,
+            ctr_features: Vec::new(),
+            ctr_tables: Vec::new(),
+            estimated: Vec::new(),
+            text: None,
+        })
+        .expect("model is valid")
     }
 
     #[test]

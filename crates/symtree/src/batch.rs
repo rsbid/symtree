@@ -20,7 +20,7 @@ use crate::error::{Error, FormatError, ShapeError};
 use crate::features::Features;
 use crate::float_batch::FloatBatch;
 use crate::float_kernel::{FloatKernel, STACK_BINS};
-use crate::leaf_sum::add_leaves;
+use crate::leaf_sum::{add_leaf_vectors, add_leaves};
 use crate::model::{Leaves, Model, Split};
 use crate::row::{FeatureRow, FloatRow, Row};
 use crate::strips::{StripSplit, Strips};
@@ -1619,8 +1619,12 @@ fn gather<I: LeafIndex>(
     output: &mut [f64],
     dimension: usize,
 ) -> Result<(), Error> {
-    if dimension == 1 {
-        return Ok(add_leaves(leaf_values, indexes, output)?);
+    match dimension {
+        1 => return Ok(add_leaves(leaf_values, indexes, output)?),
+        2 => return Ok(add_leaf_vectors::<2, _, I>(leaf_values, indexes, output)?),
+        3 => return Ok(add_leaf_vectors::<3, _, I>(leaf_values, indexes, output)?),
+        4 => return Ok(add_leaf_vectors::<4, _, I>(leaf_values, indexes, output)?),
+        _ => {}
     }
     for (row, index) in indexes.iter().enumerate() {
         let leaf = index.position();
