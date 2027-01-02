@@ -7,6 +7,24 @@ All notable changes to this project are documented here. The format follows
 Predictions are part of the public contract: a change that moves the number produced for an
 existing model is a minor release before 1.0, with a `BREAKING CHANGE:` note.
 
+## [0.8.1] - 2027-01-02
+
+Faster single-row scoring for uniform-depth large models and refreshed benchmark tables.
+Predictions and accepted models are unchanged; zero dependencies and Rust 1.85 are unchanged.
+
+### Performance
+
+- Scalar single-row scoring uses fixed-depth leaf walks when all trees have depth 6 or 8
+  and no split is one-hot. Large mixed depth-6 and depth-8 models score about 25% faster
+  on a single row. Existing predictions and the golden corpus are unchanged.
+- Add the `mixed-wide-d8` production benchmark model and publish 45-model comparison tables
+  on the fixed-frequency benchmark host.
+
+### Added
+
+- The production benchmark matrix now has nine model types and 45 cases; CI and local
+  controls include the depth-6 and depth-8 wide models.
+
 ## [0.8.0] - 2027-01-01
 
 This release of `symtree` and `symtree-cli` speeds up single-row scoring for large text and
