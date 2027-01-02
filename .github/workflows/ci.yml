@@ -76,13 +76,15 @@ jobs:
           bash ci/bench/regression.sh measure "$build/baseline" "$build/candidate" \
             "$build/golden" "$output/golden" 20000
           bash ci/bench/regression.sh measure "$build/baseline" "$build/candidate" \
+            "$build/golden" "$output/golden-small" 4 7 8 15 16
+          bash ci/bench/regression.sh measure "$build/baseline" "$build/candidate" \
             "$RUNNER_TEMP/perf-corpus" "$output/production" 32 2048
 
       - name: Check latency and allocation regressions
         shell: bash
         run: |
           status=0
-          for suite in golden production; do
+          for suite in golden golden-small production; do
             printf '### Performance: %s\n\n```\n' "$suite" >> "$GITHUB_STEP_SUMMARY"
             python ci/bench/regression.py "$RUNNER_TEMP/performance/$suite" \
               2>&1 | tee -a "$GITHUB_STEP_SUMMARY" || status=1
