@@ -6,66 +6,78 @@
 //! five times as long as one with separate loads. So the rows are added in
 //! groups of a fixed size by a function that stays out of line: its loop is
 //! unrolled before the vectorizer runs, and no loop over the rows is left to
-//! turn into a gather.
+//! turn into a gather. The rows after the last group are added by smaller calls
+//! of the same kind.
 
 use crate::error::FormatError;
 
 /// Rows of one group.
 const GROUP: usize = 8;
 
+/// Fewer rows than this are added without a call where the compiler has no
+/// gather to turn the loop into.
+const FEW: usize = 16;
+
 /// Add the leaf each index selects to the sum of its row.
 ///
 /// With `leaves` of a fixed size that every index fits, the compiler drops the
 /// check of the index.
-pub(crate) fn add_leaves<T: AsRef<[f64]> + ?Sized, I: Copy + Default + Into<usize>>(
+pub(crate) fn add_leaves<T: AsRef<[f64]> + ?Sized, I: Copy + Into<usize>>(
     leaves: &T,
     indexes: &[I],
     sums: &mut [f64],
 ) -> Result<(), FormatError> {
-    let mut sum_groups = sums.chunks_exact_mut(GROUP);
-    let mut index_groups = indexes.chunks_exact(GROUP);
-    for (sum_group, index_group) in (&mut sum_groups).zip(&mut index_groups) {
-        let sum_group = sum_group.try_into().map_err(|_error| FormatError::TreeShape)?;
-        let index_group = index_group.try_into().map_err(|_error| FormatError::TreeShape)?;
-        add_group(leaves, index_group, sum_group)?;
+    if sums.len() < FEW && !cfg!(target_feature = "avx512f") {
+        // A few rows take less time than the calls, and there is no gather.
+        let mut sum_groups = sums.chunks_exact_mut(4);
+        let mut index_groups = indexes.chunks_exact(4);
+        for (sum_group, index_group) in (&mut sum_groups).zip(&mut index_groups) {
+            add_rows(leaves, index_group, sum_group)?;
+        }
+        return add_rows(leaves, index_groups.remainder(), sum_groups.into_remainder());
     }
-    add_rest(leaves, index_groups.remainder(), sum_groups.into_remainder())
+    let (rest, sum_rest) = add_groups::<GROUP, _, _>(leaves, indexes, sums)?;
+    let (rest, sum_rest) = add_groups::<4, _, _>(leaves, rest, sum_rest)?;
+    add_groups::<1, _, _>(leaves, rest, sum_rest).map(|_rest| ())
 }
 
-/// Add the rows after the last whole group, as a group padded with leaf 0.
-fn add_rest<T: AsRef<[f64]> + ?Sized, I: Copy + Default + Into<usize>>(
+#[inline]
+fn add_rows<T: AsRef<[f64]> + ?Sized, I: Copy + Into<usize>>(
     leaves: &T,
     indexes: &[I],
     sums: &mut [f64],
-) -> Result<(), FormatError> {
-    if sums.is_empty() {
-        return Ok(());
-    }
-    let mut index_group = [I::default(); GROUP];
-    let mut sum_group = [0.0_f64; GROUP];
-    for (slot, index) in index_group.iter_mut().zip(indexes) {
-        *slot = *index;
-    }
-    for (slot, sum) in sum_group.iter_mut().zip(&*sums) {
-        *slot = *sum;
-    }
-    add_group(leaves, &index_group, &mut sum_group)?;
-    for (sum, slot) in sums.iter_mut().zip(sum_group) {
-        *sum = slot;
-    }
-    Ok(())
-}
-
-#[inline(never)]
-fn add_group<T: AsRef<[f64]> + ?Sized, I: Copy + Into<usize>>(
-    leaves: &T,
-    indexes: &[I; GROUP],
-    sums: &mut [f64; GROUP],
 ) -> Result<(), FormatError> {
     for (sum, index) in sums.iter_mut().zip(indexes) {
         *sum += *leaves.as_ref().get((*index).into()).ok_or(FormatError::TreeShape)?;
     }
     Ok(())
+}
+
+/// Add the whole groups of `ROWS` rows and return the rows after them.
+#[inline]
+fn add_groups<'rows, const ROWS: usize, T: AsRef<[f64]> + ?Sized, I: Copy + Into<usize>>(
+    leaves: &T,
+    indexes: &'rows [I],
+    sums: &'rows mut [f64],
+) -> Result<(&'rows [I], &'rows mut [f64]), FormatError> {
+    let mut sum_groups = sums.chunks_exact_mut(ROWS);
+    let mut index_groups = indexes.chunks_exact(ROWS);
+    for (sum_group, index_group) in (&mut sum_groups).zip(&mut index_groups) {
+        let sum_group: &mut [f64; ROWS] =
+            sum_group.try_into().map_err(|_error| FormatError::TreeShape)?;
+        let index_group = index_group.try_into().map_err(|_error| FormatError::TreeShape)?;
+        add_group(leaves, index_group, sum_group)?;
+    }
+    Ok((index_groups.remainder(), sum_groups.into_remainder()))
+}
+
+#[inline(never)]
+fn add_group<const ROWS: usize, T: AsRef<[f64]> + ?Sized, I: Copy + Into<usize>>(
+    leaves: &T,
+    indexes: &[I; ROWS],
+    sums: &mut [f64; ROWS],
+) -> Result<(), FormatError> {
+    add_rows(leaves, indexes, sums)
 }
 
 /// Add the `N` leaves each index selects to the `N` sums of its row. As in

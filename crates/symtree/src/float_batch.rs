@@ -14,7 +14,7 @@
 //! leaves in the same order as the single-row kernel.
 
 use crate::error::{Error, FormatError, ShapeError};
-use crate::float_bins::{GROUP_ROWS, read_group, write_bins};
+use crate::float_bins::{FloatCells, GROUP_ROWS};
 use crate::leaf_sum::{
     TRIPLE_WINDOW, add_leaf_triples, add_leaf_vectors, add_leaves, add_rest_triples,
 };
@@ -220,14 +220,17 @@ impl<'model> FloatBatch<'model> {
         let total = slots.len().checked_mul(stride).ok_or(FormatError::LimitExceeded)?;
         bins.clear();
         bins.resize(total, 0);
-        let mut values = [0.0_f64; GROUP_ROWS];
+        let mut buffer = [0.0_f64; GROUP_ROWS];
         for (number, group) in rows.chunks(GROUP_ROWS).enumerate() {
             let first = number * GROUP_ROWS;
             for (slot, column) in slots.iter().zip(bins.chunks_exact_mut(stride.max(1))) {
                 let cells =
                     column.get_mut(first..first + group.len()).ok_or(FormatError::TreeShape)?;
-                read_group(group, &mut values, |row| slot.value(row))?;
-                write_bins(&values, slot.nan_mode, &slot.borders, cells)?;
+                FloatCells { nan_mode: slot.nan_mode, borders: &slot.borders, cells }.write(
+                    group,
+                    &mut buffer,
+                    |row| slot.value(row),
+                )?;
             }
         }
         Ok(())

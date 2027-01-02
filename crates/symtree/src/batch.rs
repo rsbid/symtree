@@ -19,10 +19,11 @@ use crate::ctr::{CtrFeature, CtrTable, UsedCtr, group_ctr};
 use crate::error::{Error, FormatError, ShapeError};
 use crate::features::Features;
 use crate::float_batch::FloatBatch;
-use crate::float_bins::{GROUP_ROWS, read_group, write_bins};
+use crate::float_bins::{FloatCells, GROUP_ROWS};
 use crate::float_kernel::{FloatKernel, STACK_BINS};
 use crate::leaf_sum::{add_leaf_vectors, add_leaves};
 use crate::model::{Leaves, Model, Split};
+use crate::predict::RowScratch;
 use crate::row::{FeatureRow, FloatRow, Row};
 use crate::strips::{StripSplit, Strips};
 use crate::types::{FeatureIndex, NanMode, narrow_to_f32};
@@ -33,6 +34,11 @@ use crate::types::{FeatureIndex, NanMode, narrow_to_f32};
 /// proportional to the model, not to the batch, so for a few rows it would cost
 /// more than it saves.
 pub(crate) const BATCH_MIN_ROWS: usize = 64;
+
+/// Fewer rows than this are scored one by one when the model has a fast
+/// single-row path: a block pays for its columns and for a pass over every
+/// tree, and a few rows do not return that.
+const FEW_ROWS: usize = 8;
 
 /// Largest row block; more rows do not improve the leaf reuse.
 const BLOCK_MAX: usize = 8192;
@@ -81,6 +87,13 @@ impl Model {
             || self.leaf_bytes() > LEAF_BUDGET
     }
 
+    /// Whether one mixed row takes less time than its share of a small block.
+    /// A short text is mostly tokenizer work, which both ways do alike.
+    fn has_fast_feature_row(&self) -> bool {
+        let compiled = self.float_kernel.is_some() || self.quantized_row.is_some();
+        compiled || (self.feature_kernel.is_some() && !self.features().has_text())
+    }
+
     /// Whether a float-only model may take the compact float batch kernel.
     ///
     /// The kernel builds its own plan from the float splits; this cheap check
@@ -126,6 +139,8 @@ pub struct Batch<'model> {
     /// keeps the per-row kernel; a large leaf array or any category/text
     /// feature uses the block.
     blocked: bool,
+    /// Scratch of the single-row path, which scores a few rows.
+    row: RowScratch,
 }
 
 /// The lazy state of the compact float batch kernel.
@@ -138,7 +153,7 @@ enum CompactState<'model> {
 
 impl<'model> Batch<'model> {
     fn new(model: &'model Model) -> Self {
-        let kernel = model.float_kernel.as_ref().filter(|kernel| kernel.slot_count() <= STACK_BINS);
+        let kernel = model.float_kernel.as_ref();
         let blocked = model.uses_blocked_batch();
         Self {
             model,
@@ -147,6 +162,7 @@ impl<'model> Batch<'model> {
             kernel,
             compact: CompactState::Untried,
             blocked,
+            row: RowScratch::default(),
         }
     }
 
@@ -230,6 +246,9 @@ impl<'model> Batch<'model> {
         if scores.len() != rows.len().checked_mul(dimension).ok_or(FormatError::LimitExceeded)? {
             return Err(FormatError::TreeShape.into());
         }
+        if rows.len() < FEW_ROWS && self.kernel.is_some() {
+            return self.score_float_kernel(rows, scores, dimension);
+        }
         if matches!(self.compact, CompactState::Untried) {
             self.compact = FloatBatch::new(self.model)?
                 .map_or(CompactState::Unsupported, |compact| {
@@ -310,6 +329,12 @@ impl<'model> Batch<'model> {
     ) -> Result<(), Error> {
         if scores.len() != rows.len().checked_mul(dimension).ok_or(FormatError::LimitExceeded)? {
             return Err(FormatError::TreeShape.into());
+        }
+        if rows.len() < FEW_ROWS && dimension == 1 && self.model.has_fast_feature_row() {
+            for (row, score) in rows.iter().zip(scores) {
+                *score = self.model.predict_features_with(row, &mut self.row)?;
+            }
+            return Ok(());
         }
         self.score_blocks(rows, scores, dimension)
     }
@@ -1478,15 +1503,18 @@ fn write_float_columns<T: BatchRow>(
 ) -> Result<(), Error> {
     let Some(quantized) = plan.columns.quantized() else { return Ok(()) };
     let columns = bits.chunks_exact_mut(position.stride);
-    let mut values = [0.0_f64; GROUP_ROWS];
+    let mut buffer = [0.0_f64; GROUP_ROWS];
     for (bin, column) in quantized.bins.iter().take(quantized.floats).zip(columns) {
         let BinSource::Float(slot) = bin.source else { return Err(FormatError::TreeShape.into()) };
         let slot = plan.float_slots.get(slot).ok_or(FormatError::TreeShape)?;
         let cells = column
             .get_mut(position.index..position.index + rows.len())
             .ok_or(FormatError::TreeShape)?;
-        read_group(rows, &mut values, |row| row.view().float(slot.flat))?;
-        write_bins(&values, slot.nan_mode, &slot.borders, cells)?;
+        FloatCells { nan_mode: slot.nan_mode, borders: &slot.borders, cells }.write(
+            rows,
+            &mut buffer,
+            |row| row.view().float(slot.flat),
+        )?;
     }
     Ok(())
 }
@@ -1729,8 +1757,9 @@ mod tests {
     )]
 
     use super::{
-        BLOCK_MAX, BinSource, BinSplit, CompactState, QuantizedInput, QuantizedScratch, RowStrips,
-        ScalarWalk, ScratchBuffer, block_rows, blocks, numeric_leaf_index, uniform_depth,
+        BLOCK_MAX, BinSource, BinSplit, CompactState, FEW_ROWS, QuantizedInput, QuantizedScratch,
+        RowStrips, ScalarWalk, ScratchBuffer, block_rows, blocks, numeric_leaf_index,
+        uniform_depth,
     };
     use crate::ctr::{CtrFeature, CtrTable, CtrType, CtrValues, Projection};
     use crate::features::Features;
@@ -1806,7 +1835,12 @@ mod tests {
             "constructing a batch does not compile splits"
         );
         let mut scores = Vec::new();
-        batch.predict_many(&[&[1.0]], &mut scores).expect("the row is valid");
+        let rows = vec![[1.0].as_slice(); FEW_ROWS];
+        batch
+            .predict_many(rows.get(1..).expect("fewer rows"), &mut scores)
+            .expect("the rows are valid");
+        assert!(matches!(batch.compact, CompactState::Untried), "a few rows are scored one by one");
+        batch.predict_many(&rows, &mut scores).expect("the rows are valid");
         assert!(
             matches!(batch.compact, CompactState::Ready(_)),
             "float rows use the compact kernel"
@@ -1814,8 +1848,13 @@ mod tests {
         assert!(batch.plan.is_none(), "compact float rows do not build the generic plan");
 
         let mut feature_batch = model.batch().expect("the batch is valid");
-        let rows = [Features::new().float(1.0)];
-        feature_batch.predict_many_features(&rows, &mut scores).expect("the row is valid");
+        let feature_rows = vec![Features::new().float(1.0); FEW_ROWS];
+        let few = feature_rows.get(1..).expect("fewer rows");
+        feature_batch.predict_many_features(few, &mut scores).expect("the rows are valid");
+        assert!(feature_batch.plan.is_none(), "a few feature rows build no plan");
+        feature_batch
+            .predict_many_features(&feature_rows, &mut scores)
+            .expect("the rows are valid");
         assert!(
             matches!(feature_batch.compact, CompactState::Untried),
             "feature rows never build or try the compact kernel"
@@ -1933,7 +1972,7 @@ mod tests {
         let mut bits = quantized.clone();
         bits.quantized_row = None;
         for model in [&quantized, &bits] {
-            for count in [1, 15, 16, 17, 47, 63, GROUP_ROWS, GROUP_ROWS + 1, rows.len()] {
+            for count in [1, FEW_ROWS - 1, FEW_ROWS, 15, 16, 17, 63, GROUP_ROWS + 1, rows.len()] {
                 check_batch(model, rows.get(..count).expect("enough rows"));
             }
         }
@@ -1957,8 +1996,10 @@ mod tests {
         let model = mixed_model();
         let mut batch = model.batch().expect("the plan builds");
         let mut scores = Vec::new();
-        for (first, second) in [(3, 9), (3, GROUP_ROWS + 1), (GROUP_ROWS, GROUP_ROWS + 1)] {
-            let mut rows: Vec<Features> = (0..GROUP_ROWS * 2).map(|_| good()).collect();
+        let places = [(3, 5), (3, 9), (3, GROUP_ROWS + 1), (GROUP_ROWS, GROUP_ROWS + 1)];
+        for (first, second) in places {
+            let count = if second < FEW_ROWS { FEW_ROWS - 1 } else { GROUP_ROWS * 2 };
+            let mut rows: Vec<Features> = (0..count).map(|_| good()).collect();
             *rows.get_mut(first).expect("a row") = nan();
             *rows.get_mut(second).expect("a row") = Features::new();
             let nan_first = batch.predict_many_features(&rows, &mut scores);

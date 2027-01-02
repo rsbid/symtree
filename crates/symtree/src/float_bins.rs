@@ -18,63 +18,63 @@ const PART_ROWS: usize = 16;
 /// takes fewer steps than the vectorized count.
 pub(crate) const COUNTED_BORDERS: usize = 64;
 
-/// Read one feature of up to [`GROUP_ROWS`] rows. The places after the last row
-/// keep what they held: clearing them for each feature of a wide model costs
-/// more than reading a few rows.
-pub(crate) fn read_group<T>(
-    rows: &[T],
-    values: &mut [f64; GROUP_ROWS],
-    read: impl Fn(&T) -> Result<f64, ShapeError>,
-) -> Result<(), ShapeError> {
-    for (value, row) in values.iter_mut().zip(rows) {
-        *value = read(row)?;
-    }
-    Ok(())
+/// The cells of one float feature for up to [`GROUP_ROWS`] rows.
+pub(crate) struct FloatCells<'cells> {
+    pub(crate) nan_mode: NanMode,
+    pub(crate) borders: &'cells [f32],
+    pub(crate) cells: &'cells mut [u8],
 }
 
-/// Write the count of `borders` strictly below each value, one cell per row.
-///
-/// A whole group is counted at once, a shorter one in parts of
-/// [`PART_ROWS`], and the rows after the last part are searched one by one: a
-/// wide model has small blocks, and there the rows that do not exist would
-/// take as long as those that do.
-pub(crate) fn write_bins(
-    values: &[f64; GROUP_ROWS],
-    nan_mode: NanMode,
-    borders: &[f32],
-    cells: &mut [u8],
-) -> Result<(), Error> {
-    if borders.len() > COUNTED_BORDERS {
-        return search(values, nan_mode, borders, cells);
+impl FloatCells<'_> {
+    /// Write the count of borders strictly below the value of each row.
+    ///
+    /// The values of many rows are read to `buffer` and counted together: a
+    /// whole group at once, a shorter one in parts of [`PART_ROWS`]. The rows
+    /// after the last part are searched one by one, and so is a feature with
+    /// many borders. Fewer rows than a part are searched without the buffer: a
+    /// wide model would pay for it once per feature.
+    pub(crate) fn write<T>(
+        self,
+        rows: &[T],
+        buffer: &mut [f64; GROUP_ROWS],
+        read: impl Fn(&T) -> Result<f64, ShapeError>,
+    ) -> Result<(), Error> {
+        let Self { nan_mode, borders, cells } = self;
+        if rows.len() < PART_ROWS || borders.len() > COUNTED_BORDERS {
+            for (cell, row) in cells.iter_mut().zip(rows) {
+                *cell = search(read(row)?, nan_mode, borders)?;
+            }
+            return Ok(());
+        }
+        // The places after the last row keep what they held, and are not read.
+        for (value, row) in buffer.iter_mut().zip(rows) {
+            *value = read(row)?;
+        }
+        if let Ok(whole) = <&mut [u8; GROUP_ROWS]>::try_from(&mut *cells) {
+            *whole = count_below(comparable_part(buffer, nan_mode)?, borders);
+            return Ok(());
+        }
+        let mut value_parts = buffer.chunks_exact(PART_ROWS);
+        let mut cell_parts = cells.chunks_exact_mut(PART_ROWS);
+        for (cell_part, value_part) in (&mut cell_parts).zip(&mut value_parts) {
+            let part: &[f64; PART_ROWS] =
+                value_part.try_into().map_err(|_error| FormatError::TreeShape)?;
+            cell_part.copy_from_slice(&count_below(comparable_part(part, nan_mode)?, borders));
+        }
+        let rest = value_parts.next().unwrap_or_default();
+        for (cell, value) in cell_parts.into_remainder().iter_mut().zip(rest) {
+            *cell = search(*value, nan_mode, borders)?;
+        }
+        Ok(())
     }
-    if let Ok(whole) = <&mut [u8; GROUP_ROWS]>::try_from(&mut *cells) {
-        *whole = count_below(comparable_part(values, nan_mode)?, borders);
-        return Ok(());
-    }
-    let mut value_parts = values.chunks_exact(PART_ROWS);
-    let mut cell_parts = cells.chunks_exact_mut(PART_ROWS);
-    for (cell_part, value_part) in (&mut cell_parts).zip(&mut value_parts) {
-        let part: &[f64; PART_ROWS] =
-            value_part.try_into().map_err(|_error| FormatError::TreeShape)?;
-        cell_part.copy_from_slice(&count_below(comparable_part(part, nan_mode)?, borders));
-    }
-    let rest = value_parts.next().unwrap_or_default();
-    search(rest, nan_mode, borders, cell_parts.into_remainder())
 }
 
-/// Search the borders for each row.
-fn search(
-    values: &[f64],
-    nan_mode: NanMode,
-    borders: &[f32],
-    cells: &mut [u8],
-) -> Result<(), Error> {
-    for (cell, value) in cells.iter_mut().zip(values) {
-        let value = comparable(*value, nan_mode)?;
-        let below = borders.partition_point(|border| *border < value);
-        *cell = u8::try_from(below).map_err(|_error| FormatError::LimitExceeded)?;
-    }
-    Ok(())
+/// The count of borders strictly below one value.
+#[inline]
+fn search(value: f64, nan_mode: NanMode, borders: &[f32]) -> Result<u8, Error> {
+    let value = comparable(value, nan_mode)?;
+    let below = borders.partition_point(|border| *border < value);
+    u8::try_from(below).map_err(|_error| FormatError::LimitExceeded.into())
 }
 
 /// The value the borders are compared with. A `NaN` is above no border as it
