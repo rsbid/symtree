@@ -15,12 +15,17 @@
 //! narrowing and strict comparison, and each row is still summed over the trees
 //! in model order. Only the loop order and the redundant work are different.
 
+use crate::border_rows::{BorderRows, FloatColumn};
 use crate::ctr::{CtrFeature, CtrTable, UsedCtr, group_ctr};
 use crate::error::{Error, FormatError, ShapeError};
 use crate::features::Features;
 use crate::float_batch::FloatBatch;
+use crate::float_bins::{FloatCells, GROUP_ROWS};
 use crate::float_kernel::{FloatKernel, STACK_BINS};
+use crate::leaf_sum::{add_leaf_vectors, add_leaves};
+use crate::levels::Levels;
 use crate::model::{Leaves, Model, Split};
+use crate::predict::RowScratch;
 use crate::row::{FeatureRow, FloatRow, Row};
 use crate::strips::{StripSplit, Strips};
 use crate::types::{FeatureIndex, NanMode, narrow_to_f32};
@@ -31,6 +36,29 @@ use crate::types::{FeatureIndex, NanMode, narrow_to_f32};
 /// proportional to the model, not to the batch, so for a few rows it would cost
 /// more than it saves.
 pub(crate) const BATCH_MIN_ROWS: usize = 64;
+
+/// Fewer rows than this are scored one by one by a large model with a fast
+/// single-row path: a block pays for its columns and for a pass over every
+/// tree, and a few rows do not return that.
+pub(crate) const FEW_ROWS: usize = 8;
+
+/// The same for a model with categories whose leaves miss the cache: a block
+/// reads the leaves of one tree together.
+const FEW_LARGE_ROWS: usize = 3;
+
+/// Most bytes of leaves of a model with categories that keeps [`FEW_ROWS`].
+const FEW_ROWS_LEAF_BYTES: usize = 4 * 1024 * 1024;
+
+/// The same for a small model with categories: a block has little to pay for.
+const FEW_SMALL_ROWS: usize = 5;
+
+/// The same for a small model with texts. Most of its work is the tokenizer's,
+/// which both ways do alike.
+const FEW_TEXT_ROWS: usize = 4;
+
+/// The same for a model whose single row is scored by levels, which takes less
+/// time than a walk over the trees.
+pub(crate) const FEW_ROWS_BY_LEVELS: usize = 16;
 
 /// Largest row block; more rows do not improve the leaf reuse.
 const BLOCK_MAX: usize = 8192;
@@ -79,6 +107,28 @@ impl Model {
             || self.leaf_bytes() > LEAF_BUDGET
     }
 
+    /// Fewer mixed rows than this take less time one by one than as a block.
+    fn few_feature_rows(&self) -> usize {
+        if self.dimension() != 1_usize {
+            return 0;
+        }
+        if let Some(kernel) = &self.float_kernel {
+            return kernel.few_rows(1);
+        }
+        if let Some(row) = &self.quantized_row {
+            if row.counts_by_levels() {
+                return FEW_ROWS_BY_LEVELS;
+            }
+            let large = self.leaf_bytes() > FEW_ROWS_LEAF_BYTES;
+            return if large { FEW_LARGE_ROWS } else { FEW_ROWS };
+        }
+        match (self.feature_kernel.is_some(), self.features().has_text()) {
+            (true, false) => FEW_SMALL_ROWS,
+            (true, true) => FEW_TEXT_ROWS,
+            (false, _) => 0,
+        }
+    }
+
     /// Whether a float-only model may take the compact float batch kernel.
     ///
     /// The kernel builds its own plan from the float splits; this cheap check
@@ -124,6 +174,12 @@ pub struct Batch<'model> {
     /// keeps the per-row kernel; a large leaf array or any category/text
     /// feature uses the block.
     blocked: bool,
+    /// Fewer rows of floats than this are scored one by one.
+    few_float_rows: usize,
+    /// Fewer mixed rows than this are scored one by one.
+    few_feature_rows: usize,
+    /// Scratch of the single-row path, which scores a few rows.
+    row: RowScratch,
 }
 
 /// The lazy state of the compact float batch kernel.
@@ -136,7 +192,7 @@ enum CompactState<'model> {
 
 impl<'model> Batch<'model> {
     fn new(model: &'model Model) -> Self {
-        let kernel = model.float_kernel.as_ref().filter(|kernel| kernel.slot_count() <= STACK_BINS);
+        let kernel = model.float_kernel.as_ref();
         let blocked = model.uses_blocked_batch();
         Self {
             model,
@@ -145,6 +201,9 @@ impl<'model> Batch<'model> {
             kernel,
             compact: CompactState::Untried,
             blocked,
+            few_float_rows: kernel.map_or(0, |kernel| kernel.few_rows(model.dimension())),
+            few_feature_rows: model.few_feature_rows(),
+            row: RowScratch::default(),
         }
     }
 
@@ -228,6 +287,9 @@ impl<'model> Batch<'model> {
         if scores.len() != rows.len().checked_mul(dimension).ok_or(FormatError::LimitExceeded)? {
             return Err(FormatError::TreeShape.into());
         }
+        if rows.len() < self.few_float_rows {
+            return self.score_float_kernel(rows, scores, dimension);
+        }
         if matches!(self.compact, CompactState::Untried) {
             self.compact = FloatBatch::new(self.model)?
                 .map_or(CompactState::Unsupported, |compact| {
@@ -240,6 +302,15 @@ impl<'model> Batch<'model> {
         if !self.blocked {
             return self.score_float_kernel(rows, scores, dimension);
         }
+        self.score_blocks(rows, scores, dimension)
+    }
+
+    fn score_blocks<T: BatchRow>(
+        &mut self,
+        rows: &[T],
+        scores: &mut [f64],
+        dimension: usize,
+    ) -> Result<(), Error> {
         let stride = self.begin_blocks(dimension, rows.len())?;
         let model = self.model;
         for (start, end) in blocks(rows.len(), stride) {
@@ -247,11 +318,7 @@ impl<'model> Batch<'model> {
                 .get_mut(start.saturating_mul(dimension)..end.saturating_mul(dimension))
                 .ok_or(FormatError::TreeShape)?;
             let block = rows.get(start..end).ok_or(FormatError::TreeShape)?;
-            for (offset, values) in block.iter().enumerate() {
-                model.check_float_row(values)?;
-                let position = BlockPosition { index: offset, stride };
-                self.prepare_row(&FloatRow::new(values), position)?;
-            }
+            self.prepare_block(block, stride)?;
             self.accumulate_block(&mut BlockTarget {
                 output: target,
                 dimension,
@@ -279,7 +346,8 @@ impl<'model> Batch<'model> {
         for (index, values) in rows.iter().enumerate() {
             model.check_float_row(values)?;
             if dimension == 1 {
-                let raw = kernel.sum(values, model.leaves(), &mut self.scratch.bins)?;
+                let raw =
+                    kernel.sum(&FloatRow::new(values), model.leaves(), &mut self.scratch.bins)?;
                 let target = scores.get_mut(index).ok_or(FormatError::TreeShape)?;
                 *target = model.scale_and_bias().apply(raw);
                 continue;
@@ -288,8 +356,7 @@ impl<'model> Batch<'model> {
             let end = start.checked_add(dimension).ok_or(FormatError::TreeShape)?;
             let target = scores.get_mut(start..end).ok_or(FormatError::TreeShape)?;
             target.fill(0.0_f64);
-            kernel.fill_bins(values, &mut self.scratch.bins)?;
-            kernel.sum_vector(&self.scratch.bins, model.leaves(), target)?;
+            kernel.score_vector(&FloatRow::new(values), model.leaves(), target)?;
             model.scale_and_bias().apply_into(target)?;
         }
         Ok(())
@@ -304,27 +371,13 @@ impl<'model> Batch<'model> {
         if scores.len() != rows.len().checked_mul(dimension).ok_or(FormatError::LimitExceeded)? {
             return Err(FormatError::TreeShape.into());
         }
-        let stride = self.begin_blocks(dimension, rows.len())?;
-        let model = self.model;
-        for (start, end) in blocks(rows.len(), stride) {
-            let target = scores
-                .get_mut(start.saturating_mul(dimension)..end.saturating_mul(dimension))
-                .ok_or(FormatError::TreeShape)?;
-            let block = rows.get(start..end).ok_or(FormatError::TreeShape)?;
-            for (offset, values) in block.iter().enumerate() {
-                model.check_feature_row(values)?;
-                let position = BlockPosition { index: offset, stride };
-                self.prepare_row(&FeatureRow::new(values), position)?;
+        if rows.len() < self.few_feature_rows {
+            for (row, score) in rows.iter().zip(scores) {
+                *score = self.model.predict_features_with(row, &mut self.row)?;
             }
-            self.accumulate_block(&mut BlockTarget {
-                output: target,
-                dimension,
-                len: end - start,
-                stride,
-            })?;
-            apply_scale_and_bias(model, target, dimension)?;
+            return Ok(());
         }
-        Ok(())
+        self.score_blocks(rows, scores, dimension)
     }
 
     /// Build the split plan on first use.
@@ -355,10 +408,34 @@ impl<'model> Batch<'model> {
         Ok(stride)
     }
 
-    /// Evaluate every predicate for one row and write its column byte.
+    /// Write the columns of one block.
+    ///
+    /// The rows are checked before their floats are read by columns, so the
+    /// first bad row still gives the error.
+    fn prepare_block<T: BatchRow>(&mut self, rows: &[T], stride: usize) -> Result<(), Error> {
+        for (number, group) in rows.chunks(GROUP_ROWS).enumerate() {
+            let position = BlockPosition { index: number * GROUP_ROWS, stride };
+            let plan = active_plan(self.model, self.plan.as_ref())?;
+            for row in group {
+                row.check(self.model)?;
+                plan.check_nan(&row.view())?;
+            }
+            write_float_columns(plan, group, &mut self.scratch.bits, position)?;
+            for (offset, row) in group.iter().enumerate() {
+                let position = BlockPosition { index: position.index + offset, stride };
+                self.prepare_row(&row.view(), position)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluate the predicates of one row and write its column bytes. Float
+    /// columns of a quantized plan are written by [`write_float_columns`].
     fn prepare_row(&mut self, row: &impl Row, position: BlockPosition) -> Result<(), Error> {
         let plan = active_plan(self.model, self.plan.as_ref())?;
-        prepare_floats(plan, &mut self.scratch, row)?;
+        if plan.columns.quantized().is_none() {
+            prepare_floats(plan, &mut self.scratch, row)?;
+        }
         prepare_categories(plan, &mut self.scratch, row)?;
         prepare_ctr(self.model, plan, &mut self.scratch, row)?;
         self.model.text_outputs(row, &mut self.scratch.estimated)?;
@@ -383,6 +460,35 @@ impl<'model> Batch<'model> {
     }
 }
 
+/// A row of a batch as the caller passes it.
+trait BatchRow {
+    fn check(&self, model: &Model) -> Result<(), ShapeError>;
+
+    fn view(&self) -> impl Row;
+}
+
+impl BatchRow for &[f64] {
+    fn check(&self, model: &Model) -> Result<(), ShapeError> {
+        model.check_float_row(self)
+    }
+
+    fn view(&self) -> impl Row {
+        FloatRow::new(self)
+    }
+}
+
+impl BatchRow for Features {
+    fn check(&self, model: &Model) -> Result<(), ShapeError> {
+        model.check_feature_row(self)
+    }
+
+    fn view(&self) -> impl Row {
+        FeatureRow::new(self)
+    }
+}
+
+/// Out of line, so the loop over the rows has the registers to itself.
+#[inline(never)]
 fn accumulate_trees<I: LeafIndex>(
     model: &Model,
     plan: &Plan,
@@ -394,7 +500,7 @@ fn accumulate_trees<I: LeafIndex>(
         columns.tree(plan, tree)?;
         if I::NARROW && block.dimension == 1 {
             if let Some(window) = leaves.window::<256>(tree) {
-                gather_window(window, columns.indexes, &mut *block.output)?;
+                add_leaves(window, columns.indexes, &mut *block.output)?;
                 continue;
             }
         }
@@ -502,6 +608,8 @@ impl Predicate {
 /// One byte column per used float, category, CTR or estimated value.
 #[derive(Debug, Clone)]
 struct Quantized {
+    /// The float columns; they come before the others.
+    floats: usize,
     bins: Vec<Bin>,
     splits: Vec<BinSplit>,
 }
@@ -587,15 +695,17 @@ impl TableCodes {
     }
 }
 
-/// The strips of a model, by the width of its deepest leaf index.
-#[derive(Debug, Clone)]
-enum RowStrips {
-    Byte(Strips<u8>),
-    Word(Strips<u16>),
+/// The splits of a model as ranges of codes, which the strips and the levels
+/// are built from.
+struct SplitRanges {
+    trees: usize,
+    /// The largest code of every column.
+    codes: Vec<usize>,
+    splits: Vec<StripSplit>,
 }
 
-impl RowStrips {
-    fn new(plan: &Plan, quantized: &Quantized, budget: usize) -> Option<Self> {
+impl SplitRanges {
+    fn new(plan: &Plan, quantized: &Quantized) -> Option<Self> {
         let codes = quantized
             .bins
             .iter()
@@ -607,20 +717,36 @@ impl RowStrips {
             })
             .collect::<Option<Vec<_>>>()?;
         let mut splits = Vec::with_capacity(quantized.splits.len());
-        let mut depth = 0_usize;
         for (tree, range) in plan.tree_offsets.windows(2).enumerate() {
             let [start, end] = range else { return None };
-            let tree_splits = quantized.splits.get(*start..*end)?;
-            depth = depth.max(tree_splits.len());
-            for (position, split) in tree_splits.iter().enumerate() {
+            for (position, split) in quantized.splits.get(*start..*end)?.iter().enumerate() {
                 splits.push(split.strip(tree, position, &codes)?);
             }
         }
-        let trees = plan.tree_offsets.len().checked_sub(1)?;
-        if depth <= 8 {
-            return Strips::new(trees, &codes, &splits, budget).map(Self::Byte);
+        Some(Self { trees: plan.tree_offsets.len().checked_sub(1)?, codes, splits })
+    }
+
+    /// The levels, when they cost less than a walk over the splits.
+    fn levels(&self, budget: usize) -> Option<Levels> {
+        Levels::new(self.trees, &self.splits, budget)
+            .filter(|levels| levels.cost() < self.splits.len())
+    }
+}
+
+/// The strips of a model, by the width of its deepest leaf index.
+#[derive(Debug, Clone)]
+enum RowStrips {
+    Byte(Strips<u8>),
+    Word(Strips<u16>),
+}
+
+impl RowStrips {
+    fn new(ranges: &SplitRanges, budget: usize) -> Option<Self> {
+        let SplitRanges { trees, codes, splits } = ranges;
+        if splits.iter().all(|split| split.position < 8) {
+            return Strips::new(*trees, codes, splits, budget).map(Self::Byte);
         }
-        Strips::new(trees, &codes, &splits, budget).map(Self::Word)
+        Strips::new(*trees, codes, splits, budget).map(Self::Word)
     }
 
     fn bytes(&self) -> usize {
@@ -630,7 +756,7 @@ impl RowStrips {
         }
     }
 
-    /// Whether the strips cost this row less than a walk over the splits.
+    /// Whether the strips cost this row less than a walk over that many splits.
     fn pays(&self, codes: &[u8], splits: usize) -> bool {
         // A chunk counts in one byte, which the compiler turns into wide additions.
         let active = codes
@@ -722,19 +848,18 @@ impl Quantized {
             .iter()
             .map(|index| predicates.get(*index).copied())
             .collect::<Option<_>>()?;
-        Some(Self { bins, splits })
+        let floats = bins.iter().take_while(|bin| matches!(bin.source, BinSource::Float(_)));
+        Some(Self { floats: floats.count(), bins, splits })
     }
 
+    /// Write the columns of one row that are not float.
     fn write_bins(&self, scratch: &mut Scratch, position: BlockPosition) -> Result<(), Error> {
-        let Scratch { bins, cat_hashes, ctr_values, estimated, bits, .. } = scratch;
-        for (bin, cell) in
-            self.bins.iter().zip(bits.iter_mut().skip(position.index).step_by(position.stride))
-        {
+        let Scratch { cat_hashes, ctr_values, estimated, bits, .. } = scratch;
+        let first = self.floats * position.stride + position.index;
+        let cells = bits.iter_mut().skip(first).step_by(position.stride);
+        for (bin, cell) in self.bins.iter().skip(self.floats).zip(cells) {
             let value = match bin.source {
-                BinSource::Float(slot) => {
-                    usize::try_from(*bins.get(slot).ok_or(FormatError::TreeShape)?)
-                        .map_err(|_error| FormatError::LimitExceeded)?
-                }
+                BinSource::Float(_) => return Err(FormatError::TreeShape.into()),
                 BinSource::OneHot(slot) => {
                     let hash = cat_hashes.get(slot).ok_or(FormatError::TreeShape)?;
                     bin.category_code(*hash)
@@ -804,6 +929,8 @@ struct Plan {
     projections: Vec<usize>,
     tables: Vec<(usize, usize)>,
     used_ctr: Vec<UsedCtr>,
+    /// Float features whose `NaN` rejects a row.
+    forbidden: Vec<FeatureIndex>,
     columns: SplitColumns,
 }
 
@@ -937,6 +1064,10 @@ pub(crate) struct QuantizedRow {
     plan: Plan,
     /// Absent for a model whose strips are too large; its splits are walked.
     strips: Option<RowStrips>,
+    /// Absent for a model with too few trees or too many columns.
+    levels: Option<Levels>,
+    /// Absent for a model whose bins are found one by one.
+    borders: Option<BorderRows>,
     /// Absent for a model whose tables are too large; each CTR is computed.
     codes: Option<Vec<TableCodes>>,
     /// The scalar leaf walk selected when the model was loaded.
@@ -963,12 +1094,23 @@ impl QuantizedRow {
                 _ => ScalarWalk::General,
             }
         };
-        // The strips sum one value per tree; a vector model walks its splits.
+        let ranges = SplitRanges::new(&plan, quantized)?;
+        let levels = ranges.levels(budget);
+        let left = budget.saturating_sub(levels.as_ref().map_or(0, Levels::bytes));
+        // The strips sum one value per tree.
         let scalar = model.dimension() == 1_usize;
-        let strips = scalar.then(|| RowStrips::new(&plan, quantized, budget)).flatten();
-        let left = budget.saturating_sub(strips.as_ref().map_or(0, RowStrips::bytes));
+        let strips = scalar.then(|| RowStrips::new(&ranges, left)).flatten();
+        let left = left.saturating_sub(strips.as_ref().map_or(0, RowStrips::bytes));
         let codes = TableCodes::for_plan(model, &plan, quantized, left);
-        Some(Self { plan, strips, codes, walk })
+        // Few bytes for any model, so a budget of zero is all that stops them.
+        let borders = if budget == 0 { None } else { border_rows(&plan, quantized) };
+        let borders = borders.filter(BorderRows::counts);
+        Some(Self { plan, strips, levels, borders, codes, walk })
+    }
+
+    /// Whether both the bins and the trees of a row take the faster way.
+    const fn counts_by_levels(&self) -> bool {
+        self.levels.is_some() && self.borders.is_some()
     }
 
     pub(crate) fn sum_with(
@@ -1012,8 +1154,12 @@ impl QuantizedRow {
                 },
             )?;
         }
+        if let Some(borders) = &self.borders {
+            borders.fill(row, &mut *cells)?;
+        }
         for (bin, cell) in quantized.bins.iter().zip(cells.iter_mut()) {
             let value = match bin.source {
+                BinSource::Float(_) if self.borders.is_some() => continue,
                 BinSource::Float(slot) => {
                     let slot = plan.float_slots.get(slot).ok_or(FormatError::TreeShape)?;
                     usize::try_from(binarize(row.float(slot.flat)?, slot)?)
@@ -1039,16 +1185,29 @@ impl QuantizedRow {
         let leaves = model.leaves();
         if output.len() == 1_usize {
             let sum = output.first_mut().ok_or(FormatError::TreeShape)?;
-            if let Some(strips) = self.strips_for(cells, quantized.splits.len()) {
+            let cost = self.levels.as_ref().map_or(quantized.splits.len(), Levels::cost);
+            if let Some(strips) = self.strips_for(cells, cost) {
                 *sum += strips.sum(cells, starts.slice(cells.len())?, leaves)?;
+                return Ok(());
+            }
+            if let Some(levels) = &self.levels {
+                *sum += sum_levels(levels, cells, leaves)?;
                 return Ok(());
             }
             return self.sum_scalar(cells, leaves, sum);
         }
+        if let Some(levels) = &self.levels {
+            let mut tree = 0_usize;
+            return Ok(levels.for_each_leaf(cells, |index| {
+                leaves.add_to(tree, index, output)?;
+                tree += 1;
+                Ok(())
+            })?);
+        }
         self.sum_vector(cells, leaves, output)
     }
 
-    /// The strips, when they cost the row less than a walk over its `splits`.
+    /// The strips, when they cost the row less than a walk over that many splits.
     fn strips_for(&self, cells: &[u8], splits: usize) -> Option<&RowStrips> {
         self.strips.as_ref().filter(|strips| strips.pays(cells, splits))
     }
@@ -1153,6 +1312,34 @@ impl QuantizedRow {
     }
 }
 
+/// The rows of borders of the float columns.
+fn border_rows(plan: &Plan, quantized: &Quantized) -> Option<BorderRows> {
+    let columns = quantized.bins.iter().enumerate().filter_map(|(column, bin)| {
+        let BinSource::Float(slot) = bin.source else { return None };
+        let slot = plan.float_slots.get(slot)?;
+        Some(FloatColumn {
+            feature: slot.flat,
+            nan_mode: slot.nan_mode,
+            borders: slot.borders.clone(),
+            column,
+        })
+    });
+    BorderRows::new(columns.collect())
+}
+
+/// Out of line, so that its table of codes is no part of the other ways.
+#[inline(never)]
+fn sum_levels(levels: &Levels, cells: &[u8], leaves: Leaves<'_>) -> Result<f64, Error> {
+    let mut raw = 0.0_f64;
+    let mut tree = 0_usize;
+    levels.for_each_leaf(cells, |index| {
+        raw += leaves.value(tree, index).ok_or(FormatError::TreeShape)?;
+        tree += 1;
+        Ok(())
+    })?;
+    Ok(raw)
+}
+
 #[inline]
 fn numeric_leaf_index(splits: &[BinSplit], bins: &[u8]) -> Result<usize, Error> {
     let mut index = 0_usize;
@@ -1235,6 +1422,7 @@ impl Plan {
             projections: groups.projections,
             tables: groups.tables,
             used_ctr: groups.used,
+            forbidden: Vec::new(),
             columns: SplitColumns::Bits { splits: Vec::new(), predicates: Vec::new() },
         };
         plan.float_slots = plan
@@ -1248,6 +1436,12 @@ impl Plan {
                 })
             })
             .collect::<Result<_, FormatError>>()?;
+        plan.forbidden = plan
+            .float_slots
+            .iter()
+            .filter(|slot| matches!(slot.nan_mode, NanMode::Forbidden))
+            .map(|slot| slot.flat)
+            .collect();
         plan.cat_slots =
             cat.iter().map(|flat| FeatureIndex::new(*flat)).collect::<Result<_, FormatError>>()?;
         fill_borders(model, &plan.float_keys, &mut plan.float_slots)?;
@@ -1274,6 +1468,15 @@ impl Plan {
         plan.columns = Quantized::new(&predicates, &splits)
             .map_or(SplitColumns::Bits { splits, predicates }, SplitColumns::Quantized);
         Ok(plan)
+    }
+
+    fn check_nan(&self, row: &impl Row) -> Result<(), ShapeError> {
+        for feature in &self.forbidden {
+            if row.float(*feature)?.is_nan() {
+                return Err(ShapeError::NanForbidden);
+            }
+        }
+        Ok(())
     }
 
     fn column_count(&self) -> usize {
@@ -1412,6 +1615,31 @@ struct Columns<'columns, I> {
     stride: usize,
 }
 
+/// Write the float columns of a quantized plan for a group of checked rows.
+fn write_float_columns<T: BatchRow>(
+    plan: &Plan,
+    rows: &[T],
+    bits: &mut [u8],
+    position: BlockPosition,
+) -> Result<(), Error> {
+    let Some(quantized) = plan.columns.quantized() else { return Ok(()) };
+    let columns = bits.chunks_exact_mut(position.stride);
+    let mut buffer = None;
+    for (bin, column) in quantized.bins.iter().take(quantized.floats).zip(columns) {
+        let BinSource::Float(slot) = bin.source else { return Err(FormatError::TreeShape.into()) };
+        let slot = plan.float_slots.get(slot).ok_or(FormatError::TreeShape)?;
+        let cells = column
+            .get_mut(position.index..position.index + rows.len())
+            .ok_or(FormatError::TreeShape)?;
+        FloatCells { nan_mode: slot.nan_mode, borders: &slot.borders, cells }.write(
+            rows,
+            &mut buffer,
+            |row| row.view().float(slot.flat),
+        )?;
+    }
+    Ok(())
+}
+
 fn prepare_floats(plan: &Plan, scratch: &mut Scratch, row: &impl Row) -> Result<(), Error> {
     scratch.bins.resize(plan.float_slots.len(), 0);
     for (slot, bin) in plan.float_slots.iter().zip(scratch.bins.iter_mut()) {
@@ -1521,7 +1749,7 @@ fn binarize(value: f64, slot: &FloatSlot) -> Result<u32, Error> {
     u32::try_from(below).map_err(|_error| FormatError::LimitExceeded.into())
 }
 
-trait LeafIndex: Copy + Default {
+trait LeafIndex: Copy + Default + Into<usize> {
     const ZERO: Self;
     const NARROW: bool;
     fn with_bit(self, bit: bool, position: usize) -> Self;
@@ -1612,29 +1840,18 @@ fn add_split<I: LeafIndex, const ONE_HOT: bool>(
     }
 }
 
-fn gather_window<I: LeafIndex>(
-    window: &[f64; 256],
-    indexes: &[I],
-    output: &mut [f64],
-) -> Result<(), Error> {
-    for (sum, index) in output.iter_mut().zip(indexes) {
-        *sum += *window.get(index.position()).ok_or(FormatError::TreeShape)?;
-    }
-    Ok(())
-}
-
 fn gather<I: LeafIndex>(
     leaf_values: &[f64],
     indexes: &[I],
     output: &mut [f64],
     dimension: usize,
 ) -> Result<(), Error> {
-    if dimension == 1 {
-        for (sum, index) in output.iter_mut().zip(indexes) {
-            let leaf = index.position();
-            *sum += *leaf_values.get(leaf).ok_or(FormatError::TreeShape)?;
-        }
-        return Ok(());
+    match dimension {
+        1 => return Ok(add_leaves(leaf_values, indexes, output)?),
+        2 => return Ok(add_leaf_vectors::<2, _, I>(leaf_values, indexes, output)?),
+        3 => return Ok(add_leaf_vectors::<3, _, I>(leaf_values, indexes, output)?),
+        4 => return Ok(add_leaf_vectors::<4, _, I>(leaf_values, indexes, output)?),
+        _ => {}
     }
     for (row, index) in indexes.iter().enumerate() {
         let leaf = index.position();
@@ -1661,11 +1878,15 @@ mod tests {
     )]
 
     use super::{
-        BLOCK_MAX, BinSource, BinSplit, CompactState, QuantizedInput, QuantizedScratch, RowStrips,
-        ScalarWalk, ScratchBuffer, block_rows, blocks, numeric_leaf_index, uniform_depth,
+        BLOCK_MAX, BinSource, BinSplit, CompactState, FEW_ROWS, FEW_ROWS_BY_LEVELS, QuantizedInput,
+        QuantizedScratch, RowStrips, ScalarWalk, ScratchBuffer, block_rows, blocks,
+        numeric_leaf_index, uniform_depth,
     };
+    use std::path::Path;
+
     use crate::ctr::{CtrFeature, CtrTable, CtrType, CtrValues, Projection};
     use crate::features::Features;
+    use crate::float_bins::GROUP_ROWS;
     use crate::hash::{category_hash, combine, sign_extend};
     use crate::limits::LoadOptions;
     use crate::loss::Loss;
@@ -1737,7 +1958,13 @@ mod tests {
             "constructing a batch does not compile splits"
         );
         let mut scores = Vec::new();
-        batch.predict_many(&[&[1.0]], &mut scores).expect("the row is valid");
+        let few_rows = model.few_feature_rows();
+        let rows = vec![[1.0].as_slice(); few_rows];
+        batch
+            .predict_many(rows.get(1..).expect("fewer rows"), &mut scores)
+            .expect("the rows are valid");
+        assert!(matches!(batch.compact, CompactState::Untried), "a few rows are scored one by one");
+        batch.predict_many(&rows, &mut scores).expect("the rows are valid");
         assert!(
             matches!(batch.compact, CompactState::Ready(_)),
             "float rows use the compact kernel"
@@ -1745,8 +1972,13 @@ mod tests {
         assert!(batch.plan.is_none(), "compact float rows do not build the generic plan");
 
         let mut feature_batch = model.batch().expect("the batch is valid");
-        let rows = [Features::new().float(1.0)];
-        feature_batch.predict_many_features(&rows, &mut scores).expect("the row is valid");
+        let feature_rows = vec![Features::new().float(1.0); few_rows];
+        let few = feature_rows.get(1..).expect("fewer rows");
+        feature_batch.predict_many_features(few, &mut scores).expect("the rows are valid");
+        assert!(feature_batch.plan.is_none(), "a few feature rows build no plan");
+        feature_batch
+            .predict_many_features(&feature_rows, &mut scores)
+            .expect("the rows are valid");
         assert!(
             matches!(feature_batch.compact, CompactState::Untried),
             "feature rows never build or try the compact kernel"
@@ -1755,22 +1987,55 @@ mod tests {
     }
 
     #[test]
+    fn the_cutoff_of_a_few_rows_depends_on_the_model() {
+        let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/v1");
+        for (case, few) in [
+            ("float-shallow", 6),
+            ("float-nan-min", 8),
+            ("many-trees", if cfg!(target_feature = "avx2") { 16 } else { 8 }),
+            ("cat-onehot", 5),
+            ("cat-combo-ctr-depth10", 8),
+            ("text-mixed-wide", 8),
+            ("text-bow", 4),
+        ] {
+            let model = Model::from_path(corpus.join(case).join("model.cbm")).expect("it loads");
+            assert_eq!(model.few_feature_rows(), few, "{case}");
+        }
+        let vector = Model::from_path(corpus.join("multiclass/model.cbm")).expect("it loads");
+        let kernel = vector.float_kernel.as_ref().expect("the model has only floats");
+        assert_eq!(kernel.few_rows(vector.dimension()), 8, "multiclass");
+
+        let mut parts = mixed_model_parts();
+        assert_eq!(model(parts.clone()).few_feature_rows(), 8, "leaves that fit the cache");
+        let splits: Vec<Split> = (0..16_u32)
+            .map(|index| Split::float(feature(1), border(f64::from(index)), NanMode::Min))
+            .collect();
+        let deep = ObliviousTree::new(splits, vec![0.0; 1 << 16]).expect("test tree is valid");
+        parts.trees.extend(vec![deep; 9]);
+        assert_eq!(model(parts).few_feature_rows(), 3, "leaves that miss it");
+    }
+
+    #[test]
     fn the_batch_keeps_the_f32_boundary_and_nan_modes() {
         let next = f32::from_bits(0.5_f32.to_bits() + 1);
         let midpoint = f64::from(next).midpoint(0.5);
-        let rows =
+        let values =
             [0.5, midpoint, f64::from(next), f64::NAN].map(|value| Features::new().float(value));
         for (mode, nan_leaf) in [(NanMode::Min, 1.0_f64), (NanMode::Max, 2.0)] {
             let split = Split::float(feature(0), border(0.5), mode);
             let model = float_model(mode, vec![split], vec![1.0, 2.0]);
-            let mut batch = model.batch().expect("the plan builds");
-            let mut scores = Vec::new();
-            batch.predict_many_features(&rows, &mut scores).expect("the rows are valid");
-            assert_eq!(
-                scores.iter().map(|score| score.to_bits()).collect::<Vec<_>>(),
-                [1.0, 1.0, 2.0, nan_leaf].map(f64::to_bits),
-                "blocked predictions with {mode:?}"
-            );
+            let leaves = [1.0, 1.0, 2.0, nan_leaf].map(f64::to_bits);
+            for count in [4, 8, 16, 19, GROUP_ROWS, GROUP_ROWS + 1] {
+                let rows: Vec<Features> = values.iter().cycle().take(count).cloned().collect();
+                let mut batch = model.batch().expect("the plan builds");
+                let mut scores = Vec::new();
+                batch.predict_many_features(&rows, &mut scores).expect("the rows are valid");
+                assert_eq!(
+                    scores.iter().map(|score| score.to_bits()).collect::<Vec<_>>(),
+                    leaves.iter().copied().cycle().take(count).collect::<Vec<_>>(),
+                    "{count} rows with {mode:?}"
+                );
+            }
         }
     }
 
@@ -1822,6 +2087,133 @@ mod tests {
             ctr_tables: vec![table],
             estimated: Vec::new(),
             text: None,
+        }
+    }
+
+    /// Floats with every `NaN` treatment and up to 255 borders beside a CTR.
+    fn mixed_model_parts() -> ModelParts {
+        let mut parts = ctr_model_parts();
+        parts.features = FeatureMap::new(vec![
+            (FeatureKind::Category, None),
+            (FeatureKind::Float(NanMode::Min), None),
+            (FeatureKind::Float(NanMode::Max), None),
+            (FeatureKind::Float(NanMode::Forbidden), None),
+        ]);
+        let stump = |flat: usize, index: u32, mode: NanMode| {
+            let split = Split::float(feature(flat), border(f64::from(index)), mode);
+            let leaves = vec![0.0, 0.1 * f64::from(index + 1)];
+            ObliviousTree::new(vec![split], leaves).expect("test tree is valid")
+        };
+        parts.trees.extend((0..255).map(|index| stump(1, index, NanMode::Min)));
+        parts.trees.extend((0..64).map(|index| stump(2, index, NanMode::Max)));
+        parts.trees.extend((0..65).map(|index| stump(3, index, NanMode::Forbidden)));
+        parts
+    }
+
+    fn model(parts: ModelParts) -> Model {
+        Model::new(parts).expect("model is valid")
+    }
+
+    #[test]
+    fn float_columns_of_a_mixed_model_match_the_single_row_path() {
+        let special = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300, -1e300, -0.0];
+        let values: Vec<f64> =
+            special.into_iter().chain((0..520_u32).map(|half| f64::from(half) / 2.0)).collect();
+        let rows: Vec<Features> = values
+            .iter()
+            .zip(values.iter().rev())
+            .map(|(up, down)| {
+                let checked = if up.is_nan() { 0.0 } else { *up };
+                let category = if down.is_nan() { "a" } else { "b" };
+                Features::new().cat(category).float(*up).float(*down).float(checked)
+            })
+            .collect();
+        let quantized = model(mixed_model_parts());
+        assert!(quantized.quantized_row.is_some(), "the float columns are quantized");
+        let mut bits = quantized.clone();
+        bits.quantized_row = None;
+        for model in [&quantized, &bits] {
+            for count in [1, FEW_ROWS - 1, FEW_ROWS, 15, 16, 17, 63, GROUP_ROWS + 1, rows.len()] {
+                check_batch(model, rows.get(..count).expect("enough rows"));
+            }
+        }
+    }
+
+    /// A CTR beside 300 trees over 120 floats.
+    fn mixed_level_model() -> Model {
+        let mut parts = ctr_model_parts();
+        let mut kinds = vec![(FeatureKind::Category, None)];
+        kinds.extend((0..120).map(|_| (FeatureKind::Float(NanMode::Min), None)));
+        parts.features = FeatureMap::new(kinds);
+        parts.trees.extend((0..300_u16).map(|tree| {
+            let split = |position: u16| {
+                let flat = 1 + usize::from((tree * 31 + position * 17) % 120);
+                Split::float(feature(flat), border(f64::from(tree % 5)), NanMode::Min)
+            };
+            let leaves = (0..64_u32).map(|leaf| f64::from(leaf) / f64::from(tree + 3));
+            ObliviousTree::new((0..6).map(split).collect(), leaves.collect())
+                .expect("test tree is valid")
+        }));
+        Model::new(parts).expect("model is valid")
+    }
+
+    #[test]
+    fn a_mixed_model_with_levels_scores_up_to_fifteen_rows_one_by_one() {
+        let model = mixed_level_model();
+        assert_eq!(model.few_feature_rows(), FEW_ROWS_BY_LEVELS, "both faster ways are chosen");
+        let mut walk = model.clone();
+        let slow = walk.quantized_row.as_mut().expect("the quantized plan is loaded");
+        slow.levels = None;
+        slow.borders = None;
+        let value = |place: u32| if place == 0 { f64::NAN } else { f64::from(place) / 3.0 };
+        let rows: Vec<Features> = (0..40_u32)
+            .map(|index| {
+                let category = Features::new().cat(if index % 3 == 0 { "a" } else { "b" });
+                (0..120).fold(category, |all, flat| all.float(value((index * 13 + flat * 7) % 23)))
+            })
+            .collect();
+        for row in &rows {
+            let expected = walk.predict_features(row).expect("the walk");
+            assert_eq!(model.predict_features(row).expect("levels").to_bits(), expected.to_bits());
+        }
+        for count in [1, 15, 16, 17, 40] {
+            check_batch(&model, rows.get(..count).expect("enough rows"));
+        }
+        assert_eq!(walk.few_feature_rows(), FEW_ROWS);
+    }
+
+    fn check_batch(model: &Model, rows: &[Features]) {
+        let mut scores = Vec::new();
+        let mut batch = model.batch().expect("the plan builds");
+        batch.predict_many_features(rows, &mut scores).expect("rows are valid");
+        assert_eq!(scores.len(), rows.len());
+        for (row, score) in rows.iter().zip(&scores) {
+            let single = model.predict_features(row).expect("row is valid");
+            assert_eq!(score.to_bits(), single.to_bits(), "{} rows, {row:?}", rows.len());
+        }
+    }
+
+    #[test]
+    fn the_first_bad_row_of_a_mixed_batch_gives_the_error() {
+        let good = || Features::new().cat("a").float(1.0).float(1.0).float(1.0);
+        let nan = || Features::new().cat("a").float(1.0).float(1.0).float(f64::NAN);
+        let model = model(mixed_model_parts());
+        let mut batch = model.batch().expect("the plan builds");
+        let mut scores = Vec::new();
+        let places = [(3, 5), (3, 9), (3, GROUP_ROWS + 1), (GROUP_ROWS, GROUP_ROWS + 1)];
+        for (first, second) in places {
+            let count = if second < FEW_ROWS { FEW_ROWS - 1 } else { GROUP_ROWS * 2 };
+            let mut rows: Vec<Features> = (0..count).map(|_| good()).collect();
+            *rows.get_mut(first).expect("a row") = nan();
+            *rows.get_mut(second).expect("a row") = Features::new();
+            let nan_first = batch.predict_many_features(&rows, &mut scores);
+            assert!(matches!(nan_first, Err(crate::Error::Shape(crate::ShapeError::NanForbidden))));
+            rows.swap(first, second);
+            let short_first = batch.predict_many_features(&rows, &mut scores);
+            assert!(matches!(
+                short_first,
+                Err(crate::Error::Shape(crate::ShapeError::WrongLength { expected: 4, actual: 0 }))
+            ));
         }
     }
 
@@ -2135,6 +2527,57 @@ mod tests {
             .collect()
     }
 
+    fn score_bits(
+        batch: &mut super::Batch<'_>,
+        dimension: usize,
+        rows: &[Features],
+        scores: &mut Vec<f64>,
+    ) -> Vec<u64> {
+        if dimension == 1 {
+            batch.predict_many_features(rows, scores).expect("valid rows");
+        } else {
+            batch.predict_vector_many_features(rows, scores).expect("valid rows");
+        }
+        scores.iter().map(|score| score.to_bits()).collect()
+    }
+
+    #[test]
+    fn a_reused_batch_keeps_the_bits_on_both_sides_of_every_cutoff() {
+        let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus");
+        for case in [
+            "v1/float-shallow",
+            "v1/float-nan-min",
+            "v1/many-trees",
+            "v1/multiclass",
+            "v1/cat-onehot",
+            "v1/cat-ctr",
+            "v1/cat-combo-ctr-depth10",
+            "v1/text-bow",
+            "v1/text-mixed-wide",
+            "v2/multi-logloss",
+        ] {
+            let model = Model::from_path(corpus.join(case).join("model.cbm")).expect("it loads");
+            let text = std::fs::read_to_string(corpus.join(case).join("rows.tsv")).expect("rows");
+            let rows: Vec<_> = corpus_rows(&model, &text).into_iter().cycle().take(65).collect();
+            let mut generic = model.clone();
+            generic.quantized_row = None;
+            generic.feature_kernel = None;
+            generic.ctr_kernel = None;
+            generic.float_kernel = None;
+            let score = |row| generic.predict_vector_features(row).expect("generic scores");
+            let expected: Vec<Vec<f64>> = rows.iter().map(score).collect();
+            let mut batch = model.batch().expect("the plan builds");
+            let mut scores = Vec::new();
+            for count in [65, 1, 16, 2, 15, 3, 64, 4, 17, 5, 8, 6, 9, 7, 7, 8, 1, 65] {
+                let (taken, _rest) = rows.split_at(count);
+                let bits = score_bits(&mut batch, model.dimension(), taken, &mut scores);
+                let wanted: Vec<_> =
+                    expected.iter().take(count).flatten().map(|value| value.to_bits()).collect();
+                assert_eq!(bits, wanted, "{case}, {count} rows");
+            }
+        }
+    }
+
     #[test]
     fn the_wide_text_corpus_model_uses_the_quantized_row() {
         let case = concat!(env!("CARGO_MANIFEST_DIR"), "/../../corpus/v1/text-mixed-wide");
@@ -2319,7 +2762,8 @@ mod tests {
 
             let strips = kernel.strips.as_ref().map_or(0, RowStrips::bytes);
             let codes = kernel.codes.iter().flatten().map(|table| table.codes.len()).sum::<usize>();
-            let full = strips + codes;
+            let full =
+                kernel.levels.as_ref().map_or(0, crate::levels::Levels::bytes) + strips + codes;
             for (budget, built) in
                 [(full, (true, true)), (full - 1, (true, false)), (0, (false, false))]
             {

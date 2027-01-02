@@ -25,7 +25,7 @@ def percent(value: str) -> float:
     return limit / 100
 
 
-def read_run(path: Path, cases: set[str], rows: int) -> dict[str, dict[str, str]]:
+def read_run(path: Path, cases: set[str], rows: int, reps: int) -> dict[str, dict[str, str]]:
     results = {}
     with path.open(encoding="utf-8", newline="") as stream:
         reader = csv.DictReader(stream, delimiter="\t")
@@ -39,7 +39,7 @@ def read_run(path: Path, cases: set[str], rows: int) -> dict[str, dict[str, str]
             if row["impl"] != "symtree" or int(row["rows"]) != rows or case in results:
                 raise ValueError(f"{label}: invalid participant, row count or duplicate case")
             for mode in MODES:
-                check_timing(row, mode, 5, label)
+                check_timing(row, mode, reps, label)
                 if float(row[f"{mode}_min_ns"]) <= 0:
                     raise ValueError(f"{label}: {mode} timing must be positive")
             if any(int(row[metric]) < 0 for metric in ALLOCATIONS):
@@ -71,8 +71,9 @@ def latency(label: str, deltas: list[float], limit: float, failures: list[str]) 
 
 
 def check_size(directory: Path, rows: int, cases: set[str], args, failures: list[str]) -> None:
-    baseline = [read_run(directory / f"{pair}-baseline.tsv", cases, rows) for pair in PAIRS]
-    candidate = [read_run(directory / f"{pair}-candidate.tsv", cases, rows) for pair in PAIRS]
+    reps = int((directory / "reps.txt").read_text(encoding="utf-8"))
+    baseline = [read_run(directory / f"{pair}-baseline.tsv", cases, rows, reps) for pair in PAIRS]
+    candidate = [read_run(directory / f"{pair}-candidate.tsv", cases, rows, reps) for pair in PAIRS]
     for case in sorted(cases):
         for field in ("depth", "trees", "features"):
             if len({run[case][field] for run in baseline + candidate}) != 1:

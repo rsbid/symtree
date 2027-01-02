@@ -52,6 +52,9 @@ performance_gate() {
     bash ci/bench/regression.sh measure "$work/build/baseline" "$work/build/candidate" \
         "$work/build/golden" "$work/golden" 20000
     python3 ci/bench/regression.py "$work/golden" "${limits[@]}" || status=1
+    bash ci/bench/regression.sh measure "$work/build/baseline" "$work/build/candidate" \
+        "$work/build/golden" "$work/golden-small" 4 7 8 15 16
+    python3 ci/bench/regression.py "$work/golden-small" "${limits[@]}" || status=1
 
     if [[ -z "$corpus" ]]; then
         corpus=$(production_controls "$work/controls")

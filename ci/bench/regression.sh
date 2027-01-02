@@ -41,7 +41,7 @@ build() {
 measure() {
     local baseline=$1 candidate=$2 corpus=$3 output=$4
     shift 4
-    local manifest case_name rows pair side binary
+    local manifest case_name rows reps pair side binary
     local -a pin=() order=()
     if [[ -n "${PIN_CPU:-}" ]]; then
         pin=(taskset -c "$PIN_CPU")
@@ -71,6 +71,12 @@ measure() {
     done
     printf '%s\n' "$@" > "$output/rows.txt"
     for rows in "$@"; do
+        # A pass over a few rows is short, and one interrupt would decide it.
+        reps=5
+        if (( rows < 64 )); then
+            reps=31
+        fi
+        printf '%s\n' "$reps" > "$output/$rows/reps.txt"
         for pair in 1 2 3 4; do
             order=(baseline candidate)
             if (( pair % 2 == 0 )); then
@@ -83,7 +89,7 @@ measure() {
                 fi
                 echo "rows=$rows pair=$pair $side"
                 "${pin[@]}" "$binary" --corpus "$corpus" --rows "$rows" \
-                    --reps 5 --warmup 10 --format tsv > "$output/$rows/$pair-$side.tsv"
+                    --reps "$reps" --warmup 10 --format tsv > "$output/$rows/$pair-$side.tsv"
             done
         done
     done

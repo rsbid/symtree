@@ -5,8 +5,8 @@
 //! tree. A model can reuse the same float borders and estimated, category or
 //! CTR values across trees, so this kernel resolves each distinct input once
 //! per row: float features become bin indices, category hashes and CTR values
-//! are read once, the conditions are evaluated into one byte per split, and
-//! the tree loop only reads those bytes. Models that do not fit the stack
+//! are read once, the conditions are evaluated kind by kind into one byte per
+//! split, and the tree loop only reads those bytes. Models that do not fit the stack
 //! scratch or reference a CTR the CTR kernel could not cache fall back to the
 //! generic path.
 
@@ -25,13 +25,26 @@ pub(crate) const STACK_CAT_SLOTS: usize = 16;
 /// Split conditions a single-row call evaluates into the stack bit buffer.
 pub(crate) const STACK_PREDICATES: usize = 256;
 
-/// One split in the compact tree plan.
+/// One split in the compact tree plan: the value it reads, what it is compared
+/// with, and the byte of the row's bits it writes.
 #[derive(Debug, Clone, Copy)]
-enum Condition {
-    Float { slot: u8, threshold: u32 },
-    OneHot { slot: u8, value: u32 },
-    Ctr { slot: u8, border: f32 },
-    Estimated { slot: u32, border: f32 },
+struct Condition<Slot, Limit> {
+    slot: Slot,
+    bit: u8,
+    limit: Limit,
+}
+
+/// The splits of every tree by their kind.
+///
+/// A row evaluates one kind after another. In the order of the trees the kind
+/// of the next split is a jump the processor often guesses wrong, and how often
+/// depended on where the code lay.
+#[derive(Debug, Clone)]
+struct Conditions {
+    floats: Vec<Condition<u8, u32>>,
+    one_hot: Vec<Condition<u8, u32>>,
+    ctrs: Vec<Condition<u8, f32>>,
+    estimated: Vec<Condition<u32, f32>>,
 }
 
 /// The row values a [`FeatureKernel`] reads besides its own scratch.
@@ -72,7 +85,7 @@ pub(crate) struct FeatureKernel {
     float_modes: Vec<NanMode>,
     float_borders: Vec<Vec<f32>>,
     cat_slots: Vec<FeatureIndex>,
-    conditions: Vec<Condition>,
+    conditions: Conditions,
     tree_offsets: Vec<usize>,
 }
 
@@ -102,7 +115,7 @@ struct Builder<'model> {
     float_keys: Vec<FloatKey>,
     float_borders: Vec<Vec<f32>>,
     cat_slots: Vec<usize>,
-    conditions: Vec<Condition>,
+    conditions: Conditions,
     tree_offsets: Vec<usize>,
 }
 
@@ -119,15 +132,17 @@ impl<'model> Builder<'model> {
             float_keys: Vec::new(),
             float_borders: Vec::new(),
             cat_slots: Vec::new(),
-            conditions: Vec::new(),
+            conditions: Conditions {
+                floats: Vec::new(),
+                one_hot: Vec::new(),
+                ctrs: Vec::new(),
+                estimated: Vec::new(),
+            },
             tree_offsets: Vec::new(),
         }
     }
 
-    fn finish(self) -> Result<Option<FeatureKernel>, Error> {
-        if self.conditions.len() > STACK_PREDICATES {
-            return Ok(None);
-        }
+    fn finish(self) -> Result<FeatureKernel, Error> {
         let float_flats = self.float_keys.iter().map(|key| key.flat).collect::<Vec<_>>();
         let float_modes = self
             .float_keys
@@ -139,14 +154,48 @@ impl<'model> Builder<'model> {
             .iter()
             .map(|flat| FeatureIndex::new(*flat))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Some(FeatureKernel {
+        Ok(FeatureKernel {
             float_flats,
             float_modes,
             float_borders: self.float_borders,
             cat_slots,
             conditions: self.conditions,
             tree_offsets: self.tree_offsets,
-        }))
+        })
+    }
+}
+
+impl Conditions {
+    /// Write one byte per split.
+    fn evaluate(
+        &self,
+        inputs: FeatureInputs<'_>,
+        scratch: &mut FeatureScratch,
+    ) -> Result<(), FormatError> {
+        let FeatureScratch { float_bins, cat_hashes, bits } = scratch;
+        for Condition { slot, bit, limit } in &self.floats {
+            let bin = *float_bins.get(usize::from(*slot)).ok_or(FormatError::TreeShape)?;
+            *bits.get_mut(usize::from(*bit)).ok_or(FormatError::TreeShape)? =
+                u8::from(bin > *limit);
+        }
+        for Condition { slot, bit, limit } in &self.one_hot {
+            let hash = *cat_hashes.get(usize::from(*slot)).ok_or(FormatError::TreeShape)?;
+            *bits.get_mut(usize::from(*bit)).ok_or(FormatError::TreeShape)? =
+                u8::from(hash == *limit);
+        }
+        for Condition { slot, bit, limit } in &self.ctrs {
+            let ctr = inputs.ctr.ok_or(FormatError::TreeShape)?;
+            let value = ctr.value(usize::from(*slot)).ok_or(FormatError::TreeShape)?;
+            *bits.get_mut(usize::from(*bit)).ok_or(FormatError::TreeShape)? =
+                u8::from(value > *limit);
+        }
+        for Condition { slot, bit, limit } in &self.estimated {
+            let index = usize::try_from(*slot).map_err(|_error| FormatError::TreeShape)?;
+            let value = *inputs.estimated.get(index).ok_or(FormatError::TreeShape)?;
+            *bits.get_mut(usize::from(*bit)).ok_or(FormatError::TreeShape)? =
+                u8::from(value > *limit);
+        }
+        Ok(())
     }
 }
 
@@ -160,6 +209,9 @@ impl FeatureKernel {
         estimated: &[usize],
         ctr: Option<&CtrKernel>,
     ) -> Result<Option<Self>, Error> {
+        if trees.iter().map(|tree| tree.splits().len()).sum::<usize>() > STACK_PREDICATES {
+            return Ok(None);
+        }
         let mut builder = Builder::new(features, estimated, ctr);
         builder.tree_offsets.push(0);
         let Some(has_non_float) = collect_keys(&mut builder, trees) else {
@@ -182,13 +234,16 @@ impl FeatureKernel {
             borders.sort_by(f32::total_cmp);
             borders.dedup_by(|left, right| left.to_bits() == right.to_bits());
         }
+        let mut position = 0_usize;
         for tree in trees {
             for split in tree.splits() {
-                builder.conditions.push(condition(&builder, *split)?);
+                let bit = u8::try_from(position).map_err(|_error| FormatError::LimitExceeded)?;
+                add_condition(&mut builder, *split, bit)?;
+                position += 1;
             }
-            builder.tree_offsets.push(builder.conditions.len());
+            builder.tree_offsets.push(position);
         }
-        builder.finish()
+        builder.finish().map(Some)
     }
 
     /// Resolve the row values and evaluate every split condition into bits.
@@ -208,32 +263,7 @@ impl FeatureKernel {
             let hash = row.category(*feature)?;
             *scratch.cat_hashes.get_mut(slot).ok_or(FormatError::TreeShape)? = hash;
         }
-        for (position, split) in self.conditions.iter().enumerate() {
-            let bit = match *split {
-                Condition::Float { slot, threshold } => {
-                    let bin =
-                        *scratch.float_bins.get(usize::from(slot)).ok_or(FormatError::TreeShape)?;
-                    u8::from(bin > threshold)
-                }
-                Condition::OneHot { slot, value } => {
-                    let hash =
-                        *scratch.cat_hashes.get(usize::from(slot)).ok_or(FormatError::TreeShape)?;
-                    u8::from(hash == value)
-                }
-                Condition::Ctr { slot, border } => {
-                    let ctr = inputs.ctr.ok_or(FormatError::TreeShape)?;
-                    let value = ctr.value(usize::from(slot)).ok_or(FormatError::TreeShape)?;
-                    u8::from(value > border)
-                }
-                Condition::Estimated { slot, border } => {
-                    let index = usize::try_from(slot).map_err(|_error| FormatError::TreeShape)?;
-                    let value = *inputs.estimated.get(index).ok_or(FormatError::TreeShape)?;
-                    u8::from(value > border)
-                }
-            };
-            *scratch.bits.get_mut(position).ok_or(FormatError::TreeShape)? = bit;
-        }
-        Ok(())
+        self.conditions.evaluate(inputs, scratch).map_err(Error::from)
     }
 
     /// Sum the scalar leaf of every tree from the prepared bit buffer.
@@ -366,7 +396,8 @@ fn fill_borders(builder: &mut Builder<'_>, trees: &[TreeLayout]) -> Result<(), E
     Ok(())
 }
 
-fn condition(builder: &Builder<'_>, split: Split) -> Result<Condition, Error> {
+fn add_condition(builder: &mut Builder<'_>, split: Split, bit: u8) -> Result<(), Error> {
+    let narrow = |slot: usize| u8::try_from(slot).map_err(|_error| FormatError::LimitExceeded);
     match split {
         Split::Float { feature, border, nan_mode } => {
             let key = FloatKey { flat: feature.get(), mode: mode_code(nan_mode) };
@@ -376,36 +407,30 @@ fn condition(builder: &Builder<'_>, split: Split) -> Result<Condition, Error> {
             let threshold = borders
                 .binary_search_by(|probe| probe.total_cmp(&border.get()))
                 .map_err(|_error| FormatError::TreeShape)?;
-            Ok(Condition::Float {
-                slot: u8::try_from(slot).map_err(|_error| FormatError::LimitExceeded)?,
-                threshold: u32::try_from(threshold).map_err(|_error| FormatError::LimitExceeded)?,
-            })
+            let limit = u32::try_from(threshold).map_err(|_error| FormatError::LimitExceeded)?;
+            builder.conditions.floats.push(Condition { slot: narrow(slot)?, bit, limit });
         }
         Split::OneHot { feature, value } => {
             let slot = builder
                 .cat_slots
                 .binary_search(&feature.get())
                 .map_err(|_error| FormatError::TreeShape)?;
-            Ok(Condition::OneHot {
-                slot: u8::try_from(slot).map_err(|_error| FormatError::LimitExceeded)?,
-                value,
-            })
+            builder.conditions.one_hot.push(Condition { slot: narrow(slot)?, bit, limit: value });
         }
         Split::Estimated { feature, border } => {
             let index = usize::try_from(feature).map_err(|_error| FormatError::TreeShape)?;
             let slot = *builder.estimated.get(index).ok_or(FormatError::TreeShape)?;
-            Ok(Condition::Estimated {
-                slot: u32::try_from(slot).map_err(|_error| FormatError::LimitExceeded)?,
-                border: border.get(),
-            })
+            let slot = u32::try_from(slot).map_err(|_error| FormatError::LimitExceeded)?;
+            builder.conditions.estimated.push(Condition { slot, bit, limit: border.get() });
         }
         Split::Ctr { feature, border } => {
             let index = usize::try_from(feature).map_err(|_error| FormatError::TreeShape)?;
             let ctr = builder.ctr.ok_or(FormatError::TreeShape)?;
             let slot = ctr.slot(index).ok_or(FormatError::TreeShape)?;
-            Ok(Condition::Ctr { slot, border: border.get() })
+            builder.conditions.ctrs.push(Condition { slot, bit, limit: border.get() });
         }
     }
+    Ok(())
 }
 
 fn binarize(value: f64, mode: Option<&NanMode>, borders: Option<&Vec<f32>>) -> Result<u32, Error> {
@@ -670,12 +695,17 @@ mod tests {
                 .expect("tree is valid"),
             );
         }
+        let row = Features::new().float(1.0).cat("x");
+        let at_limit = mixed_model(trees.iter().take(256).cloned().collect(), kinds.clone());
+        assert!(at_limit.feature_kernel.is_some(), "256 splits fit the stack");
+        let fits = at_limit.predict_features(&row).expect("the row is valid");
+        assert_eq!(fits.to_bits(), 256.0_f64.to_bits(), "every split is read");
+
         let mut model = mixed_model(trees, kinds);
         assert!(model.feature_kernel.is_none());
         model.quantized_row = None;
-        let row = Features::new().float(1.0).cat("x");
         let score = model.predict_features(&row).expect("fallback scores");
-        assert!(score.is_finite());
+        assert_eq!(score.to_bits(), 257.0_f64.to_bits(), "the fallback reads them too");
     }
 
     #[test]

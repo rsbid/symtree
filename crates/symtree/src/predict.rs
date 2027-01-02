@@ -98,7 +98,7 @@ impl Model {
         let mut scores = Vec::with_capacity(rows.len());
         for row in rows {
             self.check_float_row(row)?;
-            let raw = kernel.sum(row, self.leaves(), &mut bins)?;
+            let raw = kernel.sum(&FloatRow::new(row), self.leaves(), &mut bins)?;
             scores.push(self.scale_and_bias().apply(raw));
         }
         Ok(Some(scores))
@@ -362,7 +362,7 @@ impl Model {
         let Some(kernel) = &self.float_kernel else {
             return Ok(None);
         };
-        kernel.with_bins(|bins| kernel.sum(values, self.leaves(), bins).map(Some))
+        kernel.score(&FloatRow::new(values), self.leaves()).map(Some)
     }
 
     fn fast_raw_features(&self, row: &impl Row) -> Result<Option<f64>, Error> {
@@ -372,10 +372,7 @@ impl Model {
         let Some(kernel) = &self.float_kernel else {
             return Ok(None);
         };
-        kernel.with_bins(|bins| {
-            kernel.fill_bins_features(row, bins)?;
-            kernel.sum_bins(bins, self.leaves()).map(Some)
-        })
+        kernel.score(row, self.leaves()).map(Some)
     }
 
     fn fast_vector_features(&self, row: &impl Row, output: &mut [f64]) -> Result<bool, Error> {
@@ -385,10 +382,7 @@ impl Model {
         let Some(kernel) = &self.float_kernel else {
             return Ok(false);
         };
-        kernel.with_bins(|bins| {
-            kernel.fill_bins_features(row, bins)?;
-            kernel.sum_vector(bins, self.leaves(), output)
-        })?;
+        kernel.score_vector(row, self.leaves(), output)?;
         Ok(true)
     }
 
@@ -469,10 +463,7 @@ impl Model {
         let Some(kernel) = &self.float_kernel else {
             return Ok(false);
         };
-        kernel.with_bins(|bins| {
-            kernel.fill_bins(values, bins)?;
-            kernel.sum_vector(bins, self.leaves(), output)
-        })?;
+        kernel.score_vector(&FloatRow::new(values), self.leaves(), output)?;
         Ok(true)
     }
 

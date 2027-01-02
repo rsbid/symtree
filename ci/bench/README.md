@@ -258,10 +258,11 @@ The GitHub Actions `performance` job compares the tested tree with the PR base
 or the commit before the push (`HEAD^` on manual runs). It builds both with the
 same toolchain, pins inference to one logical CPU and runs four A/B pairs,
 reversing the order every pair. It covers all checked-in golden cases, including
-cases added after the baseline, at 20,000 rows and five generated production
-models at 32 and 2,048 rows. Each measurement uses five timed repetitions after
-two warmup passes per mode. Tiny batches below 32 rows are too short for a
-stable cross-process A/B gate and stay in the reference matrix instead.
+cases added after the baseline, at 4, 7, 8, 15, 16 and 20,000 rows and five
+generated production models at 32 and 2,048 rows. Each measurement uses five
+timed repetitions after two warmup passes per mode, and 31 repetitions below
+64 rows, where one pass is short. The small sizes stand on both sides of the
+cutoffs between the single-row path and the block.
 
 For single-row and batch latency separately, the hosted job fails on a median
 slowdown above 15% for any case or 5% for the suite median, when at least three
