@@ -506,6 +506,13 @@ struct Quantized {
     splits: Vec<BinSplit>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScalarWalk {
+    General,
+    Numeric6,
+    Numeric8,
+}
+
 /// The column codes of every bucket of one CTR table, computed at load: a row
 /// then reads bytes that lie together in place of a division and a search for
 /// each CTR of the table.
@@ -752,6 +759,19 @@ const fn float_order(bits: u32) -> u32 {
     if bits >> 31 == 0 { bits ^ (1 << 31) } else { !bits }
 }
 
+fn uniform_depth(tree_offsets: &[usize]) -> Option<usize> {
+    let mut ranges = tree_offsets.windows(2);
+    let [first, second] = ranges.next()? else { return None };
+    let depth = second.checked_sub(*first)?;
+    for range in ranges {
+        let [start, end] = range else { return None };
+        if end.checked_sub(*start)? != depth {
+            return None;
+        }
+    }
+    Some(depth)
+}
+
 fn quantized_threshold(condition: Predicate, position: usize, keys: &[u32]) -> Option<u8> {
     match condition {
         Predicate::Float { threshold, .. } => u8::try_from(threshold).ok(),
@@ -919,6 +939,8 @@ pub(crate) struct QuantizedRow {
     strips: Option<RowStrips>,
     /// Absent for a model whose tables are too large; each CTR is computed.
     codes: Option<Vec<TableCodes>>,
+    /// The scalar leaf walk selected when the model was loaded.
+    walk: ScalarWalk,
 }
 
 impl QuantizedRow {
@@ -931,12 +953,22 @@ impl QuantizedRow {
         // An unavailable fast plan must not change which models the reader accepts.
         let plan = Plan::build_from_keys(model, keys).ok()?;
         let quantized = plan.columns.quantized()?;
+        // One-hot splits need equality even when all trees have the same depth.
+        let walk = if quantized.bins.iter().any(|bin| matches!(bin.source, BinSource::OneHot(_))) {
+            ScalarWalk::General
+        } else {
+            match uniform_depth(&plan.tree_offsets) {
+                Some(6) => ScalarWalk::Numeric6,
+                Some(8) => ScalarWalk::Numeric8,
+                _ => ScalarWalk::General,
+            }
+        };
         // The strips sum one value per tree; a vector model walks its splits.
         let scalar = model.dimension() == 1_usize;
         let strips = scalar.then(|| RowStrips::new(&plan, quantized, budget)).flatten();
         let left = budget.saturating_sub(strips.as_ref().map_or(0, RowStrips::bytes));
         let codes = TableCodes::for_plan(model, &plan, quantized, left);
-        Some(Self { plan, strips, codes })
+        Some(Self { plan, strips, codes, walk })
     }
 
     pub(crate) fn sum_with(
@@ -1054,6 +1086,11 @@ impl QuantizedRow {
     fn sum_scalar(&self, bins: &[u8], leaves: Leaves<'_>, output: &mut f64) -> Result<(), Error> {
         let plan = &self.plan;
         let quantized = plan.columns.quantized().ok_or(FormatError::TreeShape)?;
+        match self.walk {
+            ScalarWalk::Numeric6 => return self.sum_scalar_fixed::<6>(bins, leaves, output),
+            ScalarWalk::Numeric8 => return self.sum_scalar_fixed::<8>(bins, leaves, output),
+            ScalarWalk::General => {}
+        }
         let count = plan.tree_offsets.len().saturating_sub(1);
         let chunks = count / 4;
         let mut tree = 0_usize;
@@ -1079,6 +1116,64 @@ impl QuantizedRow {
         }
         Ok(())
     }
+
+    #[inline(never)]
+    fn sum_scalar_fixed<const DEPTH: usize>(
+        &self,
+        bins: &[u8],
+        leaves: Leaves<'_>,
+        output: &mut f64,
+    ) -> Result<(), Error> {
+        let plan = &self.plan;
+        let quantized = plan.columns.quantized().ok_or(FormatError::TreeShape)?;
+        let count = plan.tree_offsets.len().saturating_sub(1);
+        let chunks = count / 4;
+        let mut tree = 0_usize;
+        for _ in 0..chunks {
+            let first = fixed_index::<DEPTH>(plan, quantized, bins, tree)?;
+            let second = fixed_index::<DEPTH>(plan, quantized, bins, tree + 1)?;
+            let third = fixed_index::<DEPTH>(plan, quantized, bins, tree + 2)?;
+            let fourth = fixed_index::<DEPTH>(plan, quantized, bins, tree + 3)?;
+            let first_value = leaves.value(tree, first).ok_or(FormatError::TreeShape)?;
+            let second_value = leaves.value(tree + 1, second).ok_or(FormatError::TreeShape)?;
+            let third_value = leaves.value(tree + 2, third).ok_or(FormatError::TreeShape)?;
+            let fourth_value = leaves.value(tree + 3, fourth).ok_or(FormatError::TreeShape)?;
+            *output += first_value;
+            *output += second_value;
+            *output += third_value;
+            *output += fourth_value;
+            tree += 4;
+        }
+        while tree < count {
+            let index = fixed_index::<DEPTH>(plan, quantized, bins, tree)?;
+            *output += leaves.value(tree, index).ok_or(FormatError::TreeShape)?;
+            tree += 1;
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+fn numeric_leaf_index(splits: &[BinSplit], bins: &[u8]) -> Result<usize, Error> {
+    let mut index = 0_usize;
+    for (position, split) in splits.iter().enumerate() {
+        let column = usize::try_from(split.column).map_err(|_error| FormatError::TreeShape)?;
+        let bin = *bins.get(column).ok_or(FormatError::TreeShape)?;
+        index |= usize::from(bin > split.threshold) << position;
+    }
+    Ok(index)
+}
+
+fn fixed_index<const DEPTH: usize>(
+    plan: &Plan,
+    quantized: &Quantized,
+    bins: &[u8],
+    tree: usize,
+) -> Result<usize, Error> {
+    let start = *plan.tree_offsets.get(tree).ok_or(FormatError::TreeShape)?;
+    let end = start.checked_add(DEPTH).ok_or(FormatError::TreeShape)?;
+    let splits = quantized.splits.get(start..end).ok_or(FormatError::TreeShape)?;
+    numeric_leaf_index(splits, bins)
 }
 
 fn quantized_index(
@@ -1567,7 +1662,7 @@ mod tests {
 
     use super::{
         BLOCK_MAX, BinSource, BinSplit, CompactState, QuantizedInput, QuantizedScratch, RowStrips,
-        ScratchBuffer, block_rows, blocks,
+        ScalarWalk, ScratchBuffer, block_rows, blocks, numeric_leaf_index, uniform_depth,
     };
     use crate::ctr::{CtrFeature, CtrTable, CtrType, CtrValues, Projection};
     use crate::features::Features;
@@ -2128,6 +2223,85 @@ mod tests {
     }
 
     #[test]
+    fn a_uniform_depth_is_the_common_tree_depth() {
+        assert_eq!(uniform_depth(&[0, 6, 12, 18]), Some(6));
+        assert_eq!(uniform_depth(&[0, 6, 12, 20]), None);
+        assert_eq!(uniform_depth(&[0]), None);
+        assert_eq!(uniform_depth(&[]), None);
+    }
+
+    #[test]
+    fn the_numeric_leaf_index_matches_the_split_walk() {
+        let numeric: Vec<_> = (0..6)
+            .map(|column| BinSplit {
+                column: u32::try_from(column).expect("small column index"),
+                threshold: 1,
+                one_hot: false,
+            })
+            .collect();
+        let bins = [0_u8, 2, 1, 3, 0, 2];
+        // Only positions 1, 3 and 5 exceed the threshold.
+        assert_eq!(numeric_leaf_index(&numeric, &bins).expect("numeric splits"), 42);
+        let short = bins.get(..4).expect("the fixture has six bins");
+        assert!(matches!(
+            numeric_leaf_index(&numeric, short),
+            Err(crate::Error::Format(crate::FormatError::TreeShape))
+        ));
+    }
+
+    #[test]
+    fn scalar_walk_preserves_leaf_bits_and_tree_order_with_a_tail() {
+        let next = f32::from_bits(0.5_f32.to_bits() + 1);
+        let rows = [
+            Features::new().cat("a").float(0.5),
+            Features::new().cat("b").float(f64::from(next).midpoint(0.5)),
+            Features::new().cat("unseen").float(f64::from(next)),
+            Features::new().cat("a").float(f64::NAN),
+        ];
+        for (depth, one_hot, expected) in [
+            (6_usize, false, ScalarWalk::Numeric6),
+            (8, false, ScalarWalk::Numeric8),
+            (6, true, ScalarWalk::General),
+            (8, true, ScalarWalk::General),
+        ] {
+            let mut model = scalar_walk_model(depth, one_hot);
+            let kernel = model.quantized_row.as_mut().expect("quantized row");
+            kernel.strips = None;
+            assert_eq!(kernel.walk, expected);
+            assert_quantized_matches_generic(&model, &rows);
+        }
+    }
+
+    fn scalar_walk_model(depth: usize, one_hot: bool) -> Model {
+        let mut parts = ctr_model_parts();
+        parts.features = FeatureMap::new(vec![
+            (FeatureKind::Category, None),
+            (FeatureKind::Float(NanMode::Max), None),
+        ]);
+        let mut splits = vec![Split::ctr(0, border(0.5)); depth - 1];
+        splits.push(Split::float(feature(1), border(0.5), NanMode::Max));
+        parts.trees = (0..513_u32)
+            .map(|tree| {
+                splits.rotate_left(1);
+                if one_hot && tree == 512 {
+                    *splits.last_mut().expect("nonempty tree") =
+                        Split::one_hot(feature(0), category_hash("b"));
+                }
+                let leaves = (0..(1_u32 << depth))
+                    .map(|leaf| match tree {
+                        0 => 1e16,
+                        1 => 1.0,
+                        2 => -1e16,
+                        _ => f64::from(tree + leaf) / 7.0,
+                    })
+                    .collect();
+                ObliviousTree::new(splits.clone(), leaves).expect("valid tree")
+            })
+            .collect();
+        Model::new(parts).expect("valid model")
+    }
+
+    #[test]
     fn the_row_tables_change_no_bit_and_keep_to_their_budget() {
         for case in ["text-mixed-wide", "cat-combo-ctr-depth10"] {
             let case = format!("{}/../../corpus/v1/{case}", env!("CARGO_MANIFEST_DIR"));
@@ -2201,6 +2375,77 @@ mod tests {
             text: None,
         })
         .expect("model is valid")
+    }
+
+    fn wide_uniform_model(depth: usize) -> Model {
+        let mut kinds = vec![(FeatureKind::Float(NanMode::Min), None); 1_000];
+        kinds.push((FeatureKind::Category, None));
+        let projection =
+            Projection { cats: vec![feature(1_000)], floats: Vec::new(), one_hots: Vec::new() };
+        let ctr = CtrFeature {
+            table: 0,
+            ctr_type: CtrType::Borders,
+            target_border: 0,
+            prior_num: 0.0,
+            prior_denom: 1.0,
+            shift: 0.0,
+            scale: 1.0,
+            projection,
+        };
+        let hash = combine(0, sign_extend(category_hash("a")));
+        let table = CtrTable::new(
+            vec![(hash, 0_u32)],
+            CtrValues::History { counts: vec![0, 10], classes: 2 },
+            0,
+        )
+        .expect("table is valid");
+        let leaves = 1_usize << depth;
+        let trees = (0..64_usize)
+            .map(|tree| {
+                let mut splits: Vec<_> = (0..depth)
+                    .map(|position| {
+                        let column = (tree * depth + position) % 1_000;
+                        Split::float(feature(column), border(0.5), NanMode::Min)
+                    })
+                    .collect();
+                if tree == 0 {
+                    *splits.first_mut().expect("a nonzero depth") = Split::ctr(0, border(0.5));
+                }
+                let values = (0..leaves)
+                    .map(|leaf| f64::from(u32::try_from(tree * leaves + leaf).expect("fits")) / 7.0)
+                    .collect();
+                ObliviousTree::new(splits, values).expect("a uniform tree")
+            })
+            .collect();
+        Model::new(ModelParts {
+            trees,
+            features: FeatureMap::new(kinds),
+            scale_and_bias: ScaleAndBias::new(1.0, 0.0).expect("scale is finite"),
+            loss: Loss::Rmse,
+            ctr_features: vec![ctr],
+            ctr_tables: vec![table],
+            estimated: Vec::new(),
+            text: None,
+        })
+        .expect("model is valid")
+    }
+
+    #[test]
+    fn wide_uniform_depth_models_select_the_fixed_walk() {
+        let row = (0..1_000).fold(Features::new(), |row, _| row.float(0.5)).cat("unused");
+        for (depth, expected) in [(6_usize, ScalarWalk::Numeric6), (8, ScalarWalk::Numeric8)] {
+            let model = wide_uniform_model(depth);
+            let kernel = model.quantized_row.as_ref().expect("the quantized plan is loaded");
+            assert!(kernel.strips.is_some(), "the strips fit their limit");
+            let plan = kernel.plan.columns.quantized().expect("quantized columns");
+            assert_eq!(kernel.walk, expected, "depth {depth}");
+            let codes = vec![1_u8; plan.bins.len()];
+            assert!(
+                kernel.strips_for(&codes, plan.splits.len()).is_none(),
+                "a wide row walks the depth-{depth} splits"
+            );
+            assert_quantized_matches_generic(&model, std::slice::from_ref(&row));
+        }
     }
 
     #[test]
