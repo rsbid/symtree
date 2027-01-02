@@ -14,11 +14,12 @@
 //! leaves in the same order as the single-row kernel.
 
 use crate::error::{Error, FormatError, ShapeError};
+use crate::float_bins::{GROUP_ROWS, read_group, write_bins};
 use crate::leaf_sum::{
     TRIPLE_WINDOW, add_leaf_triples, add_leaf_vectors, add_leaves, add_rest_triples,
 };
 use crate::model::{Leaves, Model, Split};
-use crate::types::{FeatureIndex, NanMode, narrow_to_f32};
+use crate::types::{FeatureIndex, NanMode};
 
 /// Largest rows per block. The bin matrix of a block is `slots * rows` bytes,
 /// so a small block keeps it near the cache next to the indexes and row sums.
@@ -29,13 +30,6 @@ const BLOCK_ROWS: usize = 512_usize;
 /// A wide model shrinks its block instead of allocating `slots * 512` bytes;
 /// the same bound also covers the index and output scratch per row.
 const BINS_BUDGET: usize = 256 * 1024;
-
-/// Rows binarized together.
-const BIN_ROWS: usize = 64;
-
-/// Most borders a value is compared with one by one; past it a binary search
-/// takes fewer steps than the vectorized count.
-const COUNTED_BORDERS: usize = 64;
 
 /// Whether three outputs are summed as four. With registers of 256 bits that is
 /// one addition for a row; with 128 bits it is two, and one of three values
@@ -52,6 +46,13 @@ struct FloatSlot {
     nan_mode: NanMode,
     /// Sorted unique borders; a bin is the number of borders below the value.
     borders: Vec<f32>,
+}
+
+impl FloatSlot {
+    fn value(&self, row: &[f64]) -> Result<f64, ShapeError> {
+        let index = self.flat.get();
+        row.get(index).copied().ok_or(ShapeError::FeatureType { index })
+    }
 }
 
 /// One split compiled to a feature slot and a threshold in that slot's bins.
@@ -210,15 +211,23 @@ impl<'model> FloatBatch<'model> {
     }
 
     /// Binarizes every used feature for every row of the block into its column.
+    ///
+    /// The rows are read in groups, so a row is still in cache when its next
+    /// feature is read.
     fn fill_bins(&mut self, rows: &[&[f64]]) -> Result<(), Error> {
         let stride = rows.len();
         let Self { slots, bins, .. } = self;
         let total = slots.len().checked_mul(stride).ok_or(FormatError::LimitExceeded)?;
         bins.clear();
         bins.resize(total, 0);
-        for (slot, column) in slots.iter().zip(bins.chunks_exact_mut(stride.max(1))) {
-            for (cells, group) in column.chunks_mut(BIN_ROWS).zip(rows.chunks(BIN_ROWS)) {
-                binarize_group(slot, group, cells)?;
+        let mut values = [0.0_f64; GROUP_ROWS];
+        for (number, group) in rows.chunks(GROUP_ROWS).enumerate() {
+            let first = number * GROUP_ROWS;
+            for (slot, column) in slots.iter().zip(bins.chunks_exact_mut(stride.max(1))) {
+                let cells =
+                    column.get_mut(first..first + group.len()).ok_or(FormatError::TreeShape)?;
+                read_group(group, &mut values, |row| slot.value(row))?;
+                write_bins(&values, slot.nan_mode, &slot.borders, cells)?;
             }
         }
         Ok(())
@@ -469,56 +478,6 @@ fn add_vector_leaves(
     Ok(())
 }
 
-/// Binarizes one feature for up to [`BIN_ROWS`] rows.
-fn binarize_group(slot: &FloatSlot, rows: &[&[f64]], cells: &mut [u8]) -> Result<(), Error> {
-    let feature = slot.flat.get();
-    let mut values = [0.0_f32; BIN_ROWS];
-    for (target, row) in values.iter_mut().zip(rows) {
-        let value = *row.get(feature).ok_or(ShapeError::FeatureType { index: feature })?;
-        *target = comparable(value, slot.nan_mode)?;
-    }
-    if slot.borders.len() <= COUNTED_BORDERS {
-        let bins = count_below(&values, &slot.borders);
-        for (cell, bin) in cells.iter_mut().zip(bins) {
-            *cell = bin;
-        }
-        return Ok(());
-    }
-    for (cell, value) in cells.iter_mut().zip(values) {
-        let below = slot.borders.partition_point(|border| *border < value);
-        *cell = u8::try_from(below).map_err(|_error| FormatError::LimitExceeded)?;
-    }
-    Ok(())
-}
-
-/// The value a border is compared with. A `NaN` is above no border as it is,
-/// and an infinity is above every border, because borders are finite.
-fn comparable(value: f64, nan_mode: NanMode) -> Result<f32, Error> {
-    let narrowed = narrow_to_f32(value);
-    if !narrowed.is_nan() {
-        return Ok(narrowed);
-    }
-    match nan_mode {
-        NanMode::Min => Ok(narrowed),
-        NanMode::Max => Ok(f32::INFINITY),
-        NanMode::Forbidden => Err(ShapeError::NanForbidden.into()),
-    }
-}
-
-/// The count of borders strictly below each value.
-///
-/// Every value is compared with every border, but the values are the inner
-/// loop, so the compiler compares several of them in one instruction.
-fn count_below(values: &[f32; BIN_ROWS], borders: &[f32]) -> [u8; BIN_ROWS] {
-    let mut counts = [0_u32; BIN_ROWS];
-    for border in borders {
-        for (count, value) in counts.iter_mut().zip(values) {
-            *count += u32::from(*border < *value);
-        }
-    }
-    counts.map(|count| count.to_le_bytes()[0])
-}
-
 fn apply_scale_and_bias(model: &Model, target: &mut [f64], dimension: usize) -> Result<(), Error> {
     if dimension == 1_usize {
         for value in target {
@@ -557,7 +516,8 @@ mod tests {
         reason = "test literals are exact and a panic is a failed test"
     )]
 
-    use super::{BIN_ROWS, COUNTED_BORDERS, FloatBatch, MAX_DEPTH, block_ranges, block_rows};
+    use super::{FloatBatch, MAX_DEPTH, block_ranges, block_rows};
+    use crate::float_bins::{COUNTED_BORDERS, GROUP_ROWS};
     use crate::loss::Loss;
     use crate::model::{FeatureMap, Model, ModelParts, ObliviousTree, ScaleAndBias, Split};
     use crate::types::{Border, FeatureIndex, FeatureKind, NanMode};
@@ -649,7 +609,7 @@ mod tests {
 
     /// Every value must get its single-row bits, whatever the size of the batch.
     fn check_sizes(model: &Model, values: &[[f64; 1]], label: &str) {
-        for rows in [1, BIN_ROWS - 1, BIN_ROWS, BIN_ROWS + 1, values.len()] {
+        for rows in [1, 15, 16, 17, 47, 63, GROUP_ROWS, GROUP_ROWS + 1, values.len()] {
             let block: Vec<&[f64]> = values.iter().take(rows).map(<[f64; 1]>::as_slice).collect();
             let mut batch = FloatBatch::new(model).expect("the plan builds").expect("float model");
             let mut scores = vec![0.0; block.len()];

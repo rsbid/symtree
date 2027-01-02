@@ -110,6 +110,11 @@ mod float_batch;
     clippy::redundant_pub_crate,
     reason = "the module is crate-private; `pub` would trip `unreachable_pub`"
 )]
+mod float_bins;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "the module is crate-private; `pub` would trip `unreachable_pub`"
+)]
 mod float_kernel;
 #[expect(
     clippy::redundant_pub_crate,

@@ -1,0 +1,124 @@
+//! Binarizing one float feature for a group of rows.
+//!
+//! Both batch kernels keep one byte column per float feature. They read the
+//! rows in groups: the rows of a group stay in cache while every feature is
+//! read from them, and the values of one feature become one array, so the
+//! compiler compares several of them with a border in one instruction.
+
+use crate::error::{Error, FormatError, ShapeError};
+use crate::types::{NanMode, narrow_to_f32};
+
+/// Rows whose features are read together.
+pub(crate) const GROUP_ROWS: usize = 64;
+
+/// Rows compared with a border together when there is no whole group.
+const PART_ROWS: usize = 16;
+
+/// Most borders a value is compared with one by one; past it a binary search
+/// takes fewer steps than the vectorized count.
+pub(crate) const COUNTED_BORDERS: usize = 64;
+
+/// Read one feature of up to [`GROUP_ROWS`] rows. The places after the last row
+/// keep what they held: clearing them for each feature of a wide model costs
+/// more than reading a few rows.
+pub(crate) fn read_group<T>(
+    rows: &[T],
+    values: &mut [f64; GROUP_ROWS],
+    read: impl Fn(&T) -> Result<f64, ShapeError>,
+) -> Result<(), ShapeError> {
+    for (value, row) in values.iter_mut().zip(rows) {
+        *value = read(row)?;
+    }
+    Ok(())
+}
+
+/// Write the count of `borders` strictly below each value, one cell per row.
+///
+/// A whole group is counted at once, a shorter one in parts of
+/// [`PART_ROWS`], and the rows after the last part are searched one by one: a
+/// wide model has small blocks, and there the rows that do not exist would
+/// take as long as those that do.
+pub(crate) fn write_bins(
+    values: &[f64; GROUP_ROWS],
+    nan_mode: NanMode,
+    borders: &[f32],
+    cells: &mut [u8],
+) -> Result<(), Error> {
+    if borders.len() > COUNTED_BORDERS {
+        return search(values, nan_mode, borders, cells);
+    }
+    if let Ok(whole) = <&mut [u8; GROUP_ROWS]>::try_from(&mut *cells) {
+        *whole = count_below(comparable_part(values, nan_mode)?, borders);
+        return Ok(());
+    }
+    let mut value_parts = values.chunks_exact(PART_ROWS);
+    let mut cell_parts = cells.chunks_exact_mut(PART_ROWS);
+    for (cell_part, value_part) in (&mut cell_parts).zip(&mut value_parts) {
+        let part: &[f64; PART_ROWS] =
+            value_part.try_into().map_err(|_error| FormatError::TreeShape)?;
+        cell_part.copy_from_slice(&count_below(comparable_part(part, nan_mode)?, borders));
+    }
+    let rest = value_parts.next().unwrap_or_default();
+    search(rest, nan_mode, borders, cell_parts.into_remainder())
+}
+
+/// Search the borders for each row.
+fn search(
+    values: &[f64],
+    nan_mode: NanMode,
+    borders: &[f32],
+    cells: &mut [u8],
+) -> Result<(), Error> {
+    for (cell, value) in cells.iter_mut().zip(values) {
+        let value = comparable(*value, nan_mode)?;
+        let below = borders.partition_point(|border| *border < value);
+        *cell = u8::try_from(below).map_err(|_error| FormatError::LimitExceeded)?;
+    }
+    Ok(())
+}
+
+/// The value the borders are compared with. A `NaN` is above no border as it
+/// is, and an infinity is above every border, because borders are finite.
+#[inline]
+const fn comparable(value: f64, nan_mode: NanMode) -> Result<f32, ShapeError> {
+    let narrowed = narrow_to_f32(value);
+    if !narrowed.is_nan() {
+        return Ok(narrowed);
+    }
+    match nan_mode {
+        NanMode::Min => Ok(narrowed),
+        NanMode::Max => Ok(f32::INFINITY),
+        NanMode::Forbidden => Err(ShapeError::NanForbidden),
+    }
+}
+
+/// [`comparable`] for many rows; with [`NanMode::Min`] it has nothing to check.
+#[inline]
+fn comparable_part<const ROWS: usize>(
+    values: &[f64; ROWS],
+    nan_mode: NanMode,
+) -> Result<[f32; ROWS], ShapeError> {
+    let mut narrowed = values.map(narrow_to_f32);
+    if matches!(nan_mode, NanMode::Min) {
+        return Ok(narrowed);
+    }
+    for (slot, value) in narrowed.iter_mut().zip(values) {
+        *slot = comparable(*value, nan_mode)?;
+    }
+    Ok(narrowed)
+}
+
+/// The count of borders strictly below each value.
+///
+/// Every value is compared with every border, but the values are the inner
+/// loop, so the compiler compares several of them in one instruction.
+#[inline]
+fn count_below<const ROWS: usize>(values: [f32; ROWS], borders: &[f32]) -> [u8; ROWS] {
+    let mut counts = [0_u32; ROWS];
+    for border in borders {
+        for (count, value) in counts.iter_mut().zip(&values) {
+            *count += u32::from(*border < *value);
+        }
+    }
+    counts.map(|count| count.to_le_bytes()[0])
+}

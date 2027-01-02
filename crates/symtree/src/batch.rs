@@ -19,6 +19,7 @@ use crate::ctr::{CtrFeature, CtrTable, UsedCtr, group_ctr};
 use crate::error::{Error, FormatError, ShapeError};
 use crate::features::Features;
 use crate::float_batch::FloatBatch;
+use crate::float_bins::{GROUP_ROWS, read_group, write_bins};
 use crate::float_kernel::{FloatKernel, STACK_BINS};
 use crate::leaf_sum::{add_leaf_vectors, add_leaves};
 use crate::model::{Leaves, Model, Split};
@@ -241,6 +242,15 @@ impl<'model> Batch<'model> {
         if !self.blocked {
             return self.score_float_kernel(rows, scores, dimension);
         }
+        self.score_blocks(rows, scores, dimension)
+    }
+
+    fn score_blocks<T: BatchRow>(
+        &mut self,
+        rows: &[T],
+        scores: &mut [f64],
+        dimension: usize,
+    ) -> Result<(), Error> {
         let stride = self.begin_blocks(dimension, rows.len())?;
         let model = self.model;
         for (start, end) in blocks(rows.len(), stride) {
@@ -248,11 +258,7 @@ impl<'model> Batch<'model> {
                 .get_mut(start.saturating_mul(dimension)..end.saturating_mul(dimension))
                 .ok_or(FormatError::TreeShape)?;
             let block = rows.get(start..end).ok_or(FormatError::TreeShape)?;
-            for (offset, values) in block.iter().enumerate() {
-                model.check_float_row(values)?;
-                let position = BlockPosition { index: offset, stride };
-                self.prepare_row(&FloatRow::new(values), position)?;
-            }
+            self.prepare_block(block, stride)?;
             self.accumulate_block(&mut BlockTarget {
                 output: target,
                 dimension,
@@ -305,27 +311,7 @@ impl<'model> Batch<'model> {
         if scores.len() != rows.len().checked_mul(dimension).ok_or(FormatError::LimitExceeded)? {
             return Err(FormatError::TreeShape.into());
         }
-        let stride = self.begin_blocks(dimension, rows.len())?;
-        let model = self.model;
-        for (start, end) in blocks(rows.len(), stride) {
-            let target = scores
-                .get_mut(start.saturating_mul(dimension)..end.saturating_mul(dimension))
-                .ok_or(FormatError::TreeShape)?;
-            let block = rows.get(start..end).ok_or(FormatError::TreeShape)?;
-            for (offset, values) in block.iter().enumerate() {
-                model.check_feature_row(values)?;
-                let position = BlockPosition { index: offset, stride };
-                self.prepare_row(&FeatureRow::new(values), position)?;
-            }
-            self.accumulate_block(&mut BlockTarget {
-                output: target,
-                dimension,
-                len: end - start,
-                stride,
-            })?;
-            apply_scale_and_bias(model, target, dimension)?;
-        }
-        Ok(())
+        self.score_blocks(rows, scores, dimension)
     }
 
     /// Build the split plan on first use.
@@ -356,10 +342,34 @@ impl<'model> Batch<'model> {
         Ok(stride)
     }
 
-    /// Evaluate every predicate for one row and write its column byte.
+    /// Write the columns of one block.
+    ///
+    /// The rows are checked before their floats are read by columns, so the
+    /// first bad row still gives the error.
+    fn prepare_block<T: BatchRow>(&mut self, rows: &[T], stride: usize) -> Result<(), Error> {
+        for (number, group) in rows.chunks(GROUP_ROWS).enumerate() {
+            let position = BlockPosition { index: number * GROUP_ROWS, stride };
+            let plan = active_plan(self.model, self.plan.as_ref())?;
+            for row in group {
+                row.check(self.model)?;
+                plan.check_nan(&row.view())?;
+            }
+            write_float_columns(plan, group, &mut self.scratch.bits, position)?;
+            for (offset, row) in group.iter().enumerate() {
+                let position = BlockPosition { index: position.index + offset, stride };
+                self.prepare_row(&row.view(), position)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluate the predicates of one row and write its column bytes. Float
+    /// columns of a quantized plan are written by [`write_float_columns`].
     fn prepare_row(&mut self, row: &impl Row, position: BlockPosition) -> Result<(), Error> {
         let plan = active_plan(self.model, self.plan.as_ref())?;
-        prepare_floats(plan, &mut self.scratch, row)?;
+        if plan.columns.quantized().is_none() {
+            prepare_floats(plan, &mut self.scratch, row)?;
+        }
         prepare_categories(plan, &mut self.scratch, row)?;
         prepare_ctr(self.model, plan, &mut self.scratch, row)?;
         self.model.text_outputs(row, &mut self.scratch.estimated)?;
@@ -381,6 +391,33 @@ impl<'model> Batch<'model> {
             let mut columns = Columns { bits: bits.as_slice(), indexes, stride: block.stride };
             accumulate_trees(model, plan, block, &mut columns)
         }
+    }
+}
+
+/// A row of a batch as the caller passes it.
+trait BatchRow {
+    fn check(&self, model: &Model) -> Result<(), ShapeError>;
+
+    fn view(&self) -> impl Row;
+}
+
+impl BatchRow for &[f64] {
+    fn check(&self, model: &Model) -> Result<(), ShapeError> {
+        model.check_float_row(self)
+    }
+
+    fn view(&self) -> impl Row {
+        FloatRow::new(self)
+    }
+}
+
+impl BatchRow for Features {
+    fn check(&self, model: &Model) -> Result<(), ShapeError> {
+        model.check_feature_row(self)
+    }
+
+    fn view(&self) -> impl Row {
+        FeatureRow::new(self)
     }
 }
 
@@ -503,6 +540,8 @@ impl Predicate {
 /// One byte column per used float, category, CTR or estimated value.
 #[derive(Debug, Clone)]
 struct Quantized {
+    /// The float columns; they come before the others.
+    floats: usize,
     bins: Vec<Bin>,
     splits: Vec<BinSplit>,
 }
@@ -723,19 +762,18 @@ impl Quantized {
             .iter()
             .map(|index| predicates.get(*index).copied())
             .collect::<Option<_>>()?;
-        Some(Self { bins, splits })
+        let floats = bins.iter().take_while(|bin| matches!(bin.source, BinSource::Float(_)));
+        Some(Self { floats: floats.count(), bins, splits })
     }
 
+    /// Write the columns of one row that are not float.
     fn write_bins(&self, scratch: &mut Scratch, position: BlockPosition) -> Result<(), Error> {
-        let Scratch { bins, cat_hashes, ctr_values, estimated, bits, .. } = scratch;
-        for (bin, cell) in
-            self.bins.iter().zip(bits.iter_mut().skip(position.index).step_by(position.stride))
-        {
+        let Scratch { cat_hashes, ctr_values, estimated, bits, .. } = scratch;
+        let first = self.floats * position.stride + position.index;
+        let cells = bits.iter_mut().skip(first).step_by(position.stride);
+        for (bin, cell) in self.bins.iter().skip(self.floats).zip(cells) {
             let value = match bin.source {
-                BinSource::Float(slot) => {
-                    usize::try_from(*bins.get(slot).ok_or(FormatError::TreeShape)?)
-                        .map_err(|_error| FormatError::LimitExceeded)?
-                }
+                BinSource::Float(_) => return Err(FormatError::TreeShape.into()),
                 BinSource::OneHot(slot) => {
                     let hash = cat_hashes.get(slot).ok_or(FormatError::TreeShape)?;
                     bin.category_code(*hash)
@@ -805,6 +843,8 @@ struct Plan {
     projections: Vec<usize>,
     tables: Vec<(usize, usize)>,
     used_ctr: Vec<UsedCtr>,
+    /// Float features whose `NaN` rejects a row.
+    forbidden: Vec<FeatureIndex>,
     columns: SplitColumns,
 }
 
@@ -1236,6 +1276,7 @@ impl Plan {
             projections: groups.projections,
             tables: groups.tables,
             used_ctr: groups.used,
+            forbidden: Vec::new(),
             columns: SplitColumns::Bits { splits: Vec::new(), predicates: Vec::new() },
         };
         plan.float_slots = plan
@@ -1249,6 +1290,12 @@ impl Plan {
                 })
             })
             .collect::<Result<_, FormatError>>()?;
+        plan.forbidden = plan
+            .float_slots
+            .iter()
+            .filter(|slot| matches!(slot.nan_mode, NanMode::Forbidden))
+            .map(|slot| slot.flat)
+            .collect();
         plan.cat_slots =
             cat.iter().map(|flat| FeatureIndex::new(*flat)).collect::<Result<_, FormatError>>()?;
         fill_borders(model, &plan.float_keys, &mut plan.float_slots)?;
@@ -1275,6 +1322,15 @@ impl Plan {
         plan.columns = Quantized::new(&predicates, &splits)
             .map_or(SplitColumns::Bits { splits, predicates }, SplitColumns::Quantized);
         Ok(plan)
+    }
+
+    fn check_nan(&self, row: &impl Row) -> Result<(), ShapeError> {
+        for feature in &self.forbidden {
+            if row.float(*feature)?.is_nan() {
+                return Err(ShapeError::NanForbidden);
+            }
+        }
+        Ok(())
     }
 
     fn column_count(&self) -> usize {
@@ -1411,6 +1467,28 @@ struct Columns<'columns, I> {
     bits: &'columns [u8],
     indexes: &'columns mut [I],
     stride: usize,
+}
+
+/// Write the float columns of a quantized plan for a group of checked rows.
+fn write_float_columns<T: BatchRow>(
+    plan: &Plan,
+    rows: &[T],
+    bits: &mut [u8],
+    position: BlockPosition,
+) -> Result<(), Error> {
+    let Some(quantized) = plan.columns.quantized() else { return Ok(()) };
+    let columns = bits.chunks_exact_mut(position.stride);
+    let mut values = [0.0_f64; GROUP_ROWS];
+    for (bin, column) in quantized.bins.iter().take(quantized.floats).zip(columns) {
+        let BinSource::Float(slot) = bin.source else { return Err(FormatError::TreeShape.into()) };
+        let slot = plan.float_slots.get(slot).ok_or(FormatError::TreeShape)?;
+        let cells = column
+            .get_mut(position.index..position.index + rows.len())
+            .ok_or(FormatError::TreeShape)?;
+        read_group(rows, &mut values, |row| row.view().float(slot.flat))?;
+        write_bins(&values, slot.nan_mode, &slot.borders, cells)?;
+    }
+    Ok(())
 }
 
 fn prepare_floats(plan: &Plan, scratch: &mut Scratch, row: &impl Row) -> Result<(), Error> {
@@ -1656,6 +1734,7 @@ mod tests {
     };
     use crate::ctr::{CtrFeature, CtrTable, CtrType, CtrValues, Projection};
     use crate::features::Features;
+    use crate::float_bins::GROUP_ROWS;
     use crate::hash::{category_hash, combine, sign_extend};
     use crate::limits::LoadOptions;
     use crate::loss::Loss;
@@ -1812,6 +1891,84 @@ mod tests {
             ctr_tables: vec![table],
             estimated: Vec::new(),
             text: None,
+        }
+    }
+
+    /// Floats with every `NaN` treatment and up to 255 borders beside a CTR.
+    fn mixed_model() -> Model {
+        let mut parts = ctr_model_parts();
+        parts.features = FeatureMap::new(vec![
+            (FeatureKind::Category, None),
+            (FeatureKind::Float(NanMode::Min), None),
+            (FeatureKind::Float(NanMode::Max), None),
+            (FeatureKind::Float(NanMode::Forbidden), None),
+        ]);
+        let stump = |flat: usize, index: u32, mode: NanMode| {
+            let split = Split::float(feature(flat), border(f64::from(index)), mode);
+            let leaves = vec![0.0, 0.1 * f64::from(index + 1)];
+            ObliviousTree::new(vec![split], leaves).expect("test tree is valid")
+        };
+        parts.trees.extend((0..255).map(|index| stump(1, index, NanMode::Min)));
+        parts.trees.extend((0..64).map(|index| stump(2, index, NanMode::Max)));
+        parts.trees.extend((0..65).map(|index| stump(3, index, NanMode::Forbidden)));
+        Model::new(parts).expect("model is valid")
+    }
+
+    #[test]
+    fn float_columns_of_a_mixed_model_match_the_single_row_path() {
+        let special = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300, -1e300, -0.0];
+        let values: Vec<f64> =
+            special.into_iter().chain((0..520_u32).map(|half| f64::from(half) / 2.0)).collect();
+        let rows: Vec<Features> = values
+            .iter()
+            .zip(values.iter().rev())
+            .map(|(up, down)| {
+                let checked = if up.is_nan() { 0.0 } else { *up };
+                let category = if down.is_nan() { "a" } else { "b" };
+                Features::new().cat(category).float(*up).float(*down).float(checked)
+            })
+            .collect();
+        let quantized = mixed_model();
+        assert!(quantized.quantized_row.is_some(), "the float columns are quantized");
+        let mut bits = quantized.clone();
+        bits.quantized_row = None;
+        for model in [&quantized, &bits] {
+            for count in [1, 15, 16, 17, 47, 63, GROUP_ROWS, GROUP_ROWS + 1, rows.len()] {
+                check_batch(model, rows.get(..count).expect("enough rows"));
+            }
+        }
+    }
+
+    fn check_batch(model: &Model, rows: &[Features]) {
+        let mut scores = Vec::new();
+        let mut batch = model.batch().expect("the plan builds");
+        batch.predict_many_features(rows, &mut scores).expect("rows are valid");
+        assert_eq!(scores.len(), rows.len());
+        for (row, score) in rows.iter().zip(&scores) {
+            let single = model.predict_features(row).expect("row is valid");
+            assert_eq!(score.to_bits(), single.to_bits(), "{} rows, {row:?}", rows.len());
+        }
+    }
+
+    #[test]
+    fn the_first_bad_row_of_a_mixed_batch_gives_the_error() {
+        let good = || Features::new().cat("a").float(1.0).float(1.0).float(1.0);
+        let nan = || Features::new().cat("a").float(1.0).float(1.0).float(f64::NAN);
+        let model = mixed_model();
+        let mut batch = model.batch().expect("the plan builds");
+        let mut scores = Vec::new();
+        for (first, second) in [(3, 9), (3, GROUP_ROWS + 1), (GROUP_ROWS, GROUP_ROWS + 1)] {
+            let mut rows: Vec<Features> = (0..GROUP_ROWS * 2).map(|_| good()).collect();
+            *rows.get_mut(first).expect("a row") = nan();
+            *rows.get_mut(second).expect("a row") = Features::new();
+            let nan_first = batch.predict_many_features(&rows, &mut scores);
+            assert!(matches!(nan_first, Err(crate::Error::Shape(crate::ShapeError::NanForbidden))));
+            rows.swap(first, second);
+            let short_first = batch.predict_many_features(&rows, &mut scores);
+            assert!(matches!(
+                short_first,
+                Err(crate::Error::Shape(crate::ShapeError::WrongLength { expected: 4, actual: 0 }))
+            ));
         }
     }
 
