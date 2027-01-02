@@ -12,6 +12,7 @@
 //! `value > bj` is `bin > j`. NaN is resolved once per feature from its
 //! [`NanMode`], not once per split.
 
+use crate::batch::FEW_ROWS;
 use crate::error::{Error, FormatError, ShapeError};
 use crate::limits::MAX_DEPTH;
 use crate::model::{FeatureMap, Leaves, Split, TreeLayout};
@@ -174,6 +175,17 @@ impl FloatKernel {
             }
         }
         builder.finish(trees)
+    }
+
+    /// Fewer rows than this take less time one by one than as a block. The
+    /// fewer splits a model has, the less a block has to pay for.
+    pub(crate) fn few_rows(&self) -> usize {
+        let splits: usize = self.trees.iter().map(|tree| usize::from(tree.depth)).sum();
+        match splits {
+            0..=31 => 4,
+            32..=63 => 6,
+            _ => FEW_ROWS,
+        }
     }
 
     /// Number of distinct float features the kernel binarizes per row.

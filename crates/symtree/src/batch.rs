@@ -35,10 +35,21 @@ use crate::types::{FeatureIndex, NanMode, narrow_to_f32};
 /// more than it saves.
 pub(crate) const BATCH_MIN_ROWS: usize = 64;
 
-/// Fewer rows than this are scored one by one when the model has a fast
+/// Fewer rows than this are scored one by one by a large model with a fast
 /// single-row path: a block pays for its columns and for a pass over every
 /// tree, and a few rows do not return that.
-const FEW_ROWS: usize = 8;
+pub(crate) const FEW_ROWS: usize = 8;
+
+/// The same for a model with categories whose leaves miss the cache: a block
+/// reads the leaves of one tree together.
+const FEW_LARGE_ROWS: usize = 3;
+
+/// Most bytes of leaves of a model with categories that keeps [`FEW_ROWS`].
+const FEW_ROWS_LEAF_BYTES: usize = 4 * 1024 * 1024;
+
+/// The same for a small model with categories: a block has little to pay for,
+/// and only a row alone is faster without it.
+const FEW_SMALL_ROWS: usize = 2;
 
 /// Largest row block; more rows do not improve the leaf reuse.
 const BLOCK_MAX: usize = 8192;
@@ -87,11 +98,21 @@ impl Model {
             || self.leaf_bytes() > LEAF_BUDGET
     }
 
-    /// Whether one mixed row takes less time than its share of a small block.
+    /// Fewer mixed rows than this take less time one by one than as a block.
     /// A short text is mostly tokenizer work, which both ways do alike.
-    fn has_fast_feature_row(&self) -> bool {
-        let compiled = self.float_kernel.is_some() || self.quantized_row.is_some();
-        compiled || (self.feature_kernel.is_some() && !self.features().has_text())
+    fn few_feature_rows(&self) -> usize {
+        if self.dimension() != 1_usize {
+            return 0;
+        }
+        if let Some(kernel) = &self.float_kernel {
+            return kernel.few_rows();
+        }
+        if self.quantized_row.is_some() {
+            let large = self.leaf_bytes() > FEW_ROWS_LEAF_BYTES;
+            return if large { FEW_LARGE_ROWS } else { FEW_ROWS };
+        }
+        let small = self.feature_kernel.is_some() && !self.features().has_text();
+        if small { FEW_SMALL_ROWS } else { 0 }
     }
 
     /// Whether a float-only model may take the compact float batch kernel.
@@ -139,6 +160,10 @@ pub struct Batch<'model> {
     /// keeps the per-row kernel; a large leaf array or any category/text
     /// feature uses the block.
     blocked: bool,
+    /// Fewer rows of floats than this are scored one by one.
+    few_float_rows: usize,
+    /// Fewer mixed rows than this are scored one by one.
+    few_feature_rows: usize,
     /// Scratch of the single-row path, which scores a few rows.
     row: RowScratch,
 }
@@ -162,6 +187,8 @@ impl<'model> Batch<'model> {
             kernel,
             compact: CompactState::Untried,
             blocked,
+            few_float_rows: kernel.map_or(0, FloatKernel::few_rows),
+            few_feature_rows: model.few_feature_rows(),
             row: RowScratch::default(),
         }
     }
@@ -246,7 +273,7 @@ impl<'model> Batch<'model> {
         if scores.len() != rows.len().checked_mul(dimension).ok_or(FormatError::LimitExceeded)? {
             return Err(FormatError::TreeShape.into());
         }
-        if rows.len() < FEW_ROWS && self.kernel.is_some() {
+        if rows.len() < self.few_float_rows {
             return self.score_float_kernel(rows, scores, dimension);
         }
         if matches!(self.compact, CompactState::Untried) {
@@ -330,7 +357,7 @@ impl<'model> Batch<'model> {
         if scores.len() != rows.len().checked_mul(dimension).ok_or(FormatError::LimitExceeded)? {
             return Err(FormatError::TreeShape.into());
         }
-        if rows.len() < FEW_ROWS && dimension == 1 && self.model.has_fast_feature_row() {
+        if rows.len() < self.few_feature_rows {
             for (row, score) in rows.iter().zip(scores) {
                 *score = self.model.predict_features_with(row, &mut self.row)?;
             }
@@ -1757,10 +1784,12 @@ mod tests {
     )]
 
     use super::{
-        BLOCK_MAX, BinSource, BinSplit, CompactState, FEW_ROWS, QuantizedInput, QuantizedScratch,
-        RowStrips, ScalarWalk, ScratchBuffer, block_rows, blocks, numeric_leaf_index,
-        uniform_depth,
+        BLOCK_MAX, BinSource, BinSplit, CompactState, FEW_LARGE_ROWS, FEW_ROWS, FEW_SMALL_ROWS,
+        QuantizedInput, QuantizedScratch, RowStrips, ScalarWalk, ScratchBuffer, block_rows, blocks,
+        numeric_leaf_index, uniform_depth,
     };
+    use std::path::Path;
+
     use crate::ctr::{CtrFeature, CtrTable, CtrType, CtrValues, Projection};
     use crate::features::Features;
     use crate::float_bins::GROUP_ROWS;
@@ -1835,7 +1864,8 @@ mod tests {
             "constructing a batch does not compile splits"
         );
         let mut scores = Vec::new();
-        let rows = vec![[1.0].as_slice(); FEW_ROWS];
+        let few_rows = model.few_feature_rows();
+        let rows = vec![[1.0].as_slice(); few_rows];
         batch
             .predict_many(rows.get(1..).expect("fewer rows"), &mut scores)
             .expect("the rows are valid");
@@ -1848,7 +1878,7 @@ mod tests {
         assert!(batch.plan.is_none(), "compact float rows do not build the generic plan");
 
         let mut feature_batch = model.batch().expect("the batch is valid");
-        let feature_rows = vec![Features::new().float(1.0); FEW_ROWS];
+        let feature_rows = vec![Features::new().float(1.0); few_rows];
         let few = feature_rows.get(1..).expect("fewer rows");
         feature_batch.predict_many_features(few, &mut scores).expect("the rows are valid");
         assert!(feature_batch.plan.is_none(), "a few feature rows build no plan");
@@ -1860,6 +1890,35 @@ mod tests {
             "feature rows never build or try the compact kernel"
         );
         assert!(feature_batch.plan.is_some(), "feature rows build the general plan");
+    }
+
+    #[test]
+    fn the_cutoff_of_a_few_rows_depends_on_the_model() {
+        let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/v1");
+        for (case, few) in [
+            ("float-shallow", 6),
+            ("float-nan-min", FEW_ROWS),
+            ("many-trees", FEW_ROWS),
+            ("cat-onehot", FEW_SMALL_ROWS),
+            ("cat-combo-ctr-depth10", FEW_ROWS),
+            ("text-mixed-wide", FEW_ROWS),
+            ("text-bow", 0),
+        ] {
+            let model = Model::from_path(corpus.join(case).join("model.cbm")).expect("it loads");
+            assert_eq!(model.few_feature_rows(), few, "{case}");
+        }
+        let vector = Model::from_path(corpus.join("multiclass/model.cbm")).expect("it loads");
+        let kernel = vector.float_kernel.as_ref().expect("the model has only floats");
+        assert_eq!(kernel.few_rows(), FEW_ROWS, "multiclass");
+
+        let mut parts = mixed_model_parts();
+        assert_eq!(model(parts.clone()).few_feature_rows(), FEW_ROWS, "leaves that fit the cache");
+        let splits: Vec<Split> = (0..16_u32)
+            .map(|index| Split::float(feature(1), border(f64::from(index)), NanMode::Min))
+            .collect();
+        let deep = ObliviousTree::new(splits, vec![0.0; 1 << 16]).expect("test tree is valid");
+        parts.trees.extend(vec![deep; 9]);
+        assert_eq!(model(parts).few_feature_rows(), FEW_LARGE_ROWS, "leaves that miss it");
     }
 
     #[test]
@@ -1934,7 +1993,7 @@ mod tests {
     }
 
     /// Floats with every `NaN` treatment and up to 255 borders beside a CTR.
-    fn mixed_model() -> Model {
+    fn mixed_model_parts() -> ModelParts {
         let mut parts = ctr_model_parts();
         parts.features = FeatureMap::new(vec![
             (FeatureKind::Category, None),
@@ -1950,6 +2009,10 @@ mod tests {
         parts.trees.extend((0..255).map(|index| stump(1, index, NanMode::Min)));
         parts.trees.extend((0..64).map(|index| stump(2, index, NanMode::Max)));
         parts.trees.extend((0..65).map(|index| stump(3, index, NanMode::Forbidden)));
+        parts
+    }
+
+    fn model(parts: ModelParts) -> Model {
         Model::new(parts).expect("model is valid")
     }
 
@@ -1967,7 +2030,7 @@ mod tests {
                 Features::new().cat(category).float(*up).float(*down).float(checked)
             })
             .collect();
-        let quantized = mixed_model();
+        let quantized = model(mixed_model_parts());
         assert!(quantized.quantized_row.is_some(), "the float columns are quantized");
         let mut bits = quantized.clone();
         bits.quantized_row = None;
@@ -1993,7 +2056,7 @@ mod tests {
     fn the_first_bad_row_of_a_mixed_batch_gives_the_error() {
         let good = || Features::new().cat("a").float(1.0).float(1.0).float(1.0);
         let nan = || Features::new().cat("a").float(1.0).float(1.0).float(f64::NAN);
-        let model = mixed_model();
+        let model = model(mixed_model_parts());
         let mut batch = model.batch().expect("the plan builds");
         let mut scores = Vec::new();
         let places = [(3, 5), (3, 9), (3, GROUP_ROWS + 1), (GROUP_ROWS, GROUP_ROWS + 1)];
