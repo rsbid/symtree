@@ -102,7 +102,7 @@ fn search(value: f64, nan_mode: NanMode, borders: &[f32]) -> Result<u8, Error> {
 /// The value the borders are compared with. A `NaN` is above no border as it
 /// is, and an infinity is above every border, because borders are finite.
 #[inline]
-const fn comparable(value: f64, nan_mode: NanMode) -> Result<f32, ShapeError> {
+pub(crate) const fn comparable(value: f64, nan_mode: NanMode) -> Result<f32, ShapeError> {
     let narrowed = narrow_to_f32(value);
     if !narrowed.is_nan() {
         return Ok(narrowed);

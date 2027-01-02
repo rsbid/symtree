@@ -15,6 +15,7 @@
 //! narrowing and strict comparison, and each row is still summed over the trees
 //! in model order. Only the loop order and the redundant work are different.
 
+use crate::border_rows::{BorderRows, FloatColumn};
 use crate::ctr::{CtrFeature, CtrTable, UsedCtr, group_ctr};
 use crate::error::{Error, FormatError, ShapeError};
 use crate::features::Features;
@@ -22,6 +23,7 @@ use crate::float_batch::FloatBatch;
 use crate::float_bins::{FloatCells, GROUP_ROWS};
 use crate::float_kernel::{FloatKernel, STACK_BINS};
 use crate::leaf_sum::{add_leaf_vectors, add_leaves};
+use crate::levels::Levels;
 use crate::model::{Leaves, Model, Split};
 use crate::predict::RowScratch;
 use crate::row::{FeatureRow, FloatRow, Row};
@@ -50,6 +52,10 @@ const FEW_ROWS_LEAF_BYTES: usize = 4 * 1024 * 1024;
 /// The same for a small model with categories: a block has little to pay for,
 /// and only a row alone is faster without it.
 const FEW_SMALL_ROWS: usize = 2;
+
+/// The same for a model whose single row is scored by levels, which takes less
+/// time than a walk over the trees.
+pub(crate) const FEW_ROWS_BY_LEVELS: usize = 16;
 
 /// Largest row block; more rows do not improve the leaf reuse.
 const BLOCK_MAX: usize = 8192;
@@ -105,9 +111,12 @@ impl Model {
             return 0;
         }
         if let Some(kernel) = &self.float_kernel {
-            return kernel.few_rows();
+            return kernel.few_rows(1);
         }
-        if self.quantized_row.is_some() {
+        if let Some(row) = &self.quantized_row {
+            if row.counts_by_levels() {
+                return FEW_ROWS_BY_LEVELS;
+            }
             let large = self.leaf_bytes() > FEW_ROWS_LEAF_BYTES;
             return if large { FEW_LARGE_ROWS } else { FEW_ROWS };
         }
@@ -187,7 +196,7 @@ impl<'model> Batch<'model> {
             kernel,
             compact: CompactState::Untried,
             blocked,
-            few_float_rows: kernel.map_or(0, FloatKernel::few_rows),
+            few_float_rows: kernel.map_or(0, |kernel| kernel.few_rows(model.dimension())),
             few_feature_rows: model.few_feature_rows(),
             row: RowScratch::default(),
         }
@@ -332,7 +341,8 @@ impl<'model> Batch<'model> {
         for (index, values) in rows.iter().enumerate() {
             model.check_float_row(values)?;
             if dimension == 1 {
-                let raw = kernel.sum(values, model.leaves(), &mut self.scratch.bins)?;
+                let raw =
+                    kernel.sum(&FloatRow::new(values), model.leaves(), &mut self.scratch.bins)?;
                 let target = scores.get_mut(index).ok_or(FormatError::TreeShape)?;
                 *target = model.scale_and_bias().apply(raw);
                 continue;
@@ -341,8 +351,7 @@ impl<'model> Batch<'model> {
             let end = start.checked_add(dimension).ok_or(FormatError::TreeShape)?;
             let target = scores.get_mut(start..end).ok_or(FormatError::TreeShape)?;
             target.fill(0.0_f64);
-            kernel.fill_bins(values, &mut self.scratch.bins)?;
-            kernel.sum_vector(&self.scratch.bins, model.leaves(), target)?;
+            kernel.score_vector(&FloatRow::new(values), model.leaves(), target)?;
             model.scale_and_bias().apply_into(target)?;
         }
         Ok(())
@@ -681,15 +690,17 @@ impl TableCodes {
     }
 }
 
-/// The strips of a model, by the width of its deepest leaf index.
-#[derive(Debug, Clone)]
-enum RowStrips {
-    Byte(Strips<u8>),
-    Word(Strips<u16>),
+/// The splits of a model as ranges of codes, which the strips and the levels
+/// are built from.
+struct SplitRanges {
+    trees: usize,
+    /// The largest code of every column.
+    codes: Vec<usize>,
+    splits: Vec<StripSplit>,
 }
 
-impl RowStrips {
-    fn new(plan: &Plan, quantized: &Quantized, budget: usize) -> Option<Self> {
+impl SplitRanges {
+    fn new(plan: &Plan, quantized: &Quantized) -> Option<Self> {
         let codes = quantized
             .bins
             .iter()
@@ -701,20 +712,36 @@ impl RowStrips {
             })
             .collect::<Option<Vec<_>>>()?;
         let mut splits = Vec::with_capacity(quantized.splits.len());
-        let mut depth = 0_usize;
         for (tree, range) in plan.tree_offsets.windows(2).enumerate() {
             let [start, end] = range else { return None };
-            let tree_splits = quantized.splits.get(*start..*end)?;
-            depth = depth.max(tree_splits.len());
-            for (position, split) in tree_splits.iter().enumerate() {
+            for (position, split) in quantized.splits.get(*start..*end)?.iter().enumerate() {
                 splits.push(split.strip(tree, position, &codes)?);
             }
         }
-        let trees = plan.tree_offsets.len().checked_sub(1)?;
-        if depth <= 8 {
-            return Strips::new(trees, &codes, &splits, budget).map(Self::Byte);
+        Some(Self { trees: plan.tree_offsets.len().checked_sub(1)?, codes, splits })
+    }
+
+    /// The levels, when they cost less than a walk over the splits.
+    fn levels(&self, budget: usize) -> Option<Levels> {
+        Levels::new(self.trees, &self.splits, budget)
+            .filter(|levels| levels.cost() < self.splits.len())
+    }
+}
+
+/// The strips of a model, by the width of its deepest leaf index.
+#[derive(Debug, Clone)]
+enum RowStrips {
+    Byte(Strips<u8>),
+    Word(Strips<u16>),
+}
+
+impl RowStrips {
+    fn new(ranges: &SplitRanges, budget: usize) -> Option<Self> {
+        let SplitRanges { trees, codes, splits } = ranges;
+        if splits.iter().all(|split| split.position < 8) {
+            return Strips::new(*trees, codes, splits, budget).map(Self::Byte);
         }
-        Strips::new(trees, &codes, &splits, budget).map(Self::Word)
+        Strips::new(*trees, codes, splits, budget).map(Self::Word)
     }
 
     fn bytes(&self) -> usize {
@@ -724,7 +751,7 @@ impl RowStrips {
         }
     }
 
-    /// Whether the strips cost this row less than a walk over the splits.
+    /// Whether the strips cost this row less than a walk over that many splits.
     fn pays(&self, codes: &[u8], splits: usize) -> bool {
         // A chunk counts in one byte, which the compiler turns into wide additions.
         let active = codes
@@ -1032,6 +1059,10 @@ pub(crate) struct QuantizedRow {
     plan: Plan,
     /// Absent for a model whose strips are too large; its splits are walked.
     strips: Option<RowStrips>,
+    /// Absent for a model with too few trees or too many columns.
+    levels: Option<Levels>,
+    /// Absent for a model whose bins are found one by one.
+    borders: Option<BorderRows>,
     /// Absent for a model whose tables are too large; each CTR is computed.
     codes: Option<Vec<TableCodes>>,
     /// The scalar leaf walk selected when the model was loaded.
@@ -1058,12 +1089,23 @@ impl QuantizedRow {
                 _ => ScalarWalk::General,
             }
         };
-        // The strips sum one value per tree; a vector model walks its splits.
+        let ranges = SplitRanges::new(&plan, quantized)?;
+        let levels = ranges.levels(budget);
+        let left = budget.saturating_sub(levels.as_ref().map_or(0, Levels::bytes));
+        // The strips sum one value per tree.
         let scalar = model.dimension() == 1_usize;
-        let strips = scalar.then(|| RowStrips::new(&plan, quantized, budget)).flatten();
-        let left = budget.saturating_sub(strips.as_ref().map_or(0, RowStrips::bytes));
+        let strips = scalar.then(|| RowStrips::new(&ranges, left)).flatten();
+        let left = left.saturating_sub(strips.as_ref().map_or(0, RowStrips::bytes));
         let codes = TableCodes::for_plan(model, &plan, quantized, left);
-        Some(Self { plan, strips, codes, walk })
+        // Few bytes for any model, so a budget of zero is all that stops them.
+        let borders = if budget == 0 { None } else { border_rows(&plan, quantized) };
+        let borders = borders.filter(BorderRows::counts);
+        Some(Self { plan, strips, levels, borders, codes, walk })
+    }
+
+    /// Whether both the bins and the trees of a row take the faster way.
+    const fn counts_by_levels(&self) -> bool {
+        self.levels.is_some() && self.borders.is_some()
     }
 
     pub(crate) fn sum_with(
@@ -1107,8 +1149,12 @@ impl QuantizedRow {
                 },
             )?;
         }
+        if let Some(borders) = &self.borders {
+            borders.fill(row, &mut *cells)?;
+        }
         for (bin, cell) in quantized.bins.iter().zip(cells.iter_mut()) {
             let value = match bin.source {
+                BinSource::Float(_) if self.borders.is_some() => continue,
                 BinSource::Float(slot) => {
                     let slot = plan.float_slots.get(slot).ok_or(FormatError::TreeShape)?;
                     usize::try_from(binarize(row.float(slot.flat)?, slot)?)
@@ -1134,16 +1180,29 @@ impl QuantizedRow {
         let leaves = model.leaves();
         if output.len() == 1_usize {
             let sum = output.first_mut().ok_or(FormatError::TreeShape)?;
-            if let Some(strips) = self.strips_for(cells, quantized.splits.len()) {
+            let cost = self.levels.as_ref().map_or(quantized.splits.len(), Levels::cost);
+            if let Some(strips) = self.strips_for(cells, cost) {
                 *sum += strips.sum(cells, starts.slice(cells.len())?, leaves)?;
+                return Ok(());
+            }
+            if let Some(levels) = &self.levels {
+                *sum += sum_levels(levels, cells, leaves)?;
                 return Ok(());
             }
             return self.sum_scalar(cells, leaves, sum);
         }
+        if let Some(levels) = &self.levels {
+            let mut tree = 0_usize;
+            return Ok(levels.for_each_leaf(cells, |index| {
+                leaves.add_to(tree, index, output)?;
+                tree += 1;
+                Ok(())
+            })?);
+        }
         self.sum_vector(cells, leaves, output)
     }
 
-    /// The strips, when they cost the row less than a walk over its `splits`.
+    /// The strips, when they cost the row less than a walk over that many splits.
     fn strips_for(&self, cells: &[u8], splits: usize) -> Option<&RowStrips> {
         self.strips.as_ref().filter(|strips| strips.pays(cells, splits))
     }
@@ -1246,6 +1305,34 @@ impl QuantizedRow {
         }
         Ok(())
     }
+}
+
+/// The rows of borders of the float columns.
+fn border_rows(plan: &Plan, quantized: &Quantized) -> Option<BorderRows> {
+    let columns = quantized.bins.iter().enumerate().filter_map(|(column, bin)| {
+        let BinSource::Float(slot) = bin.source else { return None };
+        let slot = plan.float_slots.get(slot)?;
+        Some(FloatColumn {
+            feature: slot.flat,
+            nan_mode: slot.nan_mode,
+            borders: slot.borders.clone(),
+            column,
+        })
+    });
+    BorderRows::new(columns.collect())
+}
+
+/// Out of line, so that its table of codes is no part of the other ways.
+#[inline(never)]
+fn sum_levels(levels: &Levels, cells: &[u8], leaves: Leaves<'_>) -> Result<f64, Error> {
+    let mut raw = 0.0_f64;
+    let mut tree = 0_usize;
+    levels.for_each_leaf(cells, |index| {
+        raw += leaves.value(tree, index).ok_or(FormatError::TreeShape)?;
+        tree += 1;
+        Ok(())
+    })?;
+    Ok(raw)
 }
 
 #[inline]
@@ -1786,9 +1873,9 @@ mod tests {
     )]
 
     use super::{
-        BLOCK_MAX, BinSource, BinSplit, CompactState, FEW_LARGE_ROWS, FEW_ROWS, FEW_SMALL_ROWS,
-        QuantizedInput, QuantizedScratch, RowStrips, ScalarWalk, ScratchBuffer, block_rows, blocks,
-        numeric_leaf_index, uniform_depth,
+        BLOCK_MAX, BinSource, BinSplit, CompactState, FEW_LARGE_ROWS, FEW_ROWS, FEW_ROWS_BY_LEVELS,
+        FEW_SMALL_ROWS, QuantizedInput, QuantizedScratch, RowStrips, ScalarWalk, ScratchBuffer,
+        block_rows, blocks, numeric_leaf_index, uniform_depth,
     };
     use std::path::Path;
 
@@ -1900,7 +1987,10 @@ mod tests {
         for (case, few) in [
             ("float-shallow", 6),
             ("float-nan-min", FEW_ROWS),
-            ("many-trees", FEW_ROWS),
+            (
+                "many-trees",
+                if cfg!(target_feature = "avx2") { FEW_ROWS_BY_LEVELS } else { FEW_ROWS },
+            ),
             ("cat-onehot", FEW_SMALL_ROWS),
             ("cat-combo-ctr-depth10", FEW_ROWS),
             ("text-mixed-wide", FEW_ROWS),
@@ -1911,7 +2001,7 @@ mod tests {
         }
         let vector = Model::from_path(corpus.join("multiclass/model.cbm")).expect("it loads");
         let kernel = vector.float_kernel.as_ref().expect("the model has only floats");
-        assert_eq!(kernel.few_rows(), FEW_ROWS, "multiclass");
+        assert_eq!(kernel.few_rows(vector.dimension()), FEW_ROWS, "multiclass");
 
         let mut parts = mixed_model_parts();
         assert_eq!(model(parts.clone()).few_feature_rows(), FEW_ROWS, "leaves that fit the cache");
@@ -2045,6 +2135,49 @@ mod tests {
                 check_batch(model, rows.get(..count).expect("enough rows"));
             }
         }
+    }
+
+    /// A CTR beside 300 trees over 120 floats.
+    fn mixed_level_model() -> Model {
+        let mut parts = ctr_model_parts();
+        let mut kinds = vec![(FeatureKind::Category, None)];
+        kinds.extend((0..120).map(|_| (FeatureKind::Float(NanMode::Min), None)));
+        parts.features = FeatureMap::new(kinds);
+        parts.trees.extend((0..300_u16).map(|tree| {
+            let split = |position: u16| {
+                let flat = 1 + usize::from((tree * 31 + position * 17) % 120);
+                Split::float(feature(flat), border(f64::from(tree % 5)), NanMode::Min)
+            };
+            let leaves = (0..64_u32).map(|leaf| f64::from(leaf) / f64::from(tree + 3));
+            ObliviousTree::new((0..6).map(split).collect(), leaves.collect())
+                .expect("test tree is valid")
+        }));
+        Model::new(parts).expect("model is valid")
+    }
+
+    #[test]
+    fn a_mixed_model_with_levels_scores_up_to_fifteen_rows_one_by_one() {
+        let model = mixed_level_model();
+        assert_eq!(model.few_feature_rows(), FEW_ROWS_BY_LEVELS, "both faster ways are chosen");
+        let mut walk = model.clone();
+        let slow = walk.quantized_row.as_mut().expect("the quantized plan is loaded");
+        slow.levels = None;
+        slow.borders = None;
+        let value = |place: u32| if place == 0 { f64::NAN } else { f64::from(place) / 3.0 };
+        let rows: Vec<Features> = (0..40_u32)
+            .map(|index| {
+                let category = Features::new().cat(if index % 3 == 0 { "a" } else { "b" });
+                (0..120).fold(category, |all, flat| all.float(value((index * 13 + flat * 7) % 23)))
+            })
+            .collect();
+        for row in &rows {
+            let expected = walk.predict_features(row).expect("the walk");
+            assert_eq!(model.predict_features(row).expect("levels").to_bits(), expected.to_bits());
+        }
+        for count in [1, 15, 16, 17, 40] {
+            check_batch(&model, rows.get(..count).expect("enough rows"));
+        }
+        assert_eq!(walk.few_feature_rows(), FEW_ROWS);
     }
 
     fn check_batch(model: &Model, rows: &[Features]) {
@@ -2576,7 +2709,8 @@ mod tests {
 
             let strips = kernel.strips.as_ref().map_or(0, RowStrips::bytes);
             let codes = kernel.codes.iter().flatten().map(|table| table.codes.len()).sum::<usize>();
-            let full = strips + codes;
+            let full =
+                kernel.levels.as_ref().map_or(0, crate::levels::Levels::bytes) + strips + codes;
             for (budget, built) in
                 [(full, (true, true)), (full - 1, (true, false)), (0, (false, false))]
             {

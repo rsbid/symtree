@@ -658,6 +658,22 @@ impl<'values> Leaves<'values> {
         self.tree(index)?.get(leaf).copied()
     }
 
+    /// Add one leaf of a tree, a value for each output, to `output`.
+    pub(crate) fn add_to(
+        &self,
+        index: usize,
+        leaf: usize,
+        output: &mut [f64],
+    ) -> Result<(), FormatError> {
+        let start = leaf.checked_mul(output.len()).ok_or(FormatError::TreeShape)?;
+        let end = start.checked_add(output.len()).ok_or(FormatError::TreeShape)?;
+        let values = self.tree(index).and_then(|leaves| leaves.get(start..end));
+        for (slot, value) in output.iter_mut().zip(values.ok_or(FormatError::TreeShape)?) {
+            *slot += *value;
+        }
+        Ok(())
+    }
+
     /// A fixed-size window at the tree's real offset, for bounded byte indices.
     ///
     /// This can include the following tree's values. Callers must form indices

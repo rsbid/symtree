@@ -12,11 +12,14 @@
 //! `value > bj` is `bin > j`. NaN is resolved once per feature from its
 //! [`NanMode`], not once per split.
 
-use crate::batch::FEW_ROWS;
+use crate::batch::{FEW_ROWS, FEW_ROWS_BY_LEVELS};
+use crate::border_rows::{BorderRows, FloatColumn};
 use crate::error::{Error, FormatError, ShapeError};
+use crate::levels::Levels;
 use crate::limits::MAX_DEPTH;
 use crate::model::{FeatureMap, Leaves, Split, TreeLayout};
 use crate::row::Row;
+use crate::strips::StripSplit;
 use crate::types::{FeatureIndex, FeatureKind, NanMode, narrow_to_f32};
 
 /// Float slots covered by the small single-row buffer.
@@ -25,6 +28,12 @@ pub(crate) const STACK_BINS: usize = 64;
 /// Float slots covered by the large single-row buffer. Above this limit the
 /// generic kernel keeps scalar prediction allocation-free.
 pub(crate) const LARGE_STACK_BINS: usize = 512;
+
+/// Whether the compiler uses vectors of 32 bytes. It then compares the bytes of
+/// a block of 8 to 15 rows one by one, and with vectors of 16 it does not, so
+/// such a block takes less time there than single rows. The leaves of several
+/// outputs cost it more, and single rows stay ahead.
+const LONG_VECTORS: bool = cfg!(target_feature = "avx2");
 
 /// One split after binarization: a slot into the row bins and its threshold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +59,7 @@ struct FastTree {
 #[derive(Debug, Clone)]
 pub(crate) struct FloatKernel {
     /// Flat feature position for each bin slot.
-    slots: Vec<usize>,
+    slots: Vec<FeatureIndex>,
     /// Sorted unique borders for each slot; a bin is the count below the value.
     borders: Vec<Vec<f32>>,
     /// NaN treatment for each slot.
@@ -61,13 +70,113 @@ pub(crate) struct FloatKernel {
     pipelined: bool,
     /// Common tree depth when every tree has the same depth.
     uniform_depth: Option<u8>,
+    /// Present when the levels cost a row less than a walk over the trees.
+    levels: Option<Box<FloatLevels>>,
+}
+
+/// The same bins and splits laid out for many trees at once.
+#[derive(Debug, Clone)]
+struct FloatLevels {
+    borders: BorderRows,
+    levels: Levels,
+}
+
+impl FloatLevels {
+    fn new(kernel: &FloatKernel) -> Option<Self> {
+        let mut splits = Vec::new();
+        for (tree, fast) in kernel.trees.iter().enumerate() {
+            for (position, split) in fast.splits.iter().take(usize::from(fast.depth)).enumerate() {
+                let column = usize::from(split.slot);
+                let first = usize::from(split.threshold) + 1;
+                let last = kernel.borders.get(column)?.len();
+                splits.push(StripSplit { tree, position, column, first, last });
+            }
+        }
+        let levels = Levels::new(kernel.trees.len(), &splits, usize::MAX)?;
+        if levels.cost() >= splits.len() {
+            return None;
+        }
+        let features = kernel.slots.iter().zip(&kernel.nan_modes).zip(&kernel.borders);
+        let columns = features
+            .enumerate()
+            .map(|(column, ((feature, nan_mode), borders))| FloatColumn {
+                feature: *feature,
+                nan_mode: *nan_mode,
+                borders: borders.clone(),
+                column,
+            })
+            .collect();
+        Some(Self { borders: BorderRows::new(columns)?, levels })
+    }
+
+    /// Call `visit` with the leaf index of each tree, in the order of the trees.
+    #[inline]
+    fn for_each_leaf(
+        &self,
+        row: &impl Row,
+        visit: impl FnMut(usize) -> Result<(), FormatError>,
+    ) -> Result<(), Error> {
+        let mut bins = [0_u8; LARGE_STACK_BINS];
+        self.borders.fill(row, &mut bins)?;
+        Ok(self.levels.for_each_leaf(&bins, visit)?)
+    }
+
+    fn sum(&self, row: &impl Row, leaves: Leaves<'_>) -> Result<f64, Error> {
+        let mut raw = 0.0_f64;
+        let mut tree = 0_usize;
+        self.for_each_leaf(row, |index| {
+            raw += leaves.value(tree, index).ok_or(FormatError::TreeShape)?;
+            tree += 1;
+            Ok(())
+        })?;
+        Ok(raw)
+    }
+
+    fn sum_vector(
+        &self,
+        row: &impl Row,
+        leaves: Leaves<'_>,
+        output: &mut [f64],
+    ) -> Result<(), Error> {
+        match output.len() {
+            2 => self.sum_vector_fixed::<2>(row, leaves, output),
+            3 => self.sum_vector_fixed::<3>(row, leaves, output),
+            4 => self.sum_vector_fixed::<4>(row, leaves, output),
+            _ => {
+                let mut tree = 0_usize;
+                self.for_each_leaf(row, |index| {
+                    leaves.add_to(tree, index, output)?;
+                    tree += 1;
+                    Ok(())
+                })
+            }
+        }
+    }
+
+    fn sum_vector_fixed<const N: usize>(
+        &self,
+        row: &impl Row,
+        leaves: Leaves<'_>,
+        output: &mut [f64],
+    ) -> Result<(), Error> {
+        let output: &mut [f64; N] = output.try_into().map_err(|_error| FormatError::TreeShape)?;
+        let mut sums = *output;
+        let mut tree = 0_usize;
+        self.for_each_leaf(row, |index| {
+            add_block(&mut sums, leaf_block::<N>(leaves, tree, index)?);
+            tree += 1;
+            Ok(())
+        })?;
+        *output = sums;
+        Ok(())
+    }
 }
 
 /// Collects the borders each float feature is split on, then flattens the trees.
 struct Builder<'features> {
     kinds: &'features [FeatureKind],
     flat_to_slot: Vec<Option<u32>>,
-    slots: Vec<usize>,
+    slots: Vec<FeatureIndex>,
     borders: Vec<Vec<f32>>,
     nan_modes: Vec<NanMode>,
 }
@@ -106,7 +215,7 @@ impl<'features> Builder<'features> {
         }
         let slot = u32::try_from(self.slots.len()).ok()?;
         *self.flat_to_slot.get_mut(flat)? = Some(slot);
-        self.slots.push(flat);
+        self.slots.push(FeatureIndex::new(flat).ok()?);
         self.borders.push(Vec::new());
         self.nan_modes.push(nan_mode);
         Some(slot)
@@ -131,14 +240,17 @@ impl<'features> Builder<'features> {
             .first()
             .map(|tree| tree.depth)
             .filter(|depth| fast_trees.iter().all(|tree| tree.depth == *depth));
-        Some(FloatKernel {
+        let mut kernel = FloatKernel {
             slots: self.slots,
             borders: self.borders,
             nan_modes: self.nan_modes,
             trees: fast_trees,
             pipelined,
             uniform_depth,
-        })
+            levels: None,
+        };
+        kernel.levels = FloatLevels::new(&kernel).map(Box::new);
+        Some(kernel)
     }
 
     fn append_tree(&self, tree: &TreeLayout) -> Option<FastTree> {
@@ -179,13 +291,22 @@ impl FloatKernel {
 
     /// Fewer rows than this take less time one by one than as a block. The
     /// fewer splits a model has, the less a block has to pay for.
-    pub(crate) fn few_rows(&self) -> usize {
+    pub(crate) fn few_rows(&self, dimension: usize) -> usize {
+        if self.has_levels() {
+            let long = LONG_VECTORS || dimension > 1;
+            return if long { FEW_ROWS_BY_LEVELS } else { FEW_ROWS };
+        }
         let splits: usize = self.trees.iter().map(|tree| usize::from(tree.depth)).sum();
         match splits {
             0..=31 => 4,
             32..=63 => 6,
             _ => FEW_ROWS,
         }
+    }
+
+    /// Whether a row is scored by levels and not by a walk over the trees.
+    const fn has_levels(&self) -> bool {
+        self.levels.is_some()
     }
 
     /// Number of distinct float features the kernel binarizes per row.
@@ -197,10 +318,7 @@ impl FloatKernel {
         clippy::large_stack_arrays,
         reason = "a bounded 2 KiB buffer keeps large rows allocation-free"
     )]
-    pub(crate) fn with_bins<T>(
-        &self,
-        score: impl FnOnce(&mut [u32]) -> Result<T, Error>,
-    ) -> Result<T, Error> {
+    fn with_bins<T>(&self, score: impl FnOnce(&mut [u32]) -> Result<T, Error>) -> Result<T, Error> {
         if self.slot_count() <= STACK_BINS {
             score(&mut [0; STACK_BINS])
         } else {
@@ -208,21 +326,48 @@ impl FloatKernel {
         }
     }
 
-    /// Binarizes the row into `bins`, selects a leaf in every tree and sums.
+    /// The sum of the leaves one row selects.
+    pub(crate) fn score(&self, row: &impl Row, leaves: Leaves<'_>) -> Result<f64, Error> {
+        if let Some(levels) = &self.levels {
+            return levels.sum(row, leaves);
+        }
+        self.with_bins(|bins| self.sum(row, leaves, bins))
+    }
+
+    /// Add the leaf vectors one row selects to `output`.
+    pub(crate) fn score_vector(
+        &self,
+        row: &impl Row,
+        leaves: Leaves<'_>,
+        output: &mut [f64],
+    ) -> Result<(), Error> {
+        if let Some(levels) = &self.levels {
+            return levels.sum_vector(row, leaves, output);
+        }
+        self.with_bins(|bins| {
+            self.fill_bins(row, bins)?;
+            self.sum_vector(bins, leaves, output)
+        })
+    }
+
+    /// [`Self::score`] with the bins of the caller, who scores many rows.
     pub(crate) fn sum(
         &self,
-        values: &[f64],
+        row: &impl Row,
         leaves: Leaves<'_>,
         bins: &mut [u32],
     ) -> Result<f64, Error> {
-        self.fill_bins(values, bins)?;
+        if let Some(levels) = &self.levels {
+            return levels.sum(row, leaves);
+        }
+        self.fill_bins(row, bins)?;
         self.sum_bins(bins, leaves)
     }
 
-    /// Select a leaf in every tree from bins that [`Self::fill_bins`] or
-    /// [`Self::fill_bins_features`] has filled, and sum the tree leaves.
+    /// Select a leaf in every tree from bins that [`Self::fill_bins`] has
+    /// filled, and sum the tree leaves.
     #[inline]
-    pub(crate) fn sum_bins(&self, bins: &[u32], leaves: Leaves<'_>) -> Result<f64, Error> {
+    fn sum_bins(&self, bins: &[u32], leaves: Leaves<'_>) -> Result<f64, Error> {
         if self.trees.len() != leaves.tree_count() {
             return Err(FormatError::TreeShape.into());
         }
@@ -336,22 +481,10 @@ impl FloatKernel {
         Ok(())
     }
 
-    pub(crate) fn fill_bins(&self, values: &[f64], bins: &mut [u32]) -> Result<(), Error> {
-        for (slot, flat) in self.slots.iter().enumerate() {
-            let value =
-                values.get(*flat).copied().ok_or(ShapeError::FeatureType { index: *flat })?;
-            self.fill_slot(slot, value, bins)?;
-        }
-        Ok(())
-    }
-
-    /// Binarize the float features a mixed row uses, reading them through the
-    /// typed row interface.
-    pub(crate) fn fill_bins_features(&self, row: &impl Row, bins: &mut [u32]) -> Result<(), Error> {
-        for (slot, flat) in self.slots.iter().enumerate() {
-            let feature = FeatureIndex::new(*flat)?;
-            let value = row.float(feature)?;
-            self.fill_slot(slot, value, bins)?;
+    /// Binarize the float features the kernel uses.
+    pub(crate) fn fill_bins(&self, row: &impl Row, bins: &mut [u32]) -> Result<(), Error> {
+        for (slot, feature) in self.slots.iter().enumerate() {
+            self.fill_slot(slot, row.float(*feature)?, bins)?;
         }
         Ok(())
     }
@@ -446,12 +579,12 @@ fn leaf_block<const N: usize>(
     leaves: Leaves<'_>,
     tree: usize,
     index: usize,
-) -> Result<[f64; N], Error> {
+) -> Result<[f64; N], FormatError> {
     let values = leaves.tree(tree).ok_or(FormatError::TreeShape)?;
     let start = index.checked_mul(N).ok_or(FormatError::TreeShape)?;
     let end = start.checked_add(N).ok_or(FormatError::TreeShape)?;
     let block = values.get(start..end).ok_or(FormatError::TreeShape)?;
-    block.try_into().map_err(|_error| FormatError::TreeShape.into())
+    block.try_into().map_err(|_error| FormatError::TreeShape)
 }
 
 fn leaf_value(leaves: Leaves<'_>, tree: usize, index: usize) -> Result<f64, Error> {
@@ -683,6 +816,81 @@ mod tests {
                     expected,
                     "{case} diverged on the fast path"
                 );
+            }
+        }
+    }
+
+    /// 300 trees over 120 features with every `NaN` treatment.
+    fn level_model(dimension: usize) -> Model {
+        let mode = |flat: usize| if flat.is_multiple_of(2) { NanMode::Min } else { NanMode::Max };
+        let trees = (0..300_u16).map(|tree| {
+            let splits = (0..=tree % 7).map(|position| {
+                let flat = usize::from((tree * 31 + position * 17) % 120);
+                let border = Border::new(f64::from(tree % 5) - 2.0).expect("border");
+                Split::float(FeatureIndex::new(flat).expect("feature"), border, mode(flat))
+            });
+            let splits: Vec<Split> = splits.collect();
+            let values = u32::try_from(dimension << splits.len()).expect("a small tree");
+            let leaves = (0..values).map(|leaf| f64::from(leaf) / f64::from(tree + 3)).collect();
+            ObliviousTree::with_dimension(splits, leaves, dimension).expect("tree")
+        });
+        Model::new(ModelParts {
+            trees: trees.collect(),
+            features: FeatureMap::new(
+                (0..120).map(|flat| (FeatureKind::Float(mode(flat)), None)).collect(),
+            ),
+            scale_and_bias: ScaleAndBias::with_bias(1.0, vec![0.0; dimension]).expect("scale"),
+            loss: if dimension == 1 { Loss::Rmse } else { Loss::MultiClass },
+            ctr_features: Vec::new(),
+            ctr_tables: Vec::new(),
+            estimated: Vec::new(),
+            text: None,
+        })
+        .expect("model is valid")
+    }
+
+    #[test]
+    fn a_model_with_few_trees_keeps_the_walk() {
+        let directory = PathBuf::from(FIXTURE_DIR);
+        for (case, chosen) in [("float-nan-min", false), ("many-trees", true)] {
+            let model =
+                Model::from_path(directory.join(case).join("model.cbm")).expect("corpus model");
+            let kernel = model.float_kernel.as_ref().expect("the kernel is built");
+            assert_eq!(kernel.has_levels(), chosen, "{case}");
+        }
+    }
+
+    #[test]
+    fn the_levels_match_the_walk_and_every_batch_bit_for_bit() {
+        let special = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0, 1e300];
+        let rows: Vec<Vec<f64>> = (0..40_usize)
+            .map(|row| {
+                let value = |flat: usize| {
+                    let place = (row * 13 + flat * 7) % 29;
+                    let half = f64::from(u32::try_from(place).expect("small")) / 2.0 - 5.0;
+                    special.get(place).copied().unwrap_or(half)
+                };
+                (0..120).map(value).collect()
+            })
+            .collect();
+        let rows: Vec<&[f64]> = rows.iter().map(Vec::as_slice).collect();
+        for dimension in [1, 3] {
+            let model = level_model(dimension);
+            let mut walk = model.clone();
+            let kernel = walk.float_kernel.as_mut().expect("the kernel is built");
+            assert!(kernel.levels.take().is_some(), "the levels are chosen");
+            let expected: Vec<u64> = rows
+                .iter()
+                .flat_map(|row| walk.predict_vector(row).expect("the walk"))
+                .map(f64::to_bits)
+                .collect();
+            for count in [1, 7, 8, 15, 16, 17, 40] {
+                let mut scores = Vec::new();
+                let mut batch = model.batch().expect("the batch");
+                let few = rows.get(..count).expect("enough rows");
+                batch.predict_vector_many(few, &mut scores).expect("the rows are valid");
+                let scores: Vec<u64> = scores.into_iter().map(f64::to_bits).collect();
+                assert_eq!(Some(scores.as_slice()), expected.get(..count * dimension), "{count}");
             }
         }
     }
