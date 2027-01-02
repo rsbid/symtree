@@ -1878,9 +1878,9 @@ mod tests {
     )]
 
     use super::{
-        BLOCK_MAX, BinSource, BinSplit, CompactState, FEW_LARGE_ROWS, FEW_ROWS, FEW_ROWS_BY_LEVELS,
-        FEW_SMALL_ROWS, FEW_TEXT_ROWS, QuantizedInput, QuantizedScratch, RowStrips, ScalarWalk,
-        ScratchBuffer, block_rows, blocks, numeric_leaf_index, uniform_depth,
+        BLOCK_MAX, BinSource, BinSplit, CompactState, FEW_ROWS, FEW_ROWS_BY_LEVELS, QuantizedInput,
+        QuantizedScratch, RowStrips, ScalarWalk, ScratchBuffer, block_rows, blocks,
+        numeric_leaf_index, uniform_depth,
     };
     use std::path::Path;
 
@@ -1991,31 +1991,28 @@ mod tests {
         let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/v1");
         for (case, few) in [
             ("float-shallow", 6),
-            ("float-nan-min", FEW_ROWS),
-            (
-                "many-trees",
-                if cfg!(target_feature = "avx2") { FEW_ROWS_BY_LEVELS } else { FEW_ROWS },
-            ),
-            ("cat-onehot", FEW_SMALL_ROWS),
-            ("cat-combo-ctr-depth10", FEW_ROWS),
-            ("text-mixed-wide", FEW_ROWS),
-            ("text-bow", FEW_TEXT_ROWS),
+            ("float-nan-min", 8),
+            ("many-trees", if cfg!(target_feature = "avx2") { 16 } else { 8 }),
+            ("cat-onehot", 5),
+            ("cat-combo-ctr-depth10", 8),
+            ("text-mixed-wide", 8),
+            ("text-bow", 4),
         ] {
             let model = Model::from_path(corpus.join(case).join("model.cbm")).expect("it loads");
             assert_eq!(model.few_feature_rows(), few, "{case}");
         }
         let vector = Model::from_path(corpus.join("multiclass/model.cbm")).expect("it loads");
         let kernel = vector.float_kernel.as_ref().expect("the model has only floats");
-        assert_eq!(kernel.few_rows(vector.dimension()), FEW_ROWS, "multiclass");
+        assert_eq!(kernel.few_rows(vector.dimension()), 8, "multiclass");
 
         let mut parts = mixed_model_parts();
-        assert_eq!(model(parts.clone()).few_feature_rows(), FEW_ROWS, "leaves that fit the cache");
+        assert_eq!(model(parts.clone()).few_feature_rows(), 8, "leaves that fit the cache");
         let splits: Vec<Split> = (0..16_u32)
             .map(|index| Split::float(feature(1), border(f64::from(index)), NanMode::Min))
             .collect();
         let deep = ObliviousTree::new(splits, vec![0.0; 1 << 16]).expect("test tree is valid");
         parts.trees.extend(vec![deep; 9]);
-        assert_eq!(model(parts).few_feature_rows(), FEW_LARGE_ROWS, "leaves that miss it");
+        assert_eq!(model(parts).few_feature_rows(), 3, "leaves that miss it");
     }
 
     #[test]
@@ -2528,6 +2525,57 @@ mod tests {
                 })
             })
             .collect()
+    }
+
+    fn score_bits(
+        batch: &mut super::Batch<'_>,
+        dimension: usize,
+        rows: &[Features],
+        scores: &mut Vec<f64>,
+    ) -> Vec<u64> {
+        if dimension == 1 {
+            batch.predict_many_features(rows, scores).expect("valid rows");
+        } else {
+            batch.predict_vector_many_features(rows, scores).expect("valid rows");
+        }
+        scores.iter().map(|score| score.to_bits()).collect()
+    }
+
+    #[test]
+    fn a_reused_batch_keeps_the_bits_on_both_sides_of_every_cutoff() {
+        let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus");
+        for case in [
+            "v1/float-shallow",
+            "v1/float-nan-min",
+            "v1/many-trees",
+            "v1/multiclass",
+            "v1/cat-onehot",
+            "v1/cat-ctr",
+            "v1/cat-combo-ctr-depth10",
+            "v1/text-bow",
+            "v1/text-mixed-wide",
+            "v2/multi-logloss",
+        ] {
+            let model = Model::from_path(corpus.join(case).join("model.cbm")).expect("it loads");
+            let text = std::fs::read_to_string(corpus.join(case).join("rows.tsv")).expect("rows");
+            let rows: Vec<_> = corpus_rows(&model, &text).into_iter().cycle().take(65).collect();
+            let mut generic = model.clone();
+            generic.quantized_row = None;
+            generic.feature_kernel = None;
+            generic.ctr_kernel = None;
+            generic.float_kernel = None;
+            let score = |row| generic.predict_vector_features(row).expect("generic scores");
+            let expected: Vec<Vec<f64>> = rows.iter().map(score).collect();
+            let mut batch = model.batch().expect("the plan builds");
+            let mut scores = Vec::new();
+            for count in [65, 1, 16, 2, 15, 3, 64, 4, 17, 5, 8, 6, 9, 7, 7, 8, 1, 65] {
+                let (taken, _rest) = rows.split_at(count);
+                let bits = score_bits(&mut batch, model.dimension(), taken, &mut scores);
+                let wanted: Vec<_> =
+                    expected.iter().take(count).flatten().map(|value| value.to_bits()).collect();
+                assert_eq!(bits, wanted, "{case}, {count} rows");
+            }
+        }
     }
 
     #[test]
